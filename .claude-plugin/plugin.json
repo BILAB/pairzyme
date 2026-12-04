@@ -1,0 +1,8 @@
+{
+  "name": "enzyme-rx-pair",
+  "version": "0.0.1-dev.0",
+  "author": {"name": "EnzyRxPair contributors"},
+  "license": "MIT",
+  "skills": "./skills/",
+  "description": "Prepare and validate enzyme complex candidates with enzyrxpair and hand reviewed structures to md-flow."
+}

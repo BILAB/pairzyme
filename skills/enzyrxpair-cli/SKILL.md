@@ -1,0 +1,67 @@
+---
+name: enzyrxpair-cli
+description: Per-subcommand reference for enzyrxpair (map / predict / build / curate / validate / run). 1-line input→output cheatsheet plus flag conventions. TRIGGER on questions about a specific subcommand, flag, or shell invocation. SKIP for install / AF3 workflow / receptor source-mode semantics — sibling skills cover those.
+---
+
+# enzyrxpair CLI
+
+Top-level commands are flat; run `enzyrxpair --help` for the installed list.
+
+## Cheatsheet (input → output)
+
+| sub | role | minimal command | primary output |
+|---|---|---|---|
+| `preflight` | Import/path and executable checks | `enzyrxpair preflight --mode existing` | JSON checks; nonzero on missing prerequisites |
+| `handoff` | Validate and package a complex for review before md-flow | `enzyrxpair handoff --complex-pdb C.pdb --smiles 'CCO' --out bundle` | candidate PDB, validation/mapping/provenance JSON and report; exit 1 if rejected |
+| `map` | RXNMapper / SLAP / MCS atom-map + forming/breaking pair extraction | `enzyrxpair map -r 'CC(=O)O.CO>>CC(=O)OC.O' --mapper auto -o map.json` | `map.json` (mapped_rxn, bond_changes, atom_flow) |
+| `predict` | AF3 / Boltz structure prediction; `--steps {prepare,run,collect}` selects sub-phases | `enzyrxpair predict --config build.yaml --out out/ --run-config af3.yaml` | `out/{prepared/, runs/, receptors/}` |
+| `build` | Coupled R/P docking and merging from prepared receptors and a coupled-mode YAML | `enzyrxpair build --config bezA.yaml --out out/` | `out/final_candidate_{R,P}_complex.pdb` (+ per-pose intermediates) |
+| `curate` | Source-mode-aware receptor curation + optional atom-order verify | `enzyrxpair curate --pdb COMPLEX.pdb --mode af3 --out OUT/` | `OUT/{receptor.pdb, stripped.pdb, pocket.json, receptor_meta.json}` |
+| `curate` (+ verify) | Curate + RDKit substruct match against canonical SMILES | add `--verify-smiles 'CCO...'` (and `--ligand RES` if not auto-detected) | JSON output also carries `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` |
+| `validate` | Structural check against explicit ligand chemistry and 3D stereo | `enzyrxpair validate --complex-pdb C.pdb --smiles 'CCO' --ligand-chain X --cofactor-resname SAM --cofactor-atom-name CE` | JSON checks + atom_mapping table; exit 1 on any defect; cofactor distances are informational |
+| `run` | Map, then build/validate only with `--build-yaml` | `enzyrxpair run -r 'CCO>>CC=O' --protein-fasta P.fa --build-yaml build.yaml --out out/` | `out/{map/mapping.json, build/, validate/, SESSION_LOG.md, REPORT.md}` |
+
+## Common flag conventions
+
+| Flag | Meaning |
+|---|---|
+| `--reaction-smiles, -r` | Reaction SMILES (`R>>P` form) |
+| `--protein-fasta` | FASTA with one or more sequences (first record is used) |
+| `--config` | Backend-agnostic build YAML; `backend:` field selects `af3` / `boltz` unless `--backend` overrides |
+| `--out, -o` | Output root |
+| `--backend {af3,boltz}` | Override yaml's `backend:` field. `boltz_restr` removed 2026-05-13 |
+| `--steps prepare,run,collect` | `predict` only; comma-separated subset, runs in fixed order |
+| `--run-config` | AF3 run config YAML (`af3_dir`, `db_dir`, `hmmer_bindir`, preflight). Needed for AF3 `predict --steps run` and for `--launcher` |
+| `--launcher run.sh` | `predict` only, AF3 only: bake a hand-runnable bash script (per-job loop, baked AF3 paths) |
+| `--mode` | `curate`: `af3` / `apo` / `analogue` / `homologue` / `product` |
+| `--ligand` | 3-letter ligand resname; auto-detected when omitted (largest non-protein, non-water, non-static residue) |
+| `--pocket-center 'x,y,z'` | apo-mode pocket centre in Å; ignored otherwise |
+| `--verify-smiles 'SMILES'` | `curate` only: substruct-match the in-PDB ligand against this canonical SMILES; append `verify_atom_order` block |
+| `--reactive-dock` | `build` / `run`: `gauss` / `multiseed` (default) / `tether`. `tether` honors `coupled.bridge_dock.{R,P}` sub-blocks for R/P pair |
+| `--gauss-strength` | Gaussian well depth (kcal/mol), `gauss` only. Default 0.5, sign forced negative |
+| `--relax / --no-relax` | Post-dock UFF clash relax; default OFF (k=50000 NEB hardcoded in OBabel is destructive on bezA) |
+| `--mapper {rxnmapper,slap,mcs,auto}` | `map` / `run`: AAM backend selection |
+| `--analyzer {off,atom-flow}` | `map`: post-hoc atom-flow analysis (stationary / migrating / leaving / arriving) |
+
+## Subcommand cross-cutting topics
+
+| Sibling skill | Topic |
+|---|---|
+| `enzyrxpair-overview` | High-level architecture, dock variants, receptor pool selection |
+| `enzyrxpair-receptor-modes` | Detail of `af3 / apo / analogue / homologue / product` semantics, ligand handling per mode, pocket source |
+| `enzyrxpair-af3` | AF3 backend detail — YAML config schema, multi-seed collect |
+| `enzyrxpair-install` | Conda env, `yhori991` channel, `setuptools<70` quirk, gnina + obabel + meeko |
+
+## Resume semantics
+
+`predict --steps` lets you split the prepare → run → collect chain across
+hosts: prepare locally → ship the dir → run on a cluster → bring outputs
+back → collect. Each step writes its own subdir under `--out`
+(`prepared/`, `runs/`, `receptors/`) so reruns of a single step are
+separable. The AF3 Python runner skips only matching successful run records
+with a final model; partial output directories are refused. The shell
+launcher refuses all populated per-job directories. Preserve failed outputs
+and use a fresh output tree for retries.
+
+`build` keys idempotency on `<out>/final_candidate_<state>_complex.pdb`
+existence; if both R and P final candidates are present, it short-circuits.

@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "enzyrxpair"
+version = "0.0.1.dev0"
+description = "AF3-guided reaction-aware multistate enzyme R/IM/P complex initializer."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Takuto Ohmura" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3.11",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+dependencies = [
+    "click>=8.1",
+    "pyyaml>=6.0",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.1",
+    "biopython>=1.83",
+    "rdkit>=2024.3",
+    "gemmi>=0.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pytest-cov", "ruff"]
+mapping = ["rxnmapper>=0.4", "setuptools<70"]
+docking = ["meeko>=0.7"]
+
+[project.scripts]
+enzyrxpair = "enzyrxpair.cli:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/enzyrxpair" = ["plugin.json"]
+"share/enzyrxpair/.claude-plugin" = [".claude-plugin/plugin.json"]
+"share/enzyrxpair/.codex-plugin" = [".codex-plugin/plugin.json"]
+"share/enzyrxpair/skills" = ["skills/README.md"]
+"share/enzyrxpair/skills/enzyme-rx-pair" = ["skills/enzyme-rx-pair/SKILL.md"]
+"share/enzyrxpair/skills/enzyme-rx-pair/agents" = ["skills/enzyme-rx-pair/agents/openai.yaml"]
+"share/enzyrxpair/skills/enzyme-rx-pair/references" = ["skills/enzyme-rx-pair/references/*.md"]
+"share/enzyrxpair/skills/enzyme-rx-pair/assets" = ["skills/enzyme-rx-pair/assets/*.md", "skills/enzyme-rx-pair/assets/*.html"]
+"share/enzyrxpair/skills/enzyrxpair-af3" = ["skills/enzyrxpair-af3/SKILL.md"]
+"share/enzyrxpair/skills/enzyrxpair-cli" = ["skills/enzyrxpair-cli/SKILL.md"]
+"share/enzyrxpair/skills/enzyrxpair-install" = ["skills/enzyrxpair-install/SKILL.md"]
+"share/enzyrxpair/skills/enzyrxpair-overview" = ["skills/enzyrxpair-overview/SKILL.md"]
+"share/enzyrxpair/skills/enzyrxpair-reaction-mapping" = ["skills/enzyrxpair-reaction-mapping/SKILL.md"]
+"share/enzyrxpair/skills/enzyrxpair-receptor-modes" = ["skills/enzyrxpair-receptor-modes/SKILL.md"]
+"share/enzyrxpair/skills/enzyrxpair-stage3-curated" = ["skills/enzyrxpair-stage3-curated/SKILL.md", "skills/enzyrxpair-stage3-curated/*.py"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# Style-only rules disabled (project style allows compact one-liners):
+# E701/E702 = multi-statement-on-one-line, E731 = lambda assignment.
+extend-ignore = ["E701", "E702", "E731"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: requires ENZYRXPAIR_QMMM_DIR (real QMMM/ dataset); skipped in CI",
+]
+addopts = "-m 'not integration'"
+testpaths = ["tests"]

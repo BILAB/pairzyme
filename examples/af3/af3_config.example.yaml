@@ -1,0 +1,28 @@
+# Example AF3 run config for `enzyrxpair predict --run-config <yaml>` and `predict --launcher <run.sh>`.
+# Copy this file, fill in your own paths, and pass via `--run-config <yaml>`.
+# Required: af3_dir, db_dir, hmmer_bindir. Other keys are optional.
+af3:
+  # Python interpreter that imports the alphafold3 package.
+  python: python3.11
+
+  # Directory containing run_alphafold.py.
+  af3_dir: /<path>/alphafold3/v3.0.1
+
+  # Optional external weights directory; default is <af3_dir>/models.
+  model_dir: /<path>/alphafold3/models
+
+  # Sequence database root. Pass --db_dir to AF3.
+  db_dir: /<path>/public_database
+
+  # Directory holding jackhmmer / nhmmer / hmmalign / hmmsearch / hmmbuild.
+  hmmer_bindir: /<path>/hmmer/3.4/bin
+
+  # Optional shell snippet sourced before the AF3 invocation (module load,
+  # conda activate, venv source, env-var exports). Leave empty if AF3 is
+  # already on PATH and ready to run.
+  preflight: |
+    # module load cuda/<ver> python<ver> gcc/<ver>
+    # source /<path>/alphafold3/v3.0.1/.venv/bin/activate
+
+  # Extra flags appended to every run_alphafold.py invocation.
+  extra_args: []

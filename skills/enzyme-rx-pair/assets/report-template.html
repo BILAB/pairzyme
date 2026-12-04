@@ -1,0 +1,386 @@
+<title>酵素–基質複合体の候補と選定結果</title>
+<meta charset="utf-8">
+<style>
+/* Layout: one reading column for prose, full-width figure plates; figures numbered because the report reads in order. */
+:root {
+  --bg: #f4f5f6;
+  --plate: #ffffff;
+  --ink: #15181c;
+  --ink-2: #434a53;
+  --muted: #6a727c;
+  --rule: #dde1e5;
+  --rule-strong: #c4cad1;
+  --accent: #b5470f;
+  --accent-soft: #fbe9df;
+  --mech-1: #2a78d6;
+  --mech-2: #1baf7a;
+  --mech-3: #eda100;
+  --mech-4: #7b4fd3;
+  --pt-other: #a9b0b8;
+  --pt-two: #86b6ef;
+  --pt-nac: #eb6834;
+  --line-p: #15181c;
+  --line-h: #2a78d6;
+  --mol-bg: #ffffff;
+  --focus: #2a78d6;
+  --font-body: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic UI", "Yu Gothic", Meiryo, system-ui, sans-serif;
+  --font-head: "Hiragino Mincho ProN", "Yu Mincho", "YuMincho", "Noto Serif JP", "Source Han Serif JP", serif;
+  --font-num: "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
+  --step--1: 0.8125rem;
+  --step-0: 0.9375rem;
+  --step-1: 1.125rem;
+  --step-2: 1.375rem;
+  --step-3: 1.875rem;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111316; --plate: #181b1f; --ink: #e9ecef; --ink-2: #bcc3cb; --muted: #8e97a1;
+    --rule: #2b3036; --rule-strong: #3b424a; --accent: #f08a4b; --accent-soft: #3a2418;
+    --mech-1: #3987e5; --mech-2: #199e70; --mech-3: #c98500; --mech-4: #a58cf5;
+    --pt-other: #59616a; --pt-two: #5598e7; --pt-nac: #f07a45;
+    --line-p: #e9ecef; --line-h: #6da7ec; --mol-bg: #181b1f; --focus: #6da7ec;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111316; --plate: #181b1f; --ink: #e9ecef; --ink-2: #bcc3cb; --muted: #8e97a1;
+  --rule: #2b3036; --rule-strong: #3b424a; --accent: #f08a4b; --accent-soft: #3a2418;
+  --mech-1: #3987e5; --mech-2: #199e70; --mech-3: #c98500; --mech-4: #a58cf5;
+  --pt-other: #59616a; --pt-two: #5598e7; --pt-nac: #f07a45;
+  --line-p: #e9ecef; --line-h: #6da7ec; --mol-bg: #181b1f; --focus: #6da7ec;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: var(--step-0); line-height: 1.75;
+  font-feature-settings: "palt" 0;
+}
+.wrap { max-width: 1040px; margin: 0 auto; padding-inline: 20px; padding-block: 40px 72px; }
+@media (max-width: 520px) { .wrap { padding-inline: 16px; padding-block: 24px 48px; } }
+
+h1, h2, h3 { font-family: var(--font-head); font-weight: 600; text-wrap: balance; color: var(--ink); }
+h1 { font-size: var(--step-3); line-height: 1.35; margin: 0 0 12px; letter-spacing: 0.01em; }
+h2 { font-size: var(--step-2); line-height: 1.4; margin: 0 0 8px; }
+h3 { font-size: var(--step-1); line-height: 1.45; margin: 0 0 6px; }
+p { margin: 0 0 12px; }
+.prose { max-width: none; }
+.muted { color: var(--muted); }
+.small { font-size: var(--step--1); line-height: 1.6; }
+.num, td.n, .tab { font-variant-numeric: tabular-nums; }
+sub, sup { line-height: 0; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+
+header.top { display: grid; gap: 6px; margin-bottom: 28px; }
+.eyebrow { font-size: var(--step--1); color: var(--muted); letter-spacing: 0.08em; }
+.lede { font-size: var(--step-1); line-height: 1.8; color: var(--ink-2); }
+nav.toc { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: var(--step--1); margin-top: 6px; }
+nav.toc a { color: var(--ink-2); text-decoration: none; border-bottom: 1px solid var(--rule-strong); }
+nav.toc a:hover { color: var(--accent); border-color: var(--accent); }
+
+section { margin-top: 56px; }
+section > h2 { display: flex; gap: 12px; align-items: baseline; padding-top: 14px; border-top: 2px solid var(--ink); }
+section > h2 .sec { font-family: var(--font-num); font-size: var(--step--1); color: var(--muted); font-weight: 400; }
+
+.findings { display: grid; gap: 14px; margin: 18px 0 8px; padding: 0; list-style: none; counter-reset: f; }
+.findings li { display: grid; grid-template-columns: 2.2em minmax(0, 1fr); gap: 4px; }
+.findings li::before { counter-increment: f; content: counter(f); font-family: var(--font-num); color: var(--accent); font-weight: 600; padding-top: 2px; }
+.findings b { font-weight: 600; }
+
+.plate { background: var(--plate); border: 1px solid var(--rule); border-radius: 6px; padding: 18px 20px 16px; margin-top: 18px; }
+@media (max-width: 520px) { .plate { padding: 14px 12px 12px; } }
+.figcap { display: grid; gap: 2px; margin-bottom: 12px; }
+.figcap .fig { font-family: var(--font-num); font-size: var(--step--1); color: var(--accent); letter-spacing: 0.04em; }
+.figcap h3 { margin: 0; }
+.figcap p { margin: 0; color: var(--ink-2); font-size: var(--step--1); line-height: 1.65; }
+.figfoot { margin-top: 10px; font-size: var(--step--1); color: var(--muted); line-height: 1.6; }
+.figfoot.note { border-top: 1px solid var(--rule); padding-top: 8px; }
+.notelab { color: var(--muted); margin-right: 4px; }
+
+/* Table 1 */
+.tblwrap { overflow-x: auto; }
+table.sum { border-collapse: collapse; width: 100%; min-width: 860px; font-size: var(--step--1); }
+table.sum th.grp { text-align: center; border-bottom: 1px solid var(--rule); }
+table.sum th, table.sum td { padding: 7px 10px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top; }
+table.sum thead th { font-weight: 600; color: var(--ink-2); border-bottom: 1px solid var(--rule-strong); white-space: nowrap; }
+table.sum td.n { text-align: right; white-space: nowrap; }
+table.sum tr.fam td { padding-top: 14px; font-weight: 600; color: var(--ink); border-bottom: 0; }
+table.sum tr.fam td span { font-weight: 400; color: var(--muted); margin-left: 8px; }
+table.sum tbody td:first-child { white-space: nowrap; }
+table.sum .zero { color: var(--muted); }
+.mchip { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; margin-right: 8px; }
+.mchip i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.m1 i, i.m1 { background: var(--mech-1); }
+.m2 i, i.m2 { background: var(--mech-2); }
+.m3 i, i.m3 { background: var(--mech-3); }
+.m4 i, i.m4 { background: var(--mech-4); }
+.sidev { color: var(--mech-4); font-weight: 600; white-space: nowrap; }
+
+/* Fig 1 hypothesis flow */
+.flow { display: grid; gap: 14px; }
+.flowrow { display: grid; grid-template-columns: 7.5em minmax(0, 1fr); gap: 12px; align-items: start; }
+.flowrow .tag { font-family: var(--font-head); font-weight: 600; padding-top: 6px; }
+.chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 4px; }
+.sp { border: 1px solid var(--rule-strong); border-radius: 4px; padding: 5px 10px; background: var(--bg); font-weight: 600; white-space: nowrap; }
+.sp.goal { border-color: var(--accent); color: var(--accent); }
+.arrow { display: inline-grid; justify-items: center; gap: 0; padding: 0 4px; min-width: 7em; }
+.arrow .lab { font-size: var(--step--1); color: var(--ink-2); line-height: 1.35; text-align: center; }
+.arrow .shaft { width: 100%; height: 10px; position: relative; }
+.arrow .shaft::before { content: ""; position: absolute; left: 0; right: 6px; top: 4px; border-top: 1.5px solid var(--ink-2); }
+.arrow .shaft::after { content: ""; position: absolute; right: 0; top: 0; border-left: 8px solid var(--ink-2); border-top: 5px solid transparent; border-bottom: 5px solid transparent; }
+.arrow.md .shaft::before { border-top-style: dashed; }
+.arrow .ref { font-size: 11px; color: var(--muted); }
+@media (max-width: 640px) { .flowrow { grid-template-columns: 1fr; gap: 4px; } }
+
+/* controls */
+.controls { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin-bottom: 12px; }
+.ctl { display: inline-flex; align-items: center; gap: 8px; font-size: var(--step--1); color: var(--ink-2); }
+select { font: inherit; font-size: var(--step--1); color: var(--ink); background: var(--plate); border: 1px solid var(--rule-strong); border-radius: 4px; padding: 4px 26px 4px 8px; max-width: 100%; }
+.seg { display: inline-flex; border: 1px solid var(--rule-strong); border-radius: 5px; overflow: hidden; }
+.seg button { font: inherit; font-size: var(--step--1); background: transparent; color: var(--ink-2); border: 0; padding: 4px 12px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--rule-strong); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--plate); }
+.chipbtn { font: inherit; font-size: var(--step--1); display: inline-flex; gap: 6px; align-items: center; border: 1px solid var(--rule-strong); background: transparent; color: var(--ink-2); border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+.chipbtn[aria-pressed="false"] { opacity: 0.45; }
+.chipbtn i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+button.plain { font: inherit; font-size: var(--step--1); border: 1px solid var(--rule-strong); background: var(--plate); color: var(--ink); border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+button.plain:hover { border-color: var(--ink-2); }
+button.plain[aria-pressed="true"] { background: var(--ink); color: var(--plate); border-color: var(--ink); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: var(--step--1); color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.legend i.box { border-radius: 1px; width: 14px; height: 10px; }
+.legend i.asm-ring { background: transparent; border: 1.6px dashed var(--ink); box-sizing: border-box; }
+
+/* Fig 2 NAC bars */
+.nacgrid { display: grid; grid-template-columns: minmax(9em, 13em) minmax(0, 1fr) minmax(0, 1fr); gap: 0 18px; font-size: var(--step--1); }
+.nacgrid .hd { font-weight: 600; color: var(--ink-2); padding-bottom: 6px; border-bottom: 1px solid var(--rule-strong); }
+.nacgrid .fam { grid-column: 1 / -1; font-weight: 600; padding: 12px 0 2px; }
+.nacgrid .fam span { color: var(--muted); font-weight: 400; margin-left: 8px; }
+.nacgrid .lab { padding: 5px 0; white-space: nowrap; }
+.bar { position: relative; padding: 5px 0; }
+.bar .track { position: relative; height: 12px; background: color-mix(in srgb, var(--rule) 55%, transparent); border-radius: 2px; }
+.bar .two, .bar .nac { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; }
+.bar .two { background: var(--pt-two); opacity: 0.55; }
+.bar .nac { background: var(--pt-nac); }
+.bar .val { display: block; margin-top: 2px; color: var(--ink-2); font-variant-numeric: tabular-nums; line-height: 1.35; }
+.bar .val b { color: var(--ink); font-weight: 600; }
+.bar.restr .nac { background: color-mix(in srgb, var(--pt-nac) 70%, var(--plate)); }
+@media (max-width: 640px) {
+  .nacgrid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .nacgrid .lab { grid-column: 1 / -1; padding-bottom: 0; }
+  .nacgrid .hd.c0 { display: none; }
+}
+
+/* Fig 3 MD scatter */
+.thumbs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+@media (max-width: 860px) { .thumbs { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .thumbs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.thumb { border: 1px solid var(--rule); border-radius: 4px; padding: 6px 6px 4px; background: transparent; cursor: pointer; text-align: left; font: inherit; color: inherit; display: grid; gap: 2px; min-width: 0; }
+.thumb:hover { border-color: var(--rule-strong); }
+.thumb[aria-pressed="true"] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.thumb .t { font-size: 12px; font-weight: 600; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.thumb .s { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1.3; }
+.thumb canvas { width: 100%; aspect-ratio: 1.15 / 1; display: block; }
+.scatterbox { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; }
+@media (max-width: 860px) { .scatterbox { grid-template-columns: 1fr; } }
+.plot { position: relative; width: 100%; }
+.plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.plot svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.plot.big { aspect-ratio: 1.08 / 1; }
+.tsrow { display: grid; gap: 2px; }
+.tsrow .h { font-size: 12px; color: var(--ink-2); display: flex; justify-content: space-between; gap: 8px; }
+.tsrow .plot { height: 112px; }
+.tsset { display: grid; gap: 10px; }
+
+/* SVG chart text */
+svg text { fill: var(--ink-2); font-family: var(--font-body); font-size: 11px; }
+svg .axis line, svg .axis path { stroke: var(--rule-strong); }
+svg .grid line { stroke: var(--rule); }
+svg .lbl { fill: var(--ink-2); }
+svg .lbl-strong { fill: var(--ink); font-weight: 600; }
+svg .ax-title { fill: var(--muted); font-size: 11px; }
+
+/* Fig 4 strip */
+.strip svg { width: 100%; height: auto; display: block; }
+.strip .dot { stroke: var(--plate); stroke-width: 1.5; cursor: pointer; }
+.strip .dot.sel { stroke: var(--ink); stroke-width: 2.5; }
+.strip .dot.asm { stroke: var(--ink); stroke-width: 1.6; stroke-dasharray: 2.2 1.6; }
+g.route.asm .lv { stroke-dasharray: 5 2.5; }
+.mchip.asm i { background: transparent; border: 2px dashed var(--ink-2); box-sizing: border-box; }
+
+/* Fig 5 overlays */
+.panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; }
+@media (max-width: 700px) { .panels { grid-template-columns: 1fr; } }
+.panel { border: 1px solid var(--rule); border-radius: 4px; padding: 10px 10px 6px; min-width: 0; display: grid; gap: 4px; align-content: start; }
+.panel .ph { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.panel .ph b { font-size: var(--step-0); font-weight: 600; }
+.panel .ph span { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.panel select { width: 100%; }
+.panel svg { width: 100%; height: auto; display: block; }
+.panel.empty .note { font-size: var(--step--1); color: var(--muted); padding: 24px 4px; }
+.famhead { grid-column: 1 / -1; font-family: var(--font-head); font-weight: 600; margin-top: 6px; display: flex; gap: 10px; align-items: baseline; }
+.famhead span { font-family: var(--font-body); font-weight: 400; font-size: var(--step--1); color: var(--muted); }
+g.route { cursor: pointer; }
+g.route .lv { stroke-width: 2.4; stroke-linecap: round; }
+g.route .cn { stroke-width: 1; fill: none; }
+g.route .gap { stroke-dasharray: 2 3; }
+g.route .hit { stroke: transparent; stroke-width: 12; fill: none; }
+g.route.dim { opacity: 0.16; }
+g.route.hl .lv { stroke-width: 3.6; }
+g.route.hl .cn { stroke-width: 1.8; }
+g.route.sel .lv { stroke: var(--ink) !important; stroke-width: 3.6; }
+g.route.sel .cn { stroke: var(--ink) !important; stroke-width: 1.6; }
+g.route .unval { stroke-dasharray: 3 2; }
+
+/* Fig 6 detail */
+.detail { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 22px; }
+@media (max-width: 900px) { .detail { grid-template-columns: 1fr; } }
+.detail > * { min-width: 0; }
+.rdiag, #steptable { min-width: 0; overflow-x: auto; }
+.pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 8px; margin-bottom: 10px; }
+@media (max-width: 520px) { .pick { grid-template-columns: 1fr; } }
+.pick label { display: grid; gap: 2px; font-size: 11px; color: var(--muted); }
+.pick select { width: 100%; }
+.rinfo { font-size: var(--step--1); color: var(--ink-2); margin-bottom: 8px; line-height: 1.6; }
+.rdiag svg { width: 100%; height: auto; display: block; }
+.rdiag .lvbtn { cursor: pointer; }
+.rdiag .lvbtn:hover line.lv { stroke-width: 5; }
+.rdiag .lvbtn.cur line.lv { stroke: var(--accent) !important; }
+.rdiag .lvbtn.cur text.lv-l { fill: var(--accent); }
+table.steps, table.bonds { border-collapse: collapse; width: 100%; font-size: var(--step--1); margin-top: 10px; }
+table.steps th, table.steps td, table.bonds th, table.bonds td { padding: 5px 6px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top; }
+table.steps th, table.bonds th { color: var(--muted); font-weight: 400; white-space: nowrap; }
+table.bonds td.n, table.steps td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.bonds td.cur { font-weight: 600; color: var(--accent); }
+.badge { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 3px; border: 1px solid var(--rule-strong); color: var(--ink-2); white-space: nowrap; }
+.badge.ok { border-color: color-mix(in srgb, var(--mech-2) 60%, var(--rule)); }
+.badge.warn { border-color: var(--accent); color: var(--accent); }
+.molcol { display: grid; gap: 8px; align-content: start; min-width: 0; }
+.molbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.molbar .sep { width: 1px; height: 18px; background: var(--rule-strong); margin: 0 2px; }
+.molbox { position: relative; width: 100%; aspect-ratio: 1.12 / 1; border: 1px solid var(--rule-strong); border-radius: 4px; overflow: hidden; background: var(--mol-bg); }
+.molbox .mol { position: absolute; inset: 0; }
+.molbox .state { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: var(--step--1); pointer-events: none; }
+.molbox .cap { position: absolute; left: 10px; top: 8px; font-size: 12px; color: var(--ink-2); pointer-events: none; text-shadow: 0 0 3px var(--mol-bg), 0 0 3px var(--mol-bg); }
+.player { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.player input[type=range] { width: 100%; accent-color: var(--accent); }
+.player .fr { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; min-width: 6em; text-align: right; }
+.prof { position: relative; height: 140px; }
+.prof svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.prof .pt { cursor: pointer; }
+.hint { font-size: 12px; color: var(--muted); line-height: 1.55; }
+
+/* tooltip */
+.tip { position: fixed; z-index: 50; pointer-events: none; background: var(--ink); color: var(--plate); font-size: 12px; line-height: 1.5; padding: 6px 9px; border-radius: 4px; max-width: 320px; box-shadow: 0 4px 14px rgb(0 0 0 / 0.18); }
+.tip b { font-weight: 600; }
+
+details.supp { border-top: 1px solid var(--rule-strong); padding: 10px 0; }
+details.supp:last-of-type { border-bottom: 1px solid var(--rule-strong); }
+details.supp summary { cursor: pointer; font-weight: 600; font-family: var(--font-head); font-size: var(--step-1); list-style: none; display: flex; gap: 10px; align-items: baseline; }
+details.supp summary::before { content: "＋"; font-family: var(--font-num); color: var(--accent); }
+details.supp[open] summary::before { content: "－"; }
+details.supp .in { padding: 8px 0 4px 1.6em; }
+details.supp ul { margin: 0 0 10px; padding-left: 1.2em; }
+details.supp li { margin-bottom: 4px; }
+dl.terms { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; font-size: var(--step--1); }
+dl.terms dt { font-weight: 600; }
+dl.terms dd { margin: 0; color: var(--ink-2); }
+@media (max-width: 520px) { dl.terms { grid-template-columns: 1fr; } dl.terms dd { margin-bottom: 6px; } }
+.loading { color: var(--muted); font-size: var(--step--1); padding: 12px 0; }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+
+/* Fig 2 model building, Fig 3 MD starting structures */
+.buildgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 22px; align-items: start; }
+@media (max-width: 860px) { .buildgrid { grid-template-columns: 1fr; } }
+ol.steps { margin: 0; padding: 0; list-style: none; counter-reset: s; display: grid; gap: 10px; font-size: var(--step--1); line-height: 1.7; }
+ol.steps li { display: grid; grid-template-columns: 1.8em minmax(0, 1fr); }
+ol.steps li::before { counter-increment: s; content: counter(s); font-family: var(--font-num); color: var(--accent); font-weight: 600; }
+ol.steps b { font-weight: 600; }
+.startpick { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 12px; align-items: center; }
+.startpick .grp { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.startpick .grp > span { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.startgrid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 860px) { .startgrid { grid-template-columns: 1fr; } }
+#starttable td:nth-child(2) { width: 38%; }
+
+h4.subfig { font-family: var(--font-head); font-size: var(--step-0); font-weight: 600; margin: 22px 0 2px; }
+.ciplot, .rankplot { overflow-x: auto; }
+.ciplot svg { width: 100%; min-width: 600px; max-width: 760px; height: auto; display: block; }
+.ciplot .band { fill: var(--accent-soft); }
+#stripplot .okband { fill: color-mix(in srgb, var(--accent-soft) 60%, transparent); stroke: var(--accent); stroke-width: 1; stroke-dasharray: 4 3; }
+.ciplot .ci { stroke: var(--ink-2); stroke-width: 2; }
+.ciplot .pt { fill: var(--ink); }
+.ciplot .pt.direct { fill: var(--pt-nac); }
+.ciplot .zero { stroke: var(--rule-strong); }
+.ciplot .pt.diff { fill: var(--ink-2); }
+
+/* Fig 9 ranking map */
+.rankplot svg { width: 100%; min-width: 600px; max-width: 760px; height: auto; display: block; }
+.rankplot .iso { stroke: var(--rule-strong); stroke-dasharray: 4 4; fill: none; }
+.rankplot .link { stroke: var(--rule-strong); stroke-width: 1.2; }
+.rankplot .ci { stroke: var(--ink-2); stroke-width: 1.5; }
+.rankplot .arrow { fill: none; stroke: var(--ink-2); stroke-width: 1.5; }
+.rankplot .pt { cursor: default; }
+.rankplot .pt.direct { fill: var(--pt-nac); }
+.rankplot .pt.direct.bound { fill: var(--plate); stroke: var(--pt-nac); stroke-width: 2.5; }
+.rankplot .pt.s1 { fill: var(--plate); stroke: var(--ink); stroke-width: 2; }
+.rankplot .pt.s2 { fill: var(--ink); }
+.rankplot .pend { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 2 2; }
+.rankplot .pt.side { fill: var(--plate); stroke: var(--mech-4); stroke-width: 2; }
+.rankplot .sidelink { stroke: var(--mech-4); stroke-width: 1; stroke-dasharray: 2 3; }
+.legend i.ring { background: var(--plate); border: 2px solid var(--ink); box-sizing: border-box; }
+.legend i.ring.direct { border-color: var(--pt-nac); }
+.legend i.dash { width: 18px; height: 0; border-top: 1.5px dashed var(--rule-strong); border-radius: 0; }
+.legend i.solid { width: 18px; height: 0; border-top: 1.5px solid var(--rule-strong); border-radius: 0; }
+
+/* 報告の master が足す分。色・文字・枠は 8yh1 の report.css の変数を使い、8yh1 の頁に無い汎用の部品（箇条・小見出し・表・棒の図）だけを定義する。 */
+.prose.list { margin: 0 0 12px; padding-left: 1.3em; }
+.prose.list li { margin-bottom: 6px; }
+.prose.list ul { margin: 6px 0 0; padding-left: 1.2em; }
+section h3.sub { margin: 30px 0 8px; }
+code { font-family: var(--font-num); font-size: 0.92em; overflow-wrap: anywhere; }
+table.sum.gen { min-width: 0; }
+table.sum.gen tbody td:first-child { white-space: normal; }
+.plate img { display: block; max-width: 100%; height: auto; }
+.bars { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 12px; align-items: center; font-size: var(--step--1); }
+.bars .lab { color: var(--ink); white-space: nowrap; }
+.bars .track { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bars .bar { display: block; height: 16px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--mech-1); }
+.bars .bar.s2 { background: var(--pt-nac); }
+.bars .bar.s3 { background: var(--mech-2); }
+.bars .val { font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
+.barhead { font-weight: 600; font-size: var(--step--1); color: var(--ink-2); margin-bottom: 6px; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px 28px; }
+.legend { margin-bottom: 10px; }
+.legend i.box.s1 { background: var(--mech-1); }
+.legend i.box.s2 { background: var(--pt-nac); }
+.legend i.box.s3 { background: var(--mech-2); }
+details.supp .in .plate { margin-top: 10px; }
+@media (max-width: 640px) {
+  table.sum.gen thead th { white-space: normal; }
+  .bars { grid-template-columns: 1fr; }
+  .bars .lab { margin-top: 4px; white-space: normal; }
+}
+.plate + .prose, .plate + h3.sub { margin-top: 16px; }
+.fragment { min-width: 0; overflow-x: auto; }
+.fragment svg { display: block; width: 100%; height: auto; }
+.prose.list ol { margin: 6px 0 0; padding-left: 1.4em; }
+pre.code { margin: 0 0 14px; padding: 12px 14px; overflow-x: auto; background: var(--plate); border: 1px solid var(--rule); border-radius: 6px; font-family: var(--font-num); font-size: var(--step--1); line-height: 1.55; color: var(--ink); white-space: pre; }
+
+</style>
+<div class="wrap">
+<header class="top"><h1>酵素–基質複合体の候補と選定結果</h1><nav class="toc" aria-label="目次"><a href="#summary">要点</a><a href="#s1">問いと入力</a><a href="#s2">候補と検証結果</a><a href="#s3">選定と受渡し</a><a href="#s4">結論と次の確認</a><a href="#supp">補足</a></nav></header>
+<section id="summary" style="margin-top:8px"><h2>要点</h2><ol class="findings prose"><li><span><b>［候補の選定結果］。</b>［採用・保留・不採用の数と、その根拠］。</span></li><li><span><b>［化学構造の検証結果］。</b>［原子対応、結合・電荷・立体化学、保持成分の確認］。</span></li><li><span><b>［判断に影響する限界］。</b>［未解決の化学状態、予測・dockingの検証範囲］。</span></li></ol></section>
+<section id="s1"><h2><span class="sec">1</span>問いと入力</h2><p class="prose">［目的、酵素の生物学的会合体、基質と生成物の化学構造、化学状態、原著と構造ID。未修正の入力を保存する。］</p></section>
+<section id="s2"><h2><span class="sec">2</span>候補と検証結果</h2><div class="plate" id="tab1"><div class="figcap"><span class="fig">表 1</span><h3>候補の比較</h3><p>各行を原構造と検査結果に結び付ける</p></div><div class="tblwrap"><table class="sum gen"><thead><tr><th>候補・由来</th><th>基質・生成物と電荷</th><th>補因子・水・金属</th><th>構造検査と原子対応</th><th>採否と理由</th></tr></thead><tbody><tr><td>［候補ID］</td><td>［化学状態］</td><td>［保持成分］</td><td>［成功・失敗と根拠］</td><td>［採用・保留・不採用］</td></tr></tbody></table></div></div>
+<p class="prose">［失敗した候補と異なる化学状態も含めて各候補を示す。選定に必要な構造図または原子名、欠損の補修、元の構造からの変更を示す。］</p>
+<h3 class="sub">考察</h3>
+<p class="prose">［候補間の差と選定を支持する根拠。予測の信頼度やdocking順位だけで機構・結合精度を断定しない。］</p></section>
+<section id="s3"><h2><span class="sec">3</span>選定と受渡し</h2><p class="prose">［ユーザーが選んだ候補、選定理由、未解決の化学状態、md-flowへ渡す複合体・原子対応・由来。candidate_for_reviewはMD採用済みを意味しない。］</p></section>
+<section id="s4"><h2><span class="sec">4</span>結論と次の確認</h2><p class="prose">［問いへの回答、支持する検証結果、結論に影響する限界と次の確認。MDと軌跡解析の実行はmd-flowへ渡す。］</p></section>
+<section id="supp"><h2><span class="sec">5</span>補足</h2><details class="supp"><summary>方法と再現性</summary><div class="in small"><p class="prose">［入力とSHA-256、software/buildの版、原構造、反応の原子対応と参照SDF、正確なコマンド・設定・seed、予測modelとdatabaseのID、成功・失敗・除外の件数。］ ［各手法の原著・DOIと適用範囲。実行値を既定値と照合し、変更した値・理由・根拠を記載。探索用の仮の値を、科学的な採否基準と区別。］</p></div></details><details class="supp"><summary>根拠と未測定の事項</summary><div class="in small"><p class="prose">［原著・構造・化学状態の出典。未測定・対象外・失敗とその理由。外部共有版から私的情報を除く。］</p></div></details></section>
+</div>

@@ -1,0 +1,301 @@
+"""Load a backend-agnostic yaml config into ``RunInputs`` + per-backend cfg.
+
+The yaml schema (see plan/boltz_backend_v4.md §1 and plan/coupled_dock_v3.md §3):
+
+    backend: af3 | boltz
+    case: <str>
+    protein_fasta: <path>
+    ligand_entities:
+      <name>:
+        sdf: <path>     # OR
+        ccd: <code>
+    state_composition:
+      <state>: [<entity_name>, ...]
+    seeds: [<int>, ...]
+    protein_templates:
+      - path: <path>
+        chain_id: [<chain>, ...]
+        template_id: [<chain>, ...]
+        boltz_extra: { force: bool, threshold: float }
+    predict:
+      restraints:
+        <state>: <path>     # state -> restraints.json
+
+    # --- coupled-dock M1 (plan/coupled_dock_v3.md §3) ---
+    receptor: <path>                  # shared mode (default), mutually exclusive
+    receptors:                        # state-specific mode
+      <state>: <path>
+    pocket_json: <path>               # gnina box source
+    pocket_center: [x, y, z]          # fallback when pocket_json absent
+    pocket_size: [sx, sy, sz]
+    states:                           # per-state ligand SDF
+      <state>: <path>
+    maps:                             # AAM map(s) between state pairs
+      - sides: [<state_a>, <state_b>]
+        path: <path>
+    coupled:                          # run options
+      seed_state: <state>
+      bidirectional: bool
+      top_seed: int
+      multifragment_policy: static-merge | independent | multi-root
+      uff_relax_clash: bool
+      symmetry_strategy: auto | warn | fail
+
+    af3 / boltz:
+      <backend-specific knobs>
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import TypedDict
+
+from .run_inputs import LigandEntity, RunInputs, TemplateSpec
+
+log = logging.getLogger(__name__)
+
+
+_KNOWN_TOP_LEVEL_KEYS = frozenset(
+    {
+        # base seam (plan/boltz_backend_v4.md §1)
+        "backend",
+        "case",
+        "protein_fasta",
+        "ligand_entities",
+        "state_composition",
+        "seeds",
+        "protein_templates",
+        "predict",
+        "af3",
+        "boltz",
+        # coupled-dock extension (plan/coupled_dock_v3.md §3)
+        "receptor",
+        "receptors",
+        "receptors_pool",
+        "pocket_json",
+        "pocket_center",
+        "pocket_size",
+        "states",
+        "maps",
+        "coupled",
+    }
+)
+
+
+class LoadedConfig(TypedDict, total=False):
+    backend: str
+    inputs: RunInputs
+    cfg: dict
+    yaml_path: Path
+    raw: dict
+    coupled: dict | None
+
+
+def load_config(
+    yaml_path: Path,
+    *,
+    cli_restraints: dict[str, Path] | None = None,
+) -> LoadedConfig:
+    """Read ``yaml_path`` and return (backend, RunInputs, backend cfg, raw dict).
+
+    ``cli_restraints`` (from ``--restraints STATE=PATH``) takes precedence over
+    yaml ``predict.restraints`` per state (per-state replacement, not merge).
+    Paths are resolved relative to ``yaml_path``'s parent.
+    """
+    import yaml
+
+    raw = yaml.safe_load(yaml_path.read_text()) or {}
+    base = yaml_path.parent
+
+    backend = str(raw.get("backend", "")).strip()
+    if backend not in ("af3", "boltz"):
+        raise ValueError(
+            f"yaml `backend:` must be one of af3|boltz, got {backend!r}"
+        )
+
+    case = str(raw.get("case", "")).strip()
+    protein_fasta = _resolve(raw.get("protein_fasta"), base)
+    seeds = list(raw.get("seeds") or [])
+    if not isinstance(seeds, list) or not all(isinstance(s, int) for s in seeds):
+        raise ValueError("yaml `seeds:` must be a list of int")
+
+    ligand_entities = _parse_ligand_entities(raw.get("ligand_entities") or {}, base)
+    state_composition = {
+        str(state): [str(n) for n in (entries or [])]
+        for state, entries in (raw.get("state_composition") or {}).items()
+    }
+    protein_templates = _parse_templates(raw.get("protein_templates") or [], base)
+
+    yaml_restraints = (raw.get("predict") or {}).get("restraints") or {}
+    yaml_restraints = {
+        str(s): _resolve(p, base) for s, p in yaml_restraints.items()
+    }
+    if cli_restraints:
+        yaml_restraints.update(cli_restraints)
+    restraints = yaml_restraints or None
+
+    inputs = RunInputs(
+        case=case,
+        protein_fasta=protein_fasta,
+        ligand_entities=ligand_entities,
+        state_composition=state_composition,
+        seeds=seeds,
+        protein_templates=protein_templates,
+        restraints=restraints,
+    )
+    cfg = dict(raw.get(backend) or {})
+
+    unknown = sorted(set(raw) - _KNOWN_TOP_LEVEL_KEYS)
+    if unknown:
+        log.warning(
+            "load_config(%s): ignoring %d unknown top-level key(s): %s. "
+            "Typo? Known keys: %s",
+            yaml_path,
+            len(unknown),
+            unknown,
+            sorted(_KNOWN_TOP_LEVEL_KEYS),
+        )
+
+    coupled = _parse_coupled_block(raw, base)
+
+    return {
+        "backend": backend,
+        "inputs": inputs,
+        "cfg": cfg,
+        "yaml_path": yaml_path,
+        "raw": raw,
+        "coupled": coupled,
+    }
+
+
+def _parse_coupled_block(raw: dict, base: Path) -> dict | None:
+    """Collect the coupled-dock-related top-level yaml keys into one dict.
+
+    Returns ``None`` when the yaml has none of the coupled-mode keys, so
+    callers can quickly distinguish "vanilla predict yaml" from "coupled-dock
+    yaml" without scanning seven optional fields.
+
+    ``receptor`` (single path) and ``receptors`` (per-state map) are mutually
+    exclusive — having both set is a config bug and raises ``ValueError``.
+    """
+    receptor = raw.get("receptor")
+    receptors = raw.get("receptors")
+    receptors_pool = raw.get("receptors_pool")
+    pocket_json = raw.get("pocket_json")
+    pocket_center = raw.get("pocket_center")
+    pocket_size = raw.get("pocket_size")
+    states = raw.get("states")
+    maps = raw.get("maps")
+    coupled_opts = raw.get("coupled")
+
+    if all(
+        x is None
+        for x in (
+            receptor,
+            receptors,
+            receptors_pool,
+            pocket_json,
+            pocket_center,
+            pocket_size,
+            states,
+            maps,
+            coupled_opts,
+        )
+    ):
+        return None
+
+    if receptor is not None and receptors is not None:
+        raise ValueError(
+            "yaml `receptor:` (shared mode) and `receptors:` (state-specific mode) "
+            "are mutually exclusive. Pick exactly one."
+        )
+
+    out: dict = {}
+    if receptor is not None:
+        out["receptor"] = _resolve(receptor, base)
+    if receptors is not None:
+        out["receptors"] = {
+            str(state): _resolve(p, base) for state, p in receptors.items()
+        }
+    if receptors_pool is not None:
+        out["receptors_pool"] = [_resolve(p, base) for p in receptors_pool]
+    if pocket_json is not None:
+        out["pocket_json"] = _resolve(pocket_json, base)
+    if pocket_center is not None:
+        out["pocket_center"] = [float(v) for v in pocket_center]
+    if pocket_size is not None:
+        out["pocket_size"] = [float(v) for v in pocket_size]
+    if states is not None:
+        # Multi-entity support (v3.1): a state's value can be a list of SDF
+        # paths (e.g. R: [dmapp.sdf, indole.sdf]) for multi-entity reactions.
+        # We resolve every path under the yaml's base dir but keep the list
+        # shape; the cli layer applies Chem.CombineMols before run_coupled.
+        resolved_states: dict[str, object] = {}
+        for s, p in states.items():
+            key = str(s)
+            if isinstance(p, list):
+                resolved_states[key] = [_resolve(item, base) for item in p]
+            else:
+                resolved_states[key] = _resolve(p, base)
+        out["states"] = resolved_states
+    if maps is not None:
+        out["maps"] = [_parse_map_entry(m, base) for m in maps]
+    if coupled_opts is not None:
+        if not isinstance(coupled_opts, dict):
+            raise ValueError(
+                f"yaml `coupled:` must be a mapping, got {type(coupled_opts).__name__}"
+            )
+        out["options"] = dict(coupled_opts)
+    return out
+
+
+def _parse_map_entry(entry: dict | None, base: Path) -> dict:
+    entry = entry or {}
+    sides = entry.get("sides") or []
+    path = entry.get("path")
+    if path is None:
+        raise ValueError(f"yaml `maps:` entry needs a `path:` key (got {entry!r})")
+    return {
+        "sides": [str(s) for s in sides],
+        "path": _resolve(path, base),
+    }
+
+
+def _resolve(p: object, base: Path) -> Path:
+    if p is None:
+        raise ValueError("missing required path field")
+    pp = Path(str(p))
+    return pp if pp.is_absolute() else (base / pp)
+
+
+def _parse_ligand_entities(
+    block: dict, base: Path
+) -> dict[str, LigandEntity]:
+    out: dict[str, LigandEntity] = {}
+    for name, body in block.items():
+        body = body or {}
+        sdf = body.get("sdf")
+        ccd = body.get("ccd")
+        out[str(name)] = LigandEntity(
+            name=str(name),
+            sdf=_resolve(sdf, base) if sdf is not None else None,
+            ccd=str(ccd) if ccd is not None else None,
+        )
+    return out
+
+
+def _parse_templates(block: list, base: Path) -> list[TemplateSpec]:
+    out: list[TemplateSpec] = []
+    for entry in block:
+        entry = entry or {}
+        path = _resolve(entry.get("path"), base)
+        out.append(
+            TemplateSpec(
+                path=path,
+                chain_id=list(entry["chain_id"]) if entry.get("chain_id") else None,
+                template_id=list(entry["template_id"]) if entry.get("template_id") else None,
+                boltz_extra=dict(entry["boltz_extra"]) if entry.get("boltz_extra") else None,
+            )
+        )
+    return out

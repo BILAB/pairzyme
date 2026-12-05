@@ -6,7 +6,7 @@ Python API.
 
 | Skill | Topic |
 |---|---|
-| `enzyme-rx-pair` | Public entrypoint: existing structures, prediction/docking prerequisites, chemical validation and a reviewed handoff to md-flow |
+| `enzy-rx-pair` | Public entrypoint: existing structures, prediction/docking prerequisites, chemical validation and a reviewed handoff to md-flow |
 | `enzyrxpair-overview` | What enzyrxpair is, when to use it, how it differs from gnina / AF3 alone |
 | `enzyrxpair-cli` | Per-subcommand reference (map / predict / build / curate / validate / run) plus flag conventions |
 | `enzyrxpair-receptor-modes` | The five source modes — `af3 / apo / analogue / homologue / product` — and their ligand / pocket semantics |

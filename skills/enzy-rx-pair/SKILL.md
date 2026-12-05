@@ -1,5 +1,5 @@
 ---
-name: enzyme-rx-pair
+name: enzy-rx-pair
 description: Prepare, compare, and chemically validate enzyme–substrate or reactant/product complex candidates from existing structures, AF3/Boltz predictions, or docking. Use for atom mapping, receptor curation, and a reviewed complex handoff to md-flow; MD execution and trajectory analysis belong to md-flow.
 ---
 
@@ -7,7 +7,7 @@ description: Prepare, compare, and chemically validate enzyme–substrate or rea
 
 Use the installed `enzyrxpair` CLI and Python package. Preserve the original
 structures and expose alternative poses and chemical states for selection.
-The skill name is `enzyme-rx-pair`; the CLI executable and Python import remain
+The skill name is `enzy-rx-pair`; the CLI executable and Python import remain
 `enzyrxpair`.
 
 Before choosing settings or interpreting scores, read

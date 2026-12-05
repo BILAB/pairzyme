@@ -160,6 +160,6 @@ write_launcher("run_af3.sh", cfg)
 
 Run `enzyrxpair preflight --mode af3 --run-config af3.yaml` before inference.
 The Python runner resumes only a matching successful run.json with a final
-model; incomplete outputs are refused. Read the public `enzyme-rx-pair`
+model; incomplete outputs are refused. Read the public `enzy-rx-pair`
 skill's prediction reference for external prerequisites and provenance.
 Official schema: https://github.com/google-deepmind/alphafold3/blob/v3.0.1/docs/input.md

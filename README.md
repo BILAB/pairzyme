@@ -25,7 +25,7 @@ and its legacy `setuptools<70` requirement. AF3 / Boltz, gnina, Open Babel,
 model parameters, and databases are supplied separately. Check the actual
 installation with `enzyrxpair preflight --mode existing`, `--mode docking`,
 or `--mode af3 --run-config af3.yaml`. These checks do not run prediction
-or docking. See the `enzyme-rx-pair` skill for prerequisites and limits.
+or docking. See the `enzy-rx-pair` skill for prerequisites and limits.
 
 ## Usage
 
@@ -133,11 +133,11 @@ n_atoms_smiles, map_pdb_to_smiles}` block when `--verify-smiles` is set.
 
 ## Agent skills
 
-See [methods, primary references, and default-value rationale](skills/enzyme-rx-pair/references/methods_and_defaults.md)
+See [methods, primary references, and default-value rationale](skills/enzy-rx-pair/references/methods_and_defaults.md)
 for the implemented settings and their limits. Reports should cite primary
 papers for methods used and explain setting overrides and case-specific criteria.
 
-The public entrypoint is `skills/enzyme-rx-pair/SKILL.md`. It prepares
+The public entrypoint is `skills/enzy-rx-pair/SKILL.md`. It prepares
 enzyme complex candidates and a reviewed handoff to `md-flow`; MD and
 trajectory analysis stay downstream. Existing specialist skills remain
 available. The Python import and CLI remain `enzyrxpair`.
@@ -175,7 +175,7 @@ explicit ligand CONECT bond orders and compares the full heavy-atom graph,
 charge, hydrogen count, and stereochemistry; missing chemistry is not inferred
 from proximity. The optional closest-distance probe is informational.
 
-The bundled `skills/enzyme-rx-pair/assets/report-template.html` is a standalone
+The bundled `skills/enzy-rx-pair/assets/report-template.html` is a standalone
 report template with the shared report layout, typography, tables, and light/dark
 colors. Its adjacent `report-template.md` is the editable outline for candidate
 comparison, validation, interpretation, and the selected handoff.

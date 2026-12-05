@@ -10,7 +10,7 @@ allowed-tools: Read Grep Glob Bash
 Public handoff: this specialist workflow constructs and checks reaction
 mapping/projection candidates. An oracle-derived projection compared with
 that same oracle is a consistency check, not independent pose validation.
-Run `enzyrxpair validate` and review through `enzyme-rx-pair` before MD.
+Run `enzyrxpair validate` and review through `enzy-rx-pair` before MD.
 Distances and metal/water placements in the case examples below are not
 general acceptance criteria; use the supplied mechanism's chemical system.
 

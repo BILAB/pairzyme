@@ -11,7 +11,7 @@ allowed-tools: Read Grep Glob Bash
 Scope: `build-rp` and `project-curated` generate reaction-coordinate starting
 geometries. They do not independently dock or relax a product into a valid
 bound pose. Do not hand these projections directly to MD as accepted R/P
-pairs; validate each chemical state and review it through `enzyme-rx-pair`.
+pairs; validate each chemical state and review it through `enzy-rx-pair`.
 The projections contain no CONECT graph and remain diagnostic geometries.
 `project-curated` translates one uniquely identified residue at a time;
 intramolecular ring closure and ambiguous atom selections are unsupported.

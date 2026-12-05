@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "enzyme-rx-pair",
+  "name": "enzy-rx-pair",
   "version": "0.0.1-dev.0",
   "description": "Prepare and validate enzyme complex candidates with enzyrxpair and hand reviewed structures to md-flow."
 }

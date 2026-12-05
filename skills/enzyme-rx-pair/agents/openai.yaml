@@ -1,4 +1,0 @@
-interface:
-  display_name: "Enzyme reaction pairs"
-  short_description: "Prepare validated enzyme complex candidates"
-  default_prompt: "Use $enzyme-rx-pair to prepare enzyme–substrate candidates and an atom-mapped handoff for review before MD."

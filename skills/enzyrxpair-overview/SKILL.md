@@ -61,6 +61,6 @@ enzyrxpair --help
 enzyrxpair run --help            # one-command pipeline flags
 ```
 
-Use the public `enzyme-rx-pair` skill for chemical checks, provenance and
+Use the public `enzy-rx-pair` skill for chemical checks, provenance and
 review before handing a complex to `md-flow`. Without `--build-yaml`,
 `run` maps only; `build` requires a prepared receptor and pocket.

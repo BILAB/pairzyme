@@ -67,7 +67,7 @@ enzyrxpair preflight --mode af3 --run-config af3.yaml
 ```
 
 Preflight reports dependencies/paths only; it does not prove inference or
-docking. See `enzyme-rx-pair` for Codex/Claude skill/plugin installation.
+docking. See `enzy-rx-pair` for Codex/Claude skill/plugin installation.
 
 `pytest -q` (after `pip install -e ".[dev,docking]"`) runs the unit suite; the
 integration suite is gated on `ENZYRXPAIR_QMMM_DIR` plus `gnina` /

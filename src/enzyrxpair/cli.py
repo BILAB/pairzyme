@@ -2728,5 +2728,50 @@ def add_ligand_conect_cli(
     )
 
 
+@cli.command("sah-to-sam")
+@click.option("--pdb", "pdb_in", type=click.Path(exists=True, path_type=Path), required=True,
+              help="PDB containing the SAH residue (e.g. a crystal receptor).")
+@click.option("--chain", required=True, help="chain ID of the SAH residue")
+@click.option("--resseq", type=int, required=True, help="residue number of the SAH residue")
+@click.option("--resname", default="SAH", show_default=True, help="residue name to convert")
+@click.option("--out", "out_pdb", type=click.Path(path_type=Path), required=True,
+              help="output PDB with the residue renamed SAM and CE added")
+def sah_to_sam_cli(pdb_in: Path, chain: str, resseq: int, resname: str, out_pdb: Path) -> None:
+    """Add the S-methyl CE to SAH at the natural (S) sulfonium position -> SAM.
+
+    Prints a JSON report: sulfonium label (triple product and rdCIPLabeler)
+    and the closest protein heavy atom to CE. CE is not moved; review the
+    contact before docking.
+    """
+    from .receptor.cofactor_sam import sah_to_sam
+
+    try:
+        rep = sah_to_sam(pdb_in, chain, resseq, out_pdb, resname=resname)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(rep, indent=2))
+
+
+@cli.command("check-sam")
+@click.option("--pdb", "pdb_in", type=click.Path(exists=True, path_type=Path), required=True,
+              help="receptor PDB containing SAM")
+@click.option("--chain", default=None, help="limit to this chain")
+@click.option("--resseq", type=int, default=None, help="limit to this residue number")
+@click.option("--resname", default="SAM", show_default=True)
+def check_sam_cli(pdb_in: Path, chain: str | None, resseq: int | None, resname: str) -> None:
+    """Report the sulfonium configuration (natural = S) and CE contact of SAM.
+
+    Exit status 1 if any checked SAM is (R).
+    """
+    from .receptor.cofactor_sam import check_sam
+
+    try:
+        res = check_sam(pdb_in, chain=chain, resseq=resseq, resname=resname)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+    raise SystemExit(0 if all(r["natural"] for r in res) else 1)
+
+
 if __name__ == "__main__":  # pragma: no cover
     cli()

@@ -29,6 +29,10 @@ Explicit SSBOND/LINK, inter-residue CONECT, or mmCIF disulfide/covalent connecti
 because this path cannot preserve their full topology. Use an independently
 prepared, bond-validated receptor and keep the original connection evidence.
 
+For a SAH crystal that needs SAM, `enzyrxpair sah-to-sam` adds CE at the
+natural (S) sulfonium position; check any SAM receptor with `enzyrxpair check-sam`
+(the legacy RDKit `_CIPCode` can invert this sulfonium). Review the reported CE contact.
+
 For docking, install the separate `[docking]` extra and provide external
 `gnina` and `obabel` executables, then run:
 

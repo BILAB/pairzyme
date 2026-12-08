@@ -20,6 +20,8 @@ Top-level commands are flat; run `enzyrxpair --help` for the installed list.
 | `curate` (+ verify) | Curate + RDKit substruct match against canonical SMILES | add `--verify-smiles 'CCO...'` (and `--ligand RES` if not auto-detected) | JSON output also carries `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` |
 | `validate` | Structural check against explicit ligand chemistry and 3D stereo | `enzyrxpair validate --complex-pdb C.pdb --smiles 'CCO' --ligand-chain X --cofactor-resname SAM --cofactor-atom-name CE` | JSON checks + atom_mapping table; exit 1 on any defect; cofactor distances are informational |
 | `run` | Map, then build/validate only with `--build-yaml` | `enzyrxpair run -r 'CCO>>CC=O' --protein-fasta P.fa --build-yaml build.yaml --out out/` | `out/{map/mapping.json, build/, validate/, SESSION_LOG.md, REPORT.md}` |
+| `sah-to-sam` | Add the S-methyl CE to a crystal SAH at the natural (S) sulfonium position (checked by triple product and rdCIPLabeler) | `enzyrxpair sah-to-sam --pdb in.pdb --chain A --resseq 402 --out sam.pdb` | PDB with the residue renamed SAM + CE; JSON with label and closest protein atom to CE (CE is not moved) |
+| `check-sam` | Sulfonium configuration (natural = S) and CE contact of SAM in a receptor | `enzyrxpair check-sam --pdb receptor.pdb` | JSON per SAM; exit 1 if any SAM is (R) |
 
 ## Common flag conventions
 

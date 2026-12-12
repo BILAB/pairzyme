@@ -40,3 +40,26 @@ record the user's selection and remaining chemical decisions. Pass the
 selected original complex, mapping, full component inventory and provenance
 to `md-flow`. That skill owns parameterization, MD setup/execution and
 trajectory analyses. Keep atom correspondence across any downstream rename.
+
+## Before passing a docked complex to md-flow
+
+These checks come from the BezA (7FBO, SAM + GPP) run, where each one
+caused a wrong value or a lost step.
+
+- **Look up reactive atoms in `atom_mapping.json`, not by atom name.**
+  Atom names in a docked complex follow the PDBQT atom order (C1, C2, ...),
+  not the chemical numbering. In BezA the atom named `C6` was chemical C5
+  and chemical C6 was `C7`; distances were measured on the wrong atom twice.
+  Resolve each reactive atom from its SMILES index or map number.
+- **Restore the biochemical charge state before parameterization.** The
+  docking SMILES is the state that was docked (BezA docked a neutral
+  diphosphate). Set the intended state (GPP diphosphate −3, SAM +1) on the
+  selected pose, then check the summed partial charges against the
+  intended net charge.
+- **Place a metal that the structure lacks from a cited homologue.** When
+  the mechanism needs a metal absent from the source structure (7FBO has
+  no Mg²⁺), transfer the coordination pattern of a homologous structure
+  onto the docked donor atoms, not by whole-protein superposition alone
+  (in BezA that put Mg²⁺ on a serine). Record the source structure and
+  check the metal–donor distances after minimization and during MD;
+  `validate` does not test metal coordination.

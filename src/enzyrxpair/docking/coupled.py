@@ -696,6 +696,18 @@ class CoupledRunSpec:
     multipass: object | None = None  # docking.multipass_seed.MultipassSpec
 
 
+def _multipass_order_key(idx_and_c):
+    """Rank key that keeps the multipass MODEL order (= combined score).
+
+    ``idx`` is the candidate's position in seed-pose order. Only the worst
+    per-state clash count can move a candidate down; MCS RMSD and affinity
+    are not used, so they cannot overturn the NAC-aware multipass order.
+    """
+    idx, c = idx_and_c
+    max_clash = max(c.clash_count.values()) if c.clash_count else 0
+    return (max_clash, idx)
+
+
 def run_coupled(
     spec: CoupledRunSpec,
     *,
@@ -779,11 +791,12 @@ def run_coupled(
     # single seed-dock gnina call with N gnina invocations (varied
     # ``--seed``), filter by cofactor NAC distance, and write the top-K
     # survivors as the seed-dock output PDBQT.
-    if (
+    multipass_active = (
         getattr(spec, "multipass", None) is not None
         and getattr(spec.multipass, "enabled", False)
         and spec.map_json_path is not None
-    ):
+    )
+    if multipass_active:
         from .multipass_seed import run_multipass_seed_dock
         run_multipass_seed_dock(
             per_state_receptor_pdbqt[seed_state],
@@ -1078,8 +1091,17 @@ def run_coupled(
         rd_spread = max(rd_values) - min(rd_values)
         use_rd_primary = rd_spread > reactive_d_guard_gap
 
+    # Multipass (L5) with the default selector: the synthetic PDBQT is
+    # already ordered by the multipass combined score (affinity + NAC
+    # distance term), and ``candidates`` follows that MODEL order. Keep it:
+    # only the physical clash screen may move a candidate down; MCS RMSD and
+    # affinity must not overturn the NAC-aware order.
+    preserve_multipass_order = multipass_active and spec.pose_selector == "default"
+
     def _rank_key(idx_and_c):
         idx, c = idx_and_c
+        if preserve_multipass_order:
+            return _multipass_order_key(idx_and_c)
         max_clash = max(c.clash_count.values()) if c.clash_count else 0
         max_mcs = max(c.mcs_rmsd_pocket.values()) if c.mcs_rmsd_pocket else 0.0
         aff_sum = score_total(c.affinity_by_state)
@@ -1107,6 +1129,9 @@ def run_coupled(
         "states": spec.states,
         "seed_state": spec.seed_state,
         "bidirectional": spec.bidirectional,
+        "candidate_order": (
+            "multipass_combined_score" if preserve_multipass_order else spec.pose_selector
+        ),
         "candidates": [
             {
                 "rank": i + 1,

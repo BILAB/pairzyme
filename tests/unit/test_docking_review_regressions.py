@@ -346,3 +346,66 @@ def test_bridge_pipeline_uses_verified_pdbqt_and_restores_native_graphs(tmp_path
         actual = Chem.MolFromPDBFile(str(output), removeHs=True, proximityBonding=False)
         assert Chem.MolToSmiles(actual) == Chem.MolToSmiles(Chem.RemoveHs(native))
 
+
+
+@pytest.mark.parametrize("multipass", [True, False])
+def test_coupled_final_candidate_keeps_multipass_order(tmp_path, monkeypatch, multipass):
+    """Multipass MODEL order (combined score) survives the final ranking.
+
+    MODEL 1 is the NAC-aware first choice (affinity -5.0); MODEL 2 scores
+    better by affinity alone (-9.0). With multipass the final candidate is
+    MODEL 1; without multipass the default (clash, MCS, affinity) key picks
+    MODEL 2, as before.
+    """
+    from enzyrxpair.docking import multipass_seed
+
+    mock_receptor(monkeypatch)
+    from dataclasses import replace
+
+    spec = replace(run_spec(tmp_path, interspersed=False), top_seed=2)
+    if multipass:
+        (tmp_path / "map.json").write_text("{}")
+        spec = replace(spec, map_json_path=tmp_path / "map.json",
+                       multipass=MultipassSpec(enabled=True))
+
+    def two_models(ligand):
+        text = Path(ligand).read_text()
+        first = pose(text).replace("-7.0 0.0 0.0", "-5.0 0.0 0.0")
+        second = pose(text, translate=0.5).replace("MODEL        1", "MODEL        2")
+        return first + second.replace("-7.0 0.0 0.0", "-9.0 0.0 0.0")
+
+    def fake_multipass(_rec_pdbqt, _rec_pdb, ligand, out, **kwargs):
+        Path(out).write_text(two_models(ligand))
+        return {}
+
+    monkeypatch.setattr(multipass_seed, "run_multipass_seed_dock", fake_multipass)
+
+    def dock(_receptor, ligand, output, **kwargs):
+        if kwargs.get("score_only"):
+            Path(output).write_text(pose(Path(ligand).read_text()))
+        else:
+            Path(output).write_text(two_models(ligand))
+
+    result = coupled.run_coupled(spec, run_gnina_fn=dock)
+    assert len(result.candidates) == 2
+    expected = -5.0 if multipass else -9.0
+    assert result.final_candidate.affinity_by_state["R"] == pytest.approx(expected)
+    data = json.loads(result.summary_json.read_text())
+    assert data["candidate_order"] == ("multipass_combined_score" if multipass else "default")
+
+
+def test_multipass_order_key_moves_only_clashing_candidates_down():
+    """Affinity and MCS RMSD do not reorder multipass candidates; clashes do."""
+    def cand(aff, mcs, clash):
+        return coupled.CoupledCandidate(
+            seed_state="R", affinity_by_state={"R": aff, "P": aff},
+            mcs_rmsd_pocket={"R": 0.0, "P": mcs}, mcs_rmsd_intrinsic={},
+            clash_count={"R": 0, "P": clash}, status="consensus")
+    cands = [cand(-5.0, 1.5, 0),   # multipass rank 1 (best combined score)
+             cand(-9.0, 0.1, 0),   # better affinity and MCS, rank 2
+             cand(-12.0, 0.0, 2)]  # clashes -> last
+    order = [i for i, _ in sorted(enumerate(cands), key=coupled._multipass_order_key)]
+    assert order == [0, 1, 2]
+    cands.insert(0, cand(-15.0, 0.0, 1))
+    order = [i for i, _ in sorted(enumerate(cands), key=coupled._multipass_order_key)]
+    assert order == [1, 2, 0, 3]

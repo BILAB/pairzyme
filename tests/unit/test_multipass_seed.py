@@ -261,6 +261,10 @@ def test_run_multipass_seed_dock_smoke(tmp_path: Path) -> None:
     assert out_text.count("MODEL 1") >= 1
     assert "MODEL 2" in out_text
     assert "MODEL 3" in out_text
+    # The angle is off by default: not measured, not filtered.
+    assert summary["nac_angle_min"] is None
+    assert summary["angle_histogram_counts"] is None
+    assert all(r["nac_angle_deg"] is None for r in top)
 
 
 def test_run_multipass_seed_dock_all_rejected_raises(tmp_path: Path) -> None:
@@ -301,3 +305,135 @@ def test_run_multipass_seed_dock_all_rejected_raises(tmp_path: Path) -> None:
             cpu=1,
             run_gnina_fn=fake_gnina,
         )
+
+
+# ---------------------------------------------------------------------------
+# In-line angle (leaving atom – cofactor reactive atom ··· acceptor)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_multipass_yaml_angle_keys() -> None:
+    spec = resolve_multipass_yaml({"enabled": True})
+    assert spec.cofactor_leaving_atom_name is None
+    assert spec.nac_angle_min_deg is None
+    spec = resolve_multipass_yaml(
+        {"enabled": True, "cofactor_leaving_atom_name": "SD", "nac_angle_min_deg": 150}
+    )
+    assert spec.cofactor_leaving_atom_name == "SD"
+    assert spec.nac_angle_min_deg == pytest.approx(150.0)
+
+
+def test_multipass_angle_threshold_requires_leaving_atom() -> None:
+    with pytest.raises(ValueError, match="cofactor_leaving_atom_name"):
+        MultipassSpec(enabled=True, nac_angle_min_deg=150.0)
+
+
+def _sam_receptor(tmp_path: Path) -> Path:
+    """SAM CE at the origin, SD on -x: acceptor on +x is in-line (180°)."""
+    receptor_pdb = tmp_path / "receptor.pdb"
+    receptor_pdb.write_text(
+        "HETATM 1000  SD  SAM C   1      -1.800   0.000   0.000  1.00 50.0           S  \n"
+        "HETATM 1001  CE  SAM C   1       0.000   0.000   0.000  1.00 50.0           C  \n"
+        "END\n"
+    )
+    return receptor_pdb
+
+
+_BEZA_ACCEPTOR_ROW = 8   # heavy-atom index of map 9 in the bezA R SMILES
+_N_HEAVY = 19
+
+
+def _heavy_pose(affinity: float, acceptor_xyz) -> str:
+    """PDBQT MODEL with the acceptor row at ``acceptor_xyz``, others far away."""
+    lines = ["MODEL 1", f"REMARK VINA RESULT: {affinity:.3f} 0.000 0.000"]
+    for i in range(_N_HEAVY):
+        x, y, z = acceptor_xyz if i == _BEZA_ACCEPTOR_ROW else (30.0 + i, 30.0, 30.0)
+        lines.append(f"HETATM{i + 1:5d}  C   UNL X   1    {x:8.3f}{y:8.3f}{z:8.3f}"
+                     f"  1.00  0.00     0.000 C ")
+    return "\n".join([*lines, "ENDMDL", ""])
+
+
+def _run_angle_case(tmp_path, monkeypatch, seed_to_pose, **spec_kwargs):
+    """Driver run with the external engine and the Meeko identity layer mocked.
+
+    Atom identity is covered by the Meeko-backed tests; here the pose rows
+    are the heavy atoms in file order so the angle logic runs without Meeko.
+    """
+    from enzyrxpair.aam import mapping
+    from enzyrxpair.docking import coupled
+
+    monkeypatch.setattr(coupled, "_pdbqt_smiles_map", lambda block: (None, {}))
+    monkeypatch.setattr(coupled, "_pdbqt_coordinates_by_source",
+                        lambda source, ref, block: _pdbqt_heavy_xyz(block))
+    monkeypatch.setattr(mapping, "bridge_smiles_to_sdf",
+                        lambda mol, source: {i: i for i in range(mol.GetNumAtoms())})
+
+    map_path = tmp_path / "map.json"
+    map_path.write_text(json.dumps(_bezA_map_json()))
+    ligand_path = tmp_path / "lig.pdbqt"
+    ligand_path.write_text(_heavy_pose(0.0, (0.0, 0.0, 0.0)))
+
+    def fake_gnina(receptor, ligand, out, *, seed, **kwargs):
+        affinity, acceptor_xyz = seed_to_pose[seed]
+        Path(out).write_text(_heavy_pose(affinity, acceptor_xyz))
+        return Path(out)
+
+    spec = MultipassSpec(
+        enabled=True, n_seeds=len(seed_to_pose), nac_threshold_aa=5.0,
+        return_top_k=3, cofactor_leaving_atom_name="SD", **spec_kwargs,
+    )
+    return run_multipass_seed_dock(
+        receptor_pdbqt=tmp_path / "fake.pdbqt",
+        receptor_pdb=_sam_receptor(tmp_path),
+        ligand_pdbqt=ligand_path,
+        ligand_mol=object(),   # skips the SMILES-only ambiguity check
+        out_pdbqt=tmp_path / "seed_dock.pdbqt",
+        spec=spec,
+        pocket_center=(0.0, 0.0, 0.0),
+        pocket_size=(20.0, 20.0, 20.0),
+        map_json_path=map_path,
+        num_modes=1,
+        exhaustiveness=1,
+        cpu=1,
+        run_gnina_fn=fake_gnina,
+    )
+
+
+def test_run_multipass_records_angle_without_filter(tmp_path: Path, monkeypatch) -> None:
+    """Leaving atom set, no threshold: angles are recorded, nothing is dropped."""
+    summary = _run_angle_case(tmp_path, monkeypatch, {
+        1: (-9.0, (0.0, 3.0, 0.0)),   # 3.0 Å, side-on (90°)
+        2: (-6.0, (3.5, 0.0, 0.0)),   # 3.5 Å, in-line (180°)
+    })
+    assert summary["n_passed"] == 2
+    top = summary["top_k"]
+    assert [r["seed"] for r in top] == [1, 2]      # combined-score order kept
+    assert top[0]["nac_angle_deg"] == pytest.approx(90.0, abs=0.1)
+    assert top[1]["nac_angle_deg"] == pytest.approx(180.0, abs=0.1)
+    assert summary["nac_angle_min"] == pytest.approx(90.0, abs=0.1)
+    assert summary["nac_angle_max"] == pytest.approx(180.0, abs=0.1)
+    assert sum(summary["angle_histogram_counts"]) == 2
+    assert summary["spec"]["cofactor_leaving_atom_name"] == "SD"
+    assert summary["spec"]["nac_angle_min_deg"] is None
+
+
+def test_run_multipass_angle_filter_drops_side_on_pose(tmp_path: Path, monkeypatch) -> None:
+    """The better-scoring 90° pose is removed by nac_angle_min_deg=150."""
+    summary = _run_angle_case(tmp_path, monkeypatch, {
+        1: (-9.0, (0.0, 3.0, 0.0)),   # 90°  -> rejected
+        2: (-6.0, (3.5, 0.0, 0.0)),   # 180° -> kept
+        3: (-8.0, (2.5, 2.5, 0.0)),   # 135° -> rejected
+    }, nac_angle_min_deg=150.0)
+    assert summary["n_passed_distance"] == 3
+    assert summary["n_passed"] == 1
+    assert [r["seed"] for r in summary["top_k"]] == [2]
+    out_text = (tmp_path / "seed_dock.pdbqt").read_text()
+    assert out_text.count("MODEL") == 1
+
+
+def test_run_multipass_angle_filter_all_rejected_raises(tmp_path: Path, monkeypatch) -> None:
+    with pytest.raises(RuntimeError, match=r"passed NAC angle >= 150\.0°.*best angle found: 135\.0°"):
+        _run_angle_case(tmp_path, monkeypatch, {
+            1: (-9.0, (0.0, 3.0, 0.0)),
+            2: (-8.0, (2.5, 2.5, 0.0)),
+        }, nac_angle_min_deg=150.0)

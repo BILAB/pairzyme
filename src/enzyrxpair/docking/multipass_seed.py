@@ -29,7 +29,11 @@ Algorithm:
    (via the pdbqt block parser) and the Euclidean distance to the cofactor
    reactive atom. Build a histogram, record per-pose `(seed, mode, affinity,
    nac_distance_aa)`.
-5. Reject poses with ``nac > nac_threshold_aa``.
+5. Reject poses with ``nac > nac_threshold_aa``. Optionally (when
+   ``cofactor_leaving_atom_name`` is set) measure the in-line angle
+   leaving atom – cofactor reactive atom ··· acceptor (SAM: SD–CE···C) for
+   the same acceptor used for the distance, record it, and (when
+   ``nac_angle_min_deg`` is set) reject poses below that angle.
 6. Combined score = ``affinity + nac_score_weight * (nac - nac_target_aa)``
    (lower-better; gnina affinity is already lower-better). Default weight 1.0.
 7. Keep top-K by combined score, emit a synthetic gnina-format PDBQT
@@ -69,6 +73,21 @@ class MultipassSpec:
     nac_target_aa: float = 3.0       # "ideal" NAC distance (Å); below = bonus
     ligand_chain: str = "X"          # docked ligand chain in complex PDBs
     base_seed: int = 1               # gnina --seed = base_seed .. base_seed+N-1
+    # Optional in-line (SN2) angle: leaving atom – cofactor reactive atom ···
+    # substrate acceptor, e.g. SAM SD–CE···C. ``None`` (default) = not
+    # measured, so existing configurations give identical results. The angle
+    # filter ``nac_angle_min_deg`` needs ``cofactor_leaving_atom_name``.
+    # There is no package default for the threshold; published methyl-
+    # transfer NAC definitions are examples only, e.g. S–C–O > 165° for COMT
+    # (Lau & Bruice 1998) or 180° ± 15° for PRMT1 (Price 2021).
+    cofactor_leaving_atom_name: Optional[str] = None
+    nac_angle_min_deg: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.nac_angle_min_deg is not None and not self.cofactor_leaving_atom_name:
+            raise ValueError(
+                "multipass: nac_angle_min_deg requires cofactor_leaving_atom_name"
+            )
 
 
 @dataclass
@@ -81,6 +100,9 @@ class PoseRecord:
     nac_distance_aa: float    # cofactor reactive atom -> substrate acceptor atom (Å)
     combined_score: float     # affinity + nac_score_weight * (nac - nac_target)
     pdbqt_block: str          # the MODEL...ENDMDL block (for re-emission)
+    # leaving atom – cofactor reactive atom ··· acceptor angle (degrees) for
+    # the closest acceptor; None when cofactor_leaving_atom_name is unset.
+    nac_angle_deg: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +242,37 @@ def cofactor_reactive_xyz(
     return None
 
 
+def cofactor_atom_xyz_in_residue(
+    receptor_pdb: Path, resname: str, anchor_atom_name: str, atom_name: str
+) -> Optional[tuple[float, float, float]]:
+    """Return xyz of ``atom_name`` in the same residue (chain, resseq,
+    insertion code) as the first HETATM ``resname``/``anchor_atom_name``.
+
+    Used for the cofactor leaving atom, so that the angle is measured inside
+    the cofactor whose reactive atom gives the distance.
+    """
+    anchor = anchor_atom_name.strip().upper()
+    target = atom_name.strip().upper()
+    target_res = resname.strip().upper()
+    lines = [
+        ln for ln in Path(receptor_pdb).read_text().splitlines()
+        if ln.startswith("HETATM") and ln[17:20].strip().upper() == target_res
+    ]
+    residue = next(
+        (ln[21:27] for ln in lines if ln[12:16].strip().upper() == anchor), None
+    )
+    if residue is None:
+        return None
+    for line in lines:
+        if line[21:27] != residue or line[12:16].strip().upper() != target:
+            continue
+        try:
+            return (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+        except ValueError:
+            continue
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Per-pose acceptor atom xyz from a gnina PDBQT MODEL block
 # ---------------------------------------------------------------------------
@@ -260,6 +313,22 @@ def _distance(
     )
 
 
+def _angle_deg(
+    a: tuple[float, float, float],
+    vertex: tuple[float, float, float],
+    b: tuple[float, float, float],
+) -> float:
+    """Angle a–vertex–b in degrees (0–180)."""
+    u = [a[i] - vertex[i] for i in range(3)]
+    v = [b[i] - vertex[i] for i in range(3)]
+    nu = math.sqrt(sum(x * x for x in u))
+    nv = math.sqrt(sum(x * x for x in v))
+    if nu == 0.0 or nv == 0.0:
+        return float("nan")
+    c = sum(u[i] * v[i] for i in range(3)) / (nu * nv)
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
 # ---------------------------------------------------------------------------
 # Main driver — run gnina N times, filter by NAC, emit synthetic PDBQT
 # ---------------------------------------------------------------------------
@@ -288,8 +357,13 @@ def run_multipass_seed_dock(
     ``out_dir`` (defaults to ``out_pdbqt.parent``) hosts per-seed scratch
     PDBQTs and a histogram json (``multipass_histogram.json``) for the user.
 
+    When ``spec.cofactor_leaving_atom_name`` is set, the in-line angle
+    leaving atom – cofactor reactive atom ··· acceptor is recorded per pose
+    (closest acceptor) and, when ``spec.nac_angle_min_deg`` is set, poses
+    below it are rejected after the distance filter.
+
     Returns a summary dict with NAC histogram, pass-rate, and top-K records.
-    Raises ``RuntimeError`` if no poses survive the threshold.
+    Raises ``RuntimeError`` if no poses survive the distance or angle filter.
     """
     from .gnina import parse_gnina_pdbqt, run_gnina as _real_run_gnina
     from .coupled import _pdbqt_smiles_map, _pdbqt_coordinates_by_source
@@ -349,6 +423,19 @@ def run_multipass_seed_dock(
             f"{receptor_pdb.name}"
         )
 
+    leaving_xyz = None
+    if spec.cofactor_leaving_atom_name:
+        leaving_xyz = cofactor_atom_xyz_in_residue(
+            receptor_pdb, spec.cofactor_resname, spec.cofactor_atom_name,
+            spec.cofactor_leaving_atom_name,
+        )
+        if leaving_xyz is None:
+            raise RuntimeError(
+                f"multipass_seed: cofactor leaving atom {spec.cofactor_resname}/"
+                f"{spec.cofactor_leaving_atom_name} not found as HETATM in the "
+                f"residue of {spec.cofactor_atom_name} in {receptor_pdb.name}"
+            )
+
     log.info(
         "multipass_seed: acceptor idxs=%s, cofactor %s/%s xyz=(%.3f, %.3f, %.3f)",
         acceptor_idxs,
@@ -407,6 +494,11 @@ def run_multipass_seed_dock(
                 n_skipped_oob += 1
                 continue
             d = min(per_acceptor)
+            angle = None
+            if leaving_xyz is not None:
+                # Same acceptor as the distance (closest one when several).
+                closest = acceptor_rows[per_acceptor.index(d)]
+                angle = _angle_deg(leaving_xyz, cof_xyz, pose_xyz[closest])
             combined = (
                 p.affinity
                 + spec.nac_score_weight * (d - spec.nac_target_aa)
@@ -419,6 +511,7 @@ def run_multipass_seed_dock(
                     nac_distance_aa=d,
                     combined_score=combined,
                     pdbqt_block=p.pdbqt_block,
+                    nac_angle_deg=angle,
                 )
             )
             n_total += 1
@@ -433,6 +526,17 @@ def run_multipass_seed_dock(
     # 4) NAC histogram (every harvested pose, pre-filter).
     nac_vals = [r.nac_distance_aa for r in records]
     histogram = _bin_distances(nac_vals, bins=(0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0, math.inf))
+    angle_vals = [
+        r.nac_angle_deg for r in records
+        if r.nac_angle_deg is not None and not math.isnan(r.nac_angle_deg)
+    ]
+
+    def _fmt_angle(r: PoseRecord) -> str:
+        return "n/a" if r.nac_angle_deg is None else f"{r.nac_angle_deg:.1f}°"
+
+    def _angle_or_neg(r: PoseRecord) -> float:
+        a = r.nac_angle_deg
+        return -1.0 if a is None or math.isnan(a) else a
 
     # 5) Filter by threshold.
     kept = [r for r in records if r.nac_distance_aa <= spec.nac_threshold_aa]
@@ -442,9 +546,28 @@ def run_multipass_seed_dock(
         raise RuntimeError(
             f"multipass_seed: 0 of {n_total} poses passed NAC threshold "
             f"{spec.nac_threshold_aa:.2f} Å (best NAC found: "
-            f"{best.nac_distance_aa:.2f} Å, affinity {best.affinity:.2f}); "
+            f"{best.nac_distance_aa:.2f} Å, angle {_fmt_angle(best)}, "
+            f"affinity {best.affinity:.2f}); "
             f"increase n_seeds, exhaustiveness, or relax threshold"
         )
+    n_passed_distance = len(kept)
+    if spec.nac_angle_min_deg is not None:
+        kept_angle = [r for r in kept if _angle_or_neg(r) >= spec.nac_angle_min_deg]
+        if not kept_angle:
+            best_angle = max(kept, key=_angle_or_neg)
+            best_dist = min(kept, key=lambda r: r.nac_distance_aa)
+            raise RuntimeError(
+                f"multipass_seed: 0 of {n_passed_distance} poses within NAC "
+                f"threshold {spec.nac_threshold_aa:.2f} Å passed NAC angle "
+                f">= {spec.nac_angle_min_deg:.1f}° "
+                f"({spec.cofactor_leaving_atom_name}-{spec.cofactor_atom_name}"
+                f"···acceptor; best angle found: {_fmt_angle(best_angle)} at "
+                f"{best_angle.nac_distance_aa:.2f} Å, affinity "
+                f"{best_angle.affinity:.2f}; best NAC found: "
+                f"{best_dist.nac_distance_aa:.2f} Å at {_fmt_angle(best_dist)}); "
+                f"increase n_seeds, exhaustiveness, or relax the angle threshold"
+            )
+        kept = kept_angle
 
     # 6) Rerank by combined score and keep top_k.
     kept.sort(key=lambda r: r.combined_score)
@@ -460,6 +583,10 @@ def run_multipass_seed_dock(
                 fh.write("\n")
 
     # 8) Histogram + summary json for the user (next to out_pdbqt).
+    angle_hist = (
+        _bin_distances(angle_vals, bins=(0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 165.0, math.inf))
+        if angle_vals else None
+    )
     summary = {
         "spec": {
             "n_seeds": spec.n_seeds,
@@ -470,6 +597,8 @@ def run_multipass_seed_dock(
             "nac_score_weight": spec.nac_score_weight,
             "nac_target_aa": spec.nac_target_aa,
             "base_seed": spec.base_seed,
+            "cofactor_leaving_atom_name": spec.cofactor_leaving_atom_name,
+            "nac_angle_min_deg": spec.nac_angle_min_deg,
         },
         "acceptor_heavy_idxs": acceptor_idxs,
         "acceptor_source_rows": acceptor_rows,
@@ -477,6 +606,7 @@ def run_multipass_seed_dock(
         "cofactor_xyz": list(cof_xyz),
         "n_total_poses": n_total,
         "n_skipped_oob": n_skipped_oob,
+        "n_passed_distance": n_passed_distance,
         "n_passed": len(kept),
         "pass_rate": len(kept) / max(1, n_total),
         "nac_min": min(nac_vals),
@@ -484,6 +614,13 @@ def run_multipass_seed_dock(
         "nac_mean": sum(nac_vals) / len(nac_vals),
         "histogram_bins_aa": list(histogram["bin_edges"]),
         "histogram_counts": list(histogram["counts"]),
+        # In-line angle distribution over every harvested pose (pre-filter);
+        # None when cofactor_leaving_atom_name is unset.
+        "nac_angle_min": min(angle_vals) if angle_vals else None,
+        "nac_angle_max": max(angle_vals) if angle_vals else None,
+        "nac_angle_mean": sum(angle_vals) / len(angle_vals) if angle_vals else None,
+        "angle_histogram_bins_deg": list(angle_hist["bin_edges"]) if angle_hist else None,
+        "angle_histogram_counts": list(angle_hist["counts"]) if angle_hist else None,
         "top_k": [
             {
                 "rank": i + 1,
@@ -492,6 +629,7 @@ def run_multipass_seed_dock(
                 "affinity_kcal_mol": r.affinity,
                 "nac_distance_aa": r.nac_distance_aa,
                 "combined_score": r.combined_score,
+                "nac_angle_deg": r.nac_angle_deg,
             }
             for i, r in enumerate(top)
         ],
@@ -556,4 +694,12 @@ def resolve_multipass_yaml(block: dict) -> MultipassSpec:
         nac_target_aa=float(block.get("nac_target_aa", 3.0)),
         ligand_chain=str(block.get("ligand_chain", "X")),
         base_seed=int(block.get("base_seed", 1)),
+        cofactor_leaving_atom_name=(
+            str(block["cofactor_leaving_atom_name"])
+            if block.get("cofactor_leaving_atom_name") else None
+        ),
+        nac_angle_min_deg=(
+            float(block["nac_angle_min_deg"])
+            if block.get("nac_angle_min_deg") is not None else None
+        ),
     )

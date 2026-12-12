@@ -24,6 +24,14 @@ pip install -e '.[docking,mapping]'
 For docking, separately provision `gnina` and `obabel` binaries using their
 upstream installation instructions and make them available on PATH.
 
+gnina GPU builds load cuDNN at start-up. A node can lack the library even
+when the login node has it, so `preflight` on the login node can pass while
+a batch job fails with `libcudnn.so.9: cannot open shared object file`
+(gnina v1.3.3). Run `gnina --version` inside a test job on the target
+node, and if cuDNN is missing, add the environment's cuDNN/CUDA library
+directories (for pip-installed wheels, `site-packages/nvidia/cudnn/lib`
+and the matching `nvidia/cu*/lib`) to `LD_LIBRARY_PATH` in the job script.
+
 The package does not download gnina. RXNMapper may fetch its model when
 first instantiated; keep it optional for existing-structure workflows.
 

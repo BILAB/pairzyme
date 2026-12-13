@@ -41,6 +41,65 @@ selected original complex, mapping, full component inventory and provenance
 to `md-flow`. That skill owns parameterization, MD setup/execution and
 trajectory analyses. Keep atom correspondence across any downstream rename.
 
+## From the reviewed bundle to md-flow input
+
+`enzyrxpair mdflow-input` writes the md-flow input from the selected
+`candidate.pdb` and a spec. Each component is given the SMILES of its
+intended state (charges, protonation, stereo); bond orders and charges come
+from that SMILES, hydrogens are added, heavy-atom names are kept and every
+R/S centre and E/Z bond is compared with the 3D structure. A mismatch gives
+`status: stereo_mismatch` and exit 1; fix the structure or the SMILES before
+MD. Metals and waters absent from the structure are copied from a cited
+model by a local backbone fit and can be moved to a target distance from
+named donors. Restraints are written in the complex's own `CHAIN:RESSEQ@NAME`
+terms; md-flow numbers residues only when it builds the topology and puts
+ions before waters, so they are resolved after `prepare`.
+
+```yaml
+complex: candidate.pdb
+protein: {chains: [A]}
+components:
+  - from: {chain: A, resname: SAM}
+    smiles: "C[S@@+](CC[C@H]([NH3+])C(=O)[O-])C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O"
+    charge: 1
+  - from: {chain: X}
+    smiles: "CC(C)=CCC/C(C)=C/COP(=O)([O-])OP(=O)([O-])[O-]"   # GPP, E
+    resname: GPP
+    charge: -3
+placed:                        # optional
+  source: 1.R.pdb
+  citation: "Tsutsumi et al. 2022, doi:10.1002/anie.202111217"
+  resseq_offset: 16            # source residue number = complex number + 16
+  atoms:
+    - select: {resname: MG}
+      chain: M
+      adjust: {donors: ["A:277@OG", "X:1@O3", "X:1@O5"], target: 2.1, min_other: 2.8}
+    - select: {resname: WAT, name: O, near: {resname: MG}, within: 2.6}
+      chain: W
+      adjust: {donors: ["M:1@MG"], target: 2.1, min_other: 2.6}
+restraints:                    # optional; min/eq only unless restrained_production: true
+  - {atoms: ["M:1@MG", "A:277@OG"], r2: 1.9, r3: 2.3, r4: 4.0, k: 20.0}
+mdflow:                        # merged into system.yaml
+  forcefield: {protein: ff19SB, water: opc, general: gaff2}
+```
+
+```bash
+enzyrxpair mdflow-input --spec spec.yaml --out md_in --parameterize --amber-bin "$AMBERHOME/bin"
+cd md_in
+mdflow run -c system.yaml -w run --to prepare
+enzyrxpair mdflow-restraints --input . --prepared run/a_top/complex.pdb   # only with restraints
+mdflow run -c system.yaml -w run --from minimize
+```
+
+`--parameterize` runs antechamber (GAFF2, ABCG2 unless `charge_method` is
+set) and parmchk2, moves the rounding residual onto one atom so the net
+charge is an integer, and reports ATTN lines and the largest penalty. The
+parameters are not validated; follow md-flow's ligand-parameter guidance.
+Without it, give `prep:` and `frcmod:` per component. With restraints, the
+written `system.yaml` switches off md-flow's restrained NPT (`rest_pr`) and
+release ladder (`pre_pr`), which md-flow otherwise adds whenever distance
+restraints are set.
+
 ## Before passing a docked complex to md-flow
 
 These checks come from the BezA (7FBO, SAM + GPP) run, where each one

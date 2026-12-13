@@ -13,6 +13,8 @@ Top-level commands are flat; run `enzyrxpair --help` for the installed list.
 |---|---|---|---|
 | `preflight` | Import/path and executable checks | `enzyrxpair preflight --mode existing` | JSON checks; nonzero on missing prerequisites |
 | `handoff` | Validate and package a complex for review before md-flow | `enzyrxpair handoff --complex-pdb C.pdb --smiles 'CCO' --out bundle` | candidate PDB, validation/mapping/provenance JSON and report; exit 1 if rejected |
+| `mdflow-input` | Turn a reviewed complex into md-flow input | `enzyrxpair mdflow-input --spec spec.yaml --out md_in [--parameterize --amber-bin DIR]` | `complex_md.pdb`, `components/RES.pdb` (+ prep/frcmod), `system.yaml`, `restraints.request.json`, `mdflow_input.json`; exit 1 on a stereo (R/S, E/Z) mismatch |
+| `mdflow-restraints` | After `mdflow run --to prepare`, write restraints with md-flow residue numbers | `enzyrxpair mdflow-restraints --input md_in --prepared md_in/run/a_top/complex.pdb` | `restraints.distance` in `system.yaml` (atoms matched by coordinates) |
 | `map` | RXNMapper / SLAP / MCS atom-map + forming/breaking pair extraction | `enzyrxpair map -r 'CC(=O)O.CO>>CC(=O)OC.O' --mapper auto -o map.json` | `map.json` (mapped_rxn, bond_changes, atom_flow) |
 | `predict` | AF3 / Boltz structure prediction; `--steps {prepare,run,collect}` selects sub-phases | `enzyrxpair predict --config build.yaml --out out/ --run-config af3.yaml` | `out/{prepared/, runs/, receptors/}` |
 | `build` | Coupled R/P docking and merging from prepared receptors and a coupled-mode YAML | `enzyrxpair build --config bezA.yaml --out out/` | `out/final_candidate_{R,P}_complex.pdb` (+ per-pose intermediates) |

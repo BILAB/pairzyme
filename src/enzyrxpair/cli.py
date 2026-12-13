@@ -71,6 +71,45 @@ def handoff_cli(complex_pdb: Path, smiles: str, ligand_chain: str,
     raise SystemExit(1 if result["status"] == "rejected" else 0)
 
 
+@cli.command("mdflow-input")
+@click.option("--spec", "spec_path", type=click.Path(path_type=Path, exists=True), required=True,
+              help="YAML: complex, protein chains, components with intended-state SMILES, placed atoms, restraints.")
+@click.option("--out", "out_dir", type=click.Path(path_type=Path), required=True)
+@click.option("--parameterize", is_flag=True,
+              help="Run antechamber (GAFF2, ABCG2 unless charge_method is set) and parmchk2 for each component.")
+@click.option("--amber-bin", type=click.Path(path_type=Path, exists=True, file_okay=False), default=None,
+              help="Directory holding antechamber/parmchk2 when they are not on PATH.")
+def mdflow_input_cli(spec_path: Path, out_dir: Path, parameterize: bool, amber_bin: Path | None) -> None:
+    """Write md-flow input (complex PDB, components with H, placed atoms, system.yaml) from a reviewed complex."""
+    from .mdflow_input import build_mdflow_input
+
+    try:
+        result = build_mdflow_input(spec_path, out_dir, parameterize_components=parameterize,
+                                    amber_bin=amber_bin)
+    except (ValueError, KeyError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, indent=2))
+    raise SystemExit(1 if result["status"] != "ready_for_mdflow_prepare" else 0)
+
+
+@cli.command("mdflow-restraints")
+@click.option("--input", "input_dir", type=click.Path(path_type=Path, exists=True, file_okay=False),
+              required=True, help="Directory written by `enzyrxpair mdflow-input`.")
+@click.option("--prepared", type=click.Path(path_type=Path, exists=True), required=True,
+              help="md-flow's prepared PDB (run/a_top/complex.pdb).")
+@click.option("--config", type=click.Path(path_type=Path, exists=True), default=None,
+              help="md-flow config to update (default: INPUT/system.yaml).")
+def mdflow_restraints_cli(input_dir: Path, prepared: Path, config: Path | None) -> None:
+    """Resolve requested restraint atoms to md-flow topology residue numbers and write them into system.yaml."""
+    from .mdflow_input import resolve_restraints
+
+    try:
+        result = resolve_restraints(input_dir, prepared, config)
+    except (ValueError, KeyError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, indent=2))
+
+
 @cli.command()
 @click.option(
     "--reaction-smiles",

@@ -1,0 +1,577 @@
+"""Turn a reviewed complex into md-flow input: charge state, placed metals/waters, system.yaml.
+
+`build_mdflow_input` reads a spec (YAML) that names, for one docked or curated
+complex, the protein chains to keep, every non-protein component with the SMILES
+of its intended charge/protonation state, and optional atoms (metal ions,
+coordinating waters) copied from a cited structure. It writes:
+
+  complex_md.pdb          protein heavy atoms + components with H + placed atoms
+  components/RES.pdb      each component with H and unique atom names
+  components/RES.prep, frcmod.RES   only with ``parameterize`` (GAFF2, antechamber)
+  system.yaml             md-flow config skeleton (input, custom parameters, overrides)
+  restraints.request.json restraint atoms with their coordinates in complex_md.pdb
+  mdflow_input.json       charges, stereo check, placement report, hashes, next steps
+
+md-flow numbers residues of its tleap topology sequentially and places ions
+before solvent, so a water's residue number is known only after ``mdflow run
+--to prepare``. ``resolve_restraints`` therefore matches every requested atom
+by coordinates in the prepared PDB and writes the restraints into system.yaml.
+
+Nothing here validates force-field parameters or the chemistry of the chosen
+state; those remain review items (see the md-ligand-parameters guidance).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import string
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+WATER_NAMES = {"WAT", "HOH", "H2O", "TIP3", "SOL"}
+
+
+# --------------------------------------------------------------------------- PDB
+
+
+@dataclass
+class Atom:
+    record: str
+    name: str
+    resname: str
+    chain: str
+    resseq: int
+    icode: str
+    altloc: str
+    xyz: np.ndarray
+    element: str
+    reskey: str = ""  # columns 18-27 as written (resseq may be hybrid-36 in large solvated files)
+
+    @property
+    def is_h(self) -> bool:
+        return self.element.upper() in ("H", "D")
+
+
+def _element(line: str) -> str:
+    el = line[76:78].strip() if len(line) >= 78 else ""
+    if el:
+        return el.capitalize()
+    name = line[12:16].strip().lstrip("0123456789")
+    return name[:1].upper() if name else ""
+
+
+def _resseq(field: str) -> int:
+    try:
+        return int(field)
+    except ValueError:
+        return -1  # hybrid-36 or other non-decimal numbering; residues are then told apart by reskey
+
+
+def read_pdb(path: Path) -> list[Atom]:
+    atoms: list[Atom] = []
+    for line in Path(path).read_text().splitlines():
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        atoms.append(Atom(
+            record=line[:6].strip(), name=line[12:16].strip(), resname=line[17:20].strip(),
+            chain=line[21:22].strip(), resseq=_resseq(line[22:26]), icode=line[26:27].strip(),
+            altloc=line[16:17].strip(),
+            xyz=np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])]),
+            element=_element(line), reskey=line[17:27]))
+    return atoms
+
+
+def _fmt_name(name: str, element: str) -> str:
+    if len(name) >= 4 or len(element) == 2:
+        return f"{name:<4s}"[:4]
+    return f" {name:<3s}"
+
+
+def pdb_line(serial: int, a: Atom) -> str:
+    return (f"{a.record:<6s}{serial % 100000:5d} {_fmt_name(a.name, a.element)} {a.resname:>3s} "
+            f"{a.chain or ' '}{a.resseq:4d}{a.icode or ' '}   "
+            f"{a.xyz[0]:8.3f}{a.xyz[1]:8.3f}{a.xyz[2]:8.3f}  1.00  0.00          {a.element:>2s}\n")
+
+
+def _select(atoms: list[Atom], sel: dict) -> list[Atom]:
+    out = []
+    for a in atoms:
+        if "chain" in sel and a.chain != str(sel["chain"]):
+            continue
+        if "resname" in sel and a.resname != str(sel["resname"]):
+            continue
+        if "resseq" in sel and a.resseq != int(sel["resseq"]):
+            continue
+        if "name" in sel and a.name != str(sel["name"]):
+            continue
+        out.append(a)
+    return out
+
+
+def parse_selector(sel: str) -> tuple[str, int, str]:
+    """`A:277@OG` -> ('A', 277, 'OG')."""
+    if ":" not in sel or "@" not in sel:
+        raise ValueError(f"atom selector must look like CHAIN:RESSEQ@NAME: {sel!r}")
+    chain, rest = sel.split(":", 1)
+    resseq, name = rest.split("@", 1)
+    return chain.strip(), int(resseq), name.strip()
+
+
+# --------------------------------------------------------------------------- components
+
+
+def build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, resseq: int):
+    """Heavy atoms of one residue + intended SMILES -> RDKit mol with H, names, charge, stereo check."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    heavy = [a for a in atoms if not a.is_h and a.altloc in ("", "A")]
+    if not heavy:
+        raise ValueError(f"component {resname}: no heavy atoms selected")
+    names = [a.name for a in heavy]
+    if len(set(names)) != len(names):
+        raise ValueError(f"component {resname}: duplicate heavy-atom names {names}")
+    block = "".join(pdb_line(i + 1, Atom("HETATM", a.name, "LIG", "X", 1, "", "", a.xyz, a.element))
+                    for i, a in enumerate(heavy)) + "END\n"
+    mol = Chem.MolFromPDBBlock(block, removeHs=False, sanitize=False, proximityBonding=True)
+    if mol is None:
+        raise ValueError(f"component {resname}: RDKit could not read the residue")
+    tmpl = Chem.MolFromSmiles(smiles)
+    if tmpl is None:
+        raise ValueError(f"component {resname}: invalid SMILES {smiles!r}")
+    tmpl_heavy = Chem.RemoveHs(tmpl)
+    if tmpl_heavy.GetNumAtoms() != mol.GetNumAtoms():
+        raise ValueError(f"component {resname}: {mol.GetNumAtoms()} heavy atoms in the structure, "
+                         f"{tmpl_heavy.GetNumAtoms()} in the SMILES")
+    try:
+        mol = AllChem.AssignBondOrdersFromTemplate(tmpl_heavy, mol)
+    except ValueError as exc:
+        raise ValueError(f"component {resname}: structure does not match the SMILES graph ({exc})") from exc
+    Chem.SanitizeMol(mol)  # bond orders, formal charges and H counts come from the template
+    match = mol.GetSubstructMatch(tmpl_heavy)
+    molh = Chem.AddHs(mol, addCoords=True)
+    want_h = sum(a.GetTotalNumHs() for a in tmpl_heavy.GetAtoms())
+    got_h = molh.GetNumAtoms() - mol.GetNumAtoms()
+    if want_h != got_h:
+        raise ValueError(f"component {resname}: {got_h} H added, the SMILES has {want_h}")
+    # stereo: CIP labels (new labeler) from 3D vs SMILES
+    from rdkit.Chem import rdCIPLabeler
+    Chem.AssignStereochemistryFrom3D(molh)
+    rdCIPLabeler.AssignCIPLabels(molh)
+    rdCIPLabeler.AssignCIPLabels(tmpl_heavy)
+    stereo = []
+    for t_idx, m_idx in enumerate(match):
+        t_atom = tmpl_heavy.GetAtomWithIdx(t_idx)
+        want = t_atom.GetProp("_CIPCode") if t_atom.HasProp("_CIPCode") else None
+        if want is None:
+            continue
+        m_atom = molh.GetAtomWithIdx(m_idx)
+        got = m_atom.GetProp("_CIPCode") if m_atom.HasProp("_CIPCode") else None
+        stereo.append({"atom": names[m_idx], "smiles": want, "structure": got, "ok": want == got})
+    for bond in tmpl_heavy.GetBonds():
+        if not bond.HasProp("_CIPCode"):
+            continue
+        i, j = match[bond.GetBeginAtomIdx()], match[bond.GetEndAtomIdx()]
+        mb = molh.GetBondBetweenAtoms(i, j)
+        got = mb.GetProp("_CIPCode") if mb.HasProp("_CIPCode") else None
+        want = bond.GetProp("_CIPCode")
+        stereo.append({"atom": f"{names[i]}={names[j]}", "smiles": want, "structure": got, "ok": want == got})
+    # names: heavy keep the input names, H become H1..Hn
+    out: list[Atom] = []
+    conf = molh.GetConformer()
+    n_h = 0
+    for atom in molh.GetAtoms():
+        i = atom.GetIdx()
+        if i < len(heavy):
+            nm, el = names[i], heavy[i].element
+        else:
+            n_h += 1
+            nm, el = f"H{n_h}", "H"
+        p = conf.GetAtomPosition(i)
+        out.append(Atom("HETATM", nm, resname, chain, resseq, "", "", np.array([p.x, p.y, p.z]), el))
+    bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in molh.GetBonds()]
+    return out, bonds, Chem.GetFormalCharge(molh), stereo
+
+
+def write_component_pdb(path: Path, atoms: list[Atom], bonds) -> None:
+    lines = [pdb_line(i + 1, a) for i, a in enumerate(atoms)]
+    neigh: dict[int, list[int]] = {}
+    for i, j in bonds:
+        neigh.setdefault(i, []).append(j)
+        neigh.setdefault(j, []).append(i)
+    for i in sorted(neigh):
+        partners = sorted(neigh[i])
+        for k in range(0, len(partners), 4):
+            lines.append("CONECT" + f"{i + 1:5d}" + "".join(f"{j + 1:5d}" for j in partners[k:k + 4]) + "\n")
+    Path(path).write_text("".join(lines) + "END\n")
+
+
+# --------------------------------------------------------------------------- placed atoms
+
+
+def _kabsch(P: np.ndarray, Q: np.ndarray):
+    pc, qc = P.mean(0), Q.mean(0)
+    U, _, Vt = np.linalg.svd((P - pc).T @ (Q - qc))
+    d = np.sign(np.linalg.det(Vt.T @ U.T))
+    R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+    rmsd = float(np.sqrt((((P - pc) @ R.T + qc - Q) ** 2).sum(1).mean()))
+    return (lambda x: R @ (np.asarray(x) - pc) + qc), rmsd
+
+
+def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: list[Atom]) -> tuple[list[Atom], dict]:
+    """Copy atoms from a cited structure by a local backbone fit, then optionally adjust them."""
+    from scipy.optimize import minimize
+
+    src_path = (base / spec["source"]).resolve()
+    if not spec.get("citation"):
+        raise ValueError("placed.citation is required: name the model or structure the atoms come from")
+    src = read_pdb(src_path)
+    offset = int(spec.get("resseq_offset", 0))
+    chain_map = {str(k): str(v) for k, v in (spec.get("chain_map") or {}).items()}
+    radius = float(spec.get("fit_radius", 10.0))
+    picked = []
+    for entry in spec["atoms"]:
+        sel = dict(entry["select"])
+        near = sel.pop("near", None)
+        within = float(sel.pop("within", 2.6))
+        cand = _select(src, sel)
+        if near is not None:
+            anchors = [a.xyz for a in _select(src, dict(near))]
+            if not anchors:
+                raise ValueError(f"placed atom {entry}: 'near' selects nothing in the source")
+            cand = [a for a in cand if min(np.linalg.norm(a.xyz - x) for x in anchors) <= within]
+        if len(cand) != 1:
+            raise ValueError(f"placed atom {entry['select']}: {len(cand)} atoms selected in the source, need 1")
+        picked.append((entry, cand[0]))
+    centre = np.mean([a.xyz for _, a in picked], axis=0)
+    prot = {(a.chain, a.resseq, a.name): a.xyz for a in complex_atoms if a.record == "ATOM"}
+    prot_chains = sorted({a.chain for a in complex_atoms if a.record == "ATOM"})
+    amino = {(a.chain, a.resseq) for a in src if a.name == "CA" and a.resname not in WATER_NAMES}
+    pairs = []
+    for a in src:
+        if (a.chain, a.resseq) not in amino or a.name not in ("N", "CA", "C", "O"):
+            continue
+        if np.linalg.norm(a.xyz - centre) > radius:
+            continue
+        chain = chain_map.get(a.chain, a.chain)
+        if not chain and len(prot_chains) == 1:
+            chain = prot_chains[0]  # source without chain IDs, complex with one protein chain
+        key = (chain, a.resseq - offset, a.name)
+        if key in prot:
+            pairs.append((a.xyz, prot[key]))
+    if len(pairs) < 12:
+        raise ValueError(f"local fit: only {len(pairs)} backbone atoms matched within {radius} A; "
+                         "check resseq_offset / chain_map")
+    tf, rmsd = _kabsch(np.array([p for p, _ in pairs]), np.array([q for _, q in pairs]))
+    report = {"source": str(src_path), "citation": spec["citation"], "resseq_offset": offset,
+              "fit_backbone_atoms": len(pairs), "fit_rmsd_A": round(rmsd, 3), "atoms": []}
+    used = {(a.chain, a.resseq) for a in out_atoms}
+    free = [c for c in string.ascii_uppercase if c not in {a.chain for a in out_atoms}]
+    placed: list[Atom] = []
+    for entry, a in picked:
+        out_chain = str(entry.get("chain") or free.pop(0))
+        resseq = int(entry.get("resseq", 1))
+        if (out_chain, resseq) in used:
+            raise ValueError(f"placed atom {entry['select']}: chain {out_chain} residue {resseq} already used")
+        used.add((out_chain, resseq))
+        element = str(entry.get("element") or a.element)
+        placed.append(Atom("HETATM", str(entry.get("name", a.name)), str(entry.get("resname", a.resname)),
+                           out_chain, resseq, "", "", tf(a.xyz), element))
+    # optional adjustment: target distance to listed donors, clearance from every other heavy atom
+    by_sel = {f"{a.chain}:{a.resseq}@{a.name}": a for a in out_atoms + placed}
+    moved = []
+    for (entry, _), atom in zip(picked, placed):
+        adj = entry.get("adjust")
+        fitted = atom.xyz.copy()
+        if adj:
+            donors = [by_sel[d].xyz for d in adj["donors"] if d in by_sel]
+            missing = [d for d in adj["donors"] if d not in by_sel]
+            if missing:
+                raise ValueError(f"adjust donors not found in the output complex: {missing}")
+            target = float(adj.get("target", 2.1))
+            clear = float(adj.get("min_other", 2.8))
+            # clearance from the complex only; distances between placed atoms are set by donors
+            others = np.array([b.xyz for b in out_atoms
+                               if not b.is_h
+                               and not any(np.allclose(b.xyz, d) for d in donors)])
+
+            def energy(x, donors=donors, target=target, clear=clear, others=others, x0=fitted):
+                e = sum((np.linalg.norm(x - d) - target) ** 2 for d in donors)
+                if len(others):
+                    dd = np.linalg.norm(others - x, axis=1)
+                    e += 10.0 * float(np.sum(np.clip(clear - dd, 0, None) ** 2))
+                return e + 0.01 * float(np.sum((x - x0) ** 2))
+            atom.xyz = minimize(energy, fitted).x
+        moved.append((atom, fitted, adj))
+    for atom, fitted, adj in moved:
+        heavy = [b for b in out_atoms + placed if b is not atom and not b.is_h]
+        near = sorted((float(np.linalg.norm(b.xyz - atom.xyz)), f"{b.chain}:{b.resseq}@{b.name}", b.resname)
+                      for b in heavy)[:6]
+        report["atoms"].append({
+            "atom": f"{atom.chain}:{atom.resseq}@{atom.name}", "resname": atom.resname,
+            "moved_from_fit_A": round(float(np.linalg.norm(atom.xyz - fitted)), 3),
+            "adjust": adj or None,
+            "nearest_heavy_atoms": [{"atom": s, "resname": r, "distance_A": round(d, 2)} for d, s, r in near]})
+    return placed, report
+
+
+# --------------------------------------------------------------------------- parameters
+
+
+def parameterize(comp_pdb: Path, resname: str, charge: int, amber_bin: Path | None,
+                 charge_method: str = "abcg2") -> dict:
+    """antechamber (GAFF2, given charge method) + parmchk2 next to comp_pdb; integer net charge."""
+    def tool(name: str) -> str:
+        if amber_bin is not None:
+            return str(Path(amber_bin) / name)
+        found = shutil.which(name)
+        if not found:
+            raise ValueError(f"{name} not found on PATH; pass --amber-bin")
+        return found
+    work = comp_pdb.parent
+    prep = work / f"{resname}.prep"
+    frcmod = work / f"frcmod.{resname}"
+    cmd = [tool("antechamber"), "-i", comp_pdb.name, "-fi", "pdb", "-o", prep.name, "-fo", "prepi",
+           "-c", charge_method, "-nc", str(charge), "-at", "gaff2", "-rn", resname, "-pf", "y"]
+    r = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
+    (work / f"antechamber_{resname}.log").write_text(r.stdout + r.stderr)
+    if r.returncode != 0 or not prep.is_file():
+        raise ValueError(f"antechamber failed for {resname} (exit {r.returncode}); see antechamber_{resname}.log")
+    residual = _fix_prepi_charge(prep, charge)
+    r2 = subprocess.run([tool("parmchk2"), "-i", prep.name, "-f", "prepi", "-o", frcmod.name, "-s", "gaff2"],
+                        cwd=work, capture_output=True, text=True)
+    if r2.returncode != 0 or not frcmod.is_file():
+        raise ValueError(f"parmchk2 failed for {resname} (exit {r2.returncode})")
+    text = frcmod.read_text()
+    penalties = [float(x) for x in re.findall(r"penalty score=\s*([0-9.]+)", text)]
+    return {"prep": prep.name, "frcmod": frcmod.name, "charge_method": charge_method, "atom_types": "gaff2",
+            "rounding_moved_e": round(residual, 4), "frcmod_attn": text.upper().count("ATTN"),
+            "max_penalty": max(penalties) if penalties else 0.0,
+            "validated": False}
+
+
+def _is_float(s: str) -> bool:
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _fix_prepi_charge(prep: Path, charge: int) -> float:
+    """Move the rounding residual of the prepi charges onto the atom with the largest |q|."""
+    lines = prep.read_text().splitlines(keepends=True)
+    rows = []
+    for i, line in enumerate(lines):
+        parts = line.split()
+        if len(parts) >= 11 and parts[0].isdigit() and parts[1] != "DUMM" and _is_float(parts[-1]):
+            rows.append((i, float(parts[-1])))
+    if not rows:
+        raise ValueError(f"no atom charges read from {prep}")
+    total = sum(q for _, q in rows)
+    residual = charge - total
+    if abs(residual) > 0.02:
+        raise ValueError(f"{prep.name}: charges sum to {total:.4f}, expected {charge}")
+    if abs(residual) >= 5e-7:
+        i, q = max(rows, key=lambda r: abs(r[1]))
+        line = lines[i]
+        old = line.rstrip("\n").split()[-1]
+        pos = line.rstrip("\n").rfind(old)
+        lines[i] = line[:pos] + f"{q + residual:.6f}".rjust(len(old)) + "\n"
+        prep.write_text("".join(lines))
+    return residual
+
+
+# --------------------------------------------------------------------------- main build
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_components: bool = False,
+                       amber_bin: Path | None = None) -> dict:
+    spec_path = Path(spec_path)
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise ValueError(f"refusing populated output directory: {out_dir}")
+    spec = yaml.safe_load(spec_path.read_text())
+    base = spec_path.parent
+    complex_path = (base / spec["complex"]).resolve()
+    atoms = read_pdb(complex_path)
+    chains = [str(c) for c in spec.get("protein", {}).get("chains", [])]
+    if not chains:
+        raise ValueError("protein.chains is required")
+    protein = [a for a in atoms if a.record == "ATOM" and a.chain in chains
+               and not a.is_h and a.altloc in ("", "A")]
+    if not protein:
+        raise ValueError(f"no protein atoms in chains {chains}")
+    out_dir.mkdir(parents=True)
+    (out_dir / "components").mkdir()
+    out_atoms: list[Atom] = list(protein)
+    blocks: list[list[Atom]] = [list(protein)]
+    comps = []
+    for entry in spec.get("components", []):
+        sel = entry["from"]
+        res_atoms = [a for a in _select(atoms, sel) if a.record in ("ATOM", "HETATM")]
+        keys = {(a.chain, a.resseq, a.resname) for a in res_atoms}
+        if len(keys) != 1:
+            raise ValueError(f"component selection {sel} matches {len(keys)} residues, need exactly 1")
+        resname = str(entry.get("resname") or res_atoms[0].resname)
+        if len(resname) > 3:
+            raise ValueError(f"resname {resname!r} longer than 3 characters")
+        chain = str(entry.get("chain") or res_atoms[0].chain)
+        resseq = int(entry.get("resseq", res_atoms[0].resseq))
+        c_atoms, bonds, charge, stereo = build_component(res_atoms, entry["smiles"], resname, chain, resseq)
+        if "charge" in entry and int(entry["charge"]) != charge:
+            raise ValueError(f"component {resname}: SMILES charge {charge}, spec charge {entry['charge']}")
+        comp_pdb = out_dir / "components" / f"{resname}.pdb"
+        write_component_pdb(comp_pdb, c_atoms, bonds)
+        rec = {"resname": resname, "chain": chain, "resseq": resseq, "from": sel, "smiles": entry["smiles"],
+               "net_charge": charge, "n_atoms": len(c_atoms), "n_h_added": sum(a.is_h for a in c_atoms),
+               "stereo": stereo, "stereo_ok": all(s["ok"] for s in stereo), "pdb": f"components/{comp_pdb.name}"}
+        if parameterize_components:
+            rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin,
+                                             str(entry.get("charge_method", "abcg2")))
+        elif entry.get("prep") and entry.get("frcmod"):
+            for key in ("prep", "frcmod"):
+                src = (base / entry[key]).resolve()
+                shutil.copyfile(src, out_dir / "components" / src.name)
+            rec["parameters"] = {"prep": Path(entry["prep"]).name, "frcmod": Path(entry["frcmod"]).name,
+                                 "supplied": True}
+        comps.append(rec)
+        out_atoms += c_atoms
+        blocks.append(c_atoms)
+    placement = None
+    if spec.get("placed"):
+        placed, placement = place_atoms(spec["placed"], base, atoms, out_atoms)
+        for a in placed:
+            out_atoms.append(a)
+            blocks.append([a])
+    # complex_md.pdb
+    lines, serial = [], 0
+    for block in blocks:
+        for a in block:
+            serial += 1
+            lines.append(pdb_line(serial, a))
+        lines.append("TER\n")
+    (out_dir / "complex_md.pdb").write_text("".join(lines) + "END\n")
+    stereo_bad = [c["resname"] for c in comps if not c["stereo_ok"]]
+    # restraints request
+    restraints = spec.get("restraints") or []
+    by_sel = {f"{a.chain}:{a.resseq}@{a.name}": a for a in out_atoms}
+    req = []
+    for r in restraints:
+        sels = r["atoms"]
+        missing = [s for s in sels if s not in by_sel]
+        if missing:
+            raise ValueError(f"restraint atoms not in complex_md.pdb: {missing}")
+        item = {k: v for k, v in r.items() if k != "atoms"}
+        item["atoms"] = [{"selector": s, "resname": by_sel[s].resname, "name": by_sel[s].name,
+                          "xyz": [round(float(x), 3) for x in by_sel[s].xyz]} for s in sels]
+        item["distance_A_now"] = (round(float(np.linalg.norm(by_sel[sels[0]].xyz - by_sel[sels[1]].xyz)), 2)
+                                  if len(sels) == 2 else None)
+        req.append(item)
+    (out_dir / "restraints.request.json").write_text(json.dumps(req, indent=2) + "\n")
+    # system.yaml skeleton
+    cfg: dict = {"replicas": 1, "input": {"pdb": "complex_md.pdb"}}
+    preps = [f"components/{c['parameters']['prep']}" for c in comps if c.get("parameters")]
+    frcmods = [f"components/{c['parameters']['frcmod']}" for c in comps if c.get("parameters")]
+    if preps:
+        cfg["forcefield"] = {"custom_prep": preps, "custom_frcmod": frcmods}
+    if req and not spec.get("restrained_production", False):
+        # md-flow adds restrained NPT (rest_pr) and a release ladder (pre_pr) whenever distance
+        # restraints are set; restraints meant for min/eq only must switch both off.
+        cfg["md"] = {"rest_pr": {"enabled": False}, "pre_pr": {"enabled": False}}
+    cfg = _merge(cfg, spec.get("mdflow") or {})
+    header = ("# md-flow config written by `enzyrxpair mdflow-input`.\n"
+              + ("# Restraints are added by `enzyrxpair mdflow-restraints` after `mdflow run --to prepare`.\n"
+                 if req else ""))
+    (out_dir / "system.yaml").write_text(header + yaml.safe_dump(cfg, sort_keys=False))
+    missing_params = [c["resname"] for c in comps if not c.get("parameters")]
+    steps = []
+    if missing_params:
+        steps.append(f"supply prep/frcmod for {missing_params} (or rerun with --parameterize) and list them "
+                     "under forcefield.custom_prep / custom_frcmod")
+    steps.append("mdflow run -c system.yaml -w run --to prepare")
+    if req:
+        steps.append("enzyrxpair mdflow-restraints --input . --prepared run/a_top/complex.pdb")
+        steps.append("mdflow run -c system.yaml -w run --from minimize")
+    else:
+        steps.append("mdflow run -c system.yaml -w run --from minimize")
+    manifest = {
+        "schema_version": 1, "spec": str(spec_path.resolve()), "complex": str(complex_path),
+        "complex_sha256": _sha(complex_path), "protein_chains": chains,
+        "protein_heavy_atoms": len(protein), "components": comps, "placement": placement,
+        "restraints": len(req), "net_charge_ligands": sum(c["net_charge"] for c in comps),
+        "status": "stereo_mismatch" if stereo_bad else "ready_for_mdflow_prepare",
+        "review": ["chemical state of each component", "placed atoms against their citation",
+                   "ligand parameters (not validated here)"],
+        "next": steps,
+    }
+    manifest["files_sha256"] = {str(p.relative_to(out_dir)): _sha(p) for p in sorted(out_dir.rglob("*"))
+                                if p.is_file()}
+    (out_dir / "mdflow_input.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def _merge(a: dict, b: dict) -> dict:
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+# --------------------------------------------------------------------------- restraints after prepare
+
+
+def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None = None,
+                       tol: float = 0.05) -> dict:
+    """Find each requested atom in md-flow's prepared PDB and write `restraints.distance` into system.yaml."""
+    input_dir = Path(input_dir)
+    req = json.loads((input_dir / "restraints.request.json").read_text())
+    if not req:
+        raise ValueError("restraints.request.json is empty")
+    config = Path(config) if config else input_dir / "system.yaml"
+    prep = read_pdb(prepared_pdb)
+    resid, prev, idx = [], None, 0
+    for a in prep:
+        key = a.reskey
+        if key != prev:
+            idx += 1
+            prev = key
+        resid.append(idx)
+    orig = read_pdb(input_dir / "complex_md.pdb")
+    first = orig[0]
+    hits = [i for i, a in enumerate(prep) if a.name == first.name and a.record == "ATOM"]
+    if not hits:
+        raise ValueError("cannot find the first protein atom of complex_md.pdb in the prepared PDB")
+    shift = prep[hits[0]].xyz - first.xyz
+    # check the shift on every heavy protein atom name/order pair we can pair by sequence
+    coords = np.array([a.xyz for a in prep])
+    out = []
+    for r in req:
+        iat = []
+        for at in r["atoms"]:
+            target = np.array(at["xyz"]) + shift
+            d = np.linalg.norm(coords - target, axis=1)
+            j = int(np.argmin(d))
+            if d[j] > tol or prep[j].name != at["name"]:
+                raise ValueError(f"{at['selector']}: no atom {at['name']} within {tol} A in the prepared PDB "
+                                 f"(nearest {prep[j].name} at {d[j]:.3f} A)")
+            iat.append(f"{resid[j]}@{prep[j].name}")
+        item = {"atoms": iat}
+        item.update({k: v for k, v in r.items() if k not in ("atoms", "distance_A_now")})
+        out.append(item)
+    text = config.read_text()
+    cfg = yaml.safe_load(text) or {}
+    cfg.setdefault("restraints", {})["distance"] = out
+    header = "".join(line for line in text.splitlines(keepends=True) if line.startswith("#"))
+    config.write_text(header + yaml.safe_dump(cfg, sort_keys=False))
+    return {"config": str(config), "prepared": str(prepared_pdb), "translation_A": [round(float(x), 3) for x in shift],
+            "restraints": [{"from": [a["selector"] for a in r["atoms"]], "to": o["atoms"]} for r, o in zip(req, out)]}

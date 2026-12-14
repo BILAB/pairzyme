@@ -49,7 +49,7 @@ atom of `--ligand-smarts`), the attack angle (`--angle-atom`) and the closest
 ligand-protein distance for every pose, keeps poses within `--max-distance`
 (5 Å) and with clearance ≥ `--min-clearance` (2.0 Å), and ranks them by the
 largest angle (or `--rank distance|affinity`); `--pose SEED:MODE` writes a
-chosen pose instead. The complex has RDKit hydrogens and CONECT records whose
+chosen pose instead; poses scored as repulsive (affinity > `--max-affinity`, 0) are dropped and the clearance counts cofactors and metals as validate does. The complex has RDKit hydrogens and CONECT records whose
 bonds and bond orders come from the SMILES graph, so `validate` and `handoff`
 read it directly. `add-ligand-conect` uses the same SMILES matching, so close
 non-bonded pairs such as the two P of a diphosphate (about 2.8 Å) are not

@@ -27,9 +27,6 @@ COV_R = {
 }
 
 
-METALS = ("MG", "ZN", "MN", "CA", "FE", "CO", "NI", "CU", "NA", "K", "CD")
-
-
 class BondAssignError(ValueError):
     """The SMILES graph could not be matched onto the atom coordinates."""
 
@@ -202,10 +199,9 @@ def scan_poses(
     rec = [ln for ln in receptor_pdb.read_text().splitlines() if ln.startswith(("ATOM", "HETATM"))]
     r_at = receptor_atom(rec, receptor_spec)
     a_at = receptor_atom(rec, angle_spec) if angle_spec else None
-    # clearance counts protein and cofactor heavy atoms; metal ions are left
-    # out because a coordinated ligand sits ~2 A from them by design
-    prot = np.array([_xyz(ln) for ln in rec
-                     if ln[76:78].strip().upper() not in ("H", *METALS)])
+    # clearance counts every receptor heavy atom (protein, cofactors, metal
+    # ions), as validate's clash check does
+    prot = np.array([_xyz(ln) for ln in rec if ln[76:78].strip().upper() != "H"])
     patt = Chem.MolFromSmarts(ligand_smarts)
     if patt is None:
         raise ValueError(f"cannot parse SMARTS {ligand_smarts!r}")
@@ -228,13 +224,20 @@ def scan_poses(
     return rows, by_key
 
 
-def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: str) -> dict | None:
-    """Among poses within ``max_distance`` and with clearance >= ``min_clearance``.
+def keep(r: dict, max_distance: float, min_clearance: float, max_affinity: float) -> bool:
+    return (r["distance"] <= max_distance and r["clearance"] >= min_clearance
+            and r["affinity"] <= max_affinity)
+
+
+def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: str,
+           max_affinity: float = 0.0) -> dict | None:
+    """Among poses within ``max_distance``, with clearance >= ``min_clearance``
+    and gnina affinity <= ``max_affinity`` (0: drop poses scored as repulsive).
 
     rank: ``angle`` (largest angle first), ``distance`` (shortest first) or
     ``affinity`` (most negative first); ties are broken by affinity.
     """
-    ok = [r for r in rows if r["distance"] <= max_distance and r["clearance"] >= min_clearance]
+    ok = [r for r in rows if keep(r, max_distance, min_clearance, max_affinity)]
     if not ok:
         return None
     if rank == "angle":

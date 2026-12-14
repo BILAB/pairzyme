@@ -2824,7 +2824,10 @@ def add_ligand_conect_cli(
 @click.option("--max-distance", type=float, default=5.0, show_default=True,
               help="keep poses with reactive distance <= this (A)")
 @click.option("--min-clearance", type=float, default=2.0, show_default=True,
-              help="keep poses whose closest ligand-protein heavy-atom distance is >= this (A)")
+              help="keep poses whose closest ligand-receptor heavy-atom distance (protein, "
+                   "cofactors, metals; as validate's clash check) is >= this (A)")
+@click.option("--max-affinity", type=float, default=0.0, show_default=True,
+              help="keep poses whose gnina affinity (kcal/mol) is <= this")
 @click.option("--rank", type=click.Choice(["angle", "distance", "affinity"]),
               default=None, help="order among kept poses (default: angle if --angle-atom, else distance)")
 @click.option("--pose", "pose_key", default=None,
@@ -2833,7 +2836,7 @@ def add_ligand_conect_cli(
 @click.option("--chain", default="X", show_default=True, help="ligand chain ID in the output")
 @click.option("--out", type=click.Path(path_type=Path), required=True, help="output dir")
 def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, max_distance,
-                    min_clearance, rank, pose_key, resname, chain, out):
+                    min_clearance, max_affinity, rank, pose_key, resname, chain, out):
     """Measure every multiseed pose and write one as a receptor complex.
 
     Writes ``poses.json`` (seed, mode, affinity, distance, angle, clearance
@@ -2851,7 +2854,7 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
     """
     import sys
 
-    from .pose_select import choose, default_pose_files, scan_poses, write_complex
+    from .pose_select import choose, default_pose_files, keep, scan_poses, write_complex
 
     files = default_pose_files(docked)
     if not files:
@@ -2867,12 +2870,13 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
         if pick is None:
             raise click.ClickException(f"pose {pose_key} not found")
     else:
-        pick = choose(rows, max_distance, min_clearance, rank)
-    n_ok = sum(1 for r in rows if r["distance"] <= max_distance and r["clearance"] >= min_clearance)
-    click.echo(f"select-pose: {len(rows)} poses from {len(files)} files; "
-               f"{n_ok} within {max_distance} A with clearance >= {min_clearance} A")
+        pick = choose(rows, max_distance, min_clearance, rank, max_affinity)
+    n_ok = sum(1 for r in rows if keep(r, max_distance, min_clearance, max_affinity))
+    click.echo(f"select-pose: {len(rows)} poses from {len(files)} files; {n_ok} within "
+               f"{max_distance} A, clearance >= {min_clearance} A, affinity <= {max_affinity}")
     sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance,
-           "min_clearance": min_clearance, "receptor_atom": receptor_atom,
+           "min_clearance": min_clearance, "max_affinity": max_affinity,
+           "receptor_atom": receptor_atom,
            "angle_atom": angle_atom, "ligand_smarts": ligand_smarts, "chosen": pick}
     if pick is None:
         (out / "selection.json").write_text(json.dumps(sel, indent=1))

@@ -57,6 +57,9 @@ def test_choose_ranks_and_filters():
     assert choose(rows, 5.0, 2.0, "distance")["seed"] == 2
     assert choose(rows, 5.0, 2.0, "affinity")["seed"] == 2
     assert choose(rows, 2.0, 2.0, "angle") is None
+    rows.append({"seed": 3, "mode": 1, "affinity": 2.0, "distance": 2.5, "angle": 175.0, "clearance": 2.5})
+    assert choose(rows, 5.0, 2.0, "angle")["seed"] == 1  # repulsive pose (affinity > 0) dropped
+    assert choose(rows, 5.0, 2.0, "angle", max_affinity=5.0)["seed"] == 3
 
 
 def test_add_ligand_conect_uses_smiles_orders(tmp_path):

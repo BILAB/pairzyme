@@ -82,3 +82,23 @@ def test_add_ligand_conect_uses_smiles_orders(tmp_path):
                 seen[key] = seen.get(key, 0) + 1
     assert (min(p1, p2), max(p1, p2)) not in seen
     assert sum(seen.values()) == sum(int(b.GetBondTypeAsDouble()) for b in m.GetBonds())
+
+
+def test_multipass_reactive_atom_can_be_a_protein_atom(tmp_path):
+    from enzyrxpair.docking.multipass_seed import (
+        cofactor_atom_xyz_in_residue,
+        cofactor_reactive_xyz,
+        resolve_multipass_yaml,
+    )
+    pdb = tmp_path / "rec.pdb"
+    pdb.write_text(
+        "ATOM      1  CG  ASP A 124       1.000   2.000   3.000  1.00  0.00           C\n"
+        "ATOM      2  OD2 ASP A 124       1.500   2.500   3.500  1.00  0.00           O\n"
+        "ATOM      3  OD2 ASP A 260       9.000   9.000   9.000  1.00  0.00           O\n"
+    )
+    assert cofactor_reactive_xyz(pdb, "ASP", "OD2") is None  # HETATM only by default
+    assert cofactor_reactive_xyz(pdb, "ASP", "OD2", 124) == (1.5, 2.5, 3.5)
+    assert cofactor_atom_xyz_in_residue(pdb, "ASP", "OD2", "CG", 124) == (1.0, 2.0, 3.0)
+    spec = resolve_multipass_yaml({"enabled": True, "cofactor_resname": "ASP",
+                                 "cofactor_atom_name": "OD2", "cofactor_resseq": 124})
+    assert spec.cofactor_resseq == 124

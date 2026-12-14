@@ -72,6 +72,9 @@ class MultipassSpec:
     nac_score_weight: float = 1.0    # combined score = affinity + w * (nac - target)
     nac_target_aa: float = 3.0       # "ideal" NAC distance (Å); below = bonus
     ligand_chain: str = "X"          # docked ligand chain in complex PDBs
+    # When set, the reactive atom may be a protein atom (ATOM record): it is
+    # looked up by residue name + residue number (e.g. ASP 124 OD2).
+    cofactor_resseq: Optional[int] = None
     base_seed: int = 1               # gnina --seed = base_seed .. base_seed+N-1
     # Optional in-line (SN2) angle: leaving atom – cofactor reactive atom ···
     # substrate acceptor, e.g. SAM SD–CE···C. ``None`` (default) = not
@@ -219,17 +222,25 @@ def _substrate_acceptor_heavy_idx(map_json_path: Path, side: str = "R") -> Optio
 # ---------------------------------------------------------------------------
 
 
+def _reactive_record(line: str, resseq: Optional[int]) -> bool:
+    if resseq is None:
+        return line.startswith("HETATM")
+    return line.startswith(("ATOM", "HETATM")) and line[22:26].strip() == str(resseq)
+
+
 def cofactor_reactive_xyz(
-    receptor_pdb: Path, resname: str, atom_name: str
+    receptor_pdb: Path, resname: str, atom_name: str, resseq: Optional[int] = None,
 ) -> Optional[tuple[float, float, float]]:
     """Return xyz of the first HETATM line matching ``resname`` + ``atom_name``.
 
-    Atom-name comparison ignores leading/trailing whitespace.
+    With ``resseq``, ATOM lines are searched too and the residue number must
+    match (a protein residue as the reactive partner). Atom-name comparison
+    ignores leading/trailing whitespace.
     """
     target = atom_name.strip().upper()
     target_res = resname.strip().upper()
     for line in Path(receptor_pdb).read_text().splitlines():
-        if not line.startswith("HETATM"):
+        if not _reactive_record(line, resseq):
             continue
         if line[17:20].strip().upper() != target_res:
             continue
@@ -243,7 +254,8 @@ def cofactor_reactive_xyz(
 
 
 def cofactor_atom_xyz_in_residue(
-    receptor_pdb: Path, resname: str, anchor_atom_name: str, atom_name: str
+    receptor_pdb: Path, resname: str, anchor_atom_name: str, atom_name: str,
+    resseq: Optional[int] = None,
 ) -> Optional[tuple[float, float, float]]:
     """Return xyz of ``atom_name`` in the same residue (chain, resseq,
     insertion code) as the first HETATM ``resname``/``anchor_atom_name``.
@@ -256,7 +268,7 @@ def cofactor_atom_xyz_in_residue(
     target_res = resname.strip().upper()
     lines = [
         ln for ln in Path(receptor_pdb).read_text().splitlines()
-        if ln.startswith("HETATM") and ln[17:20].strip().upper() == target_res
+        if _reactive_record(ln, resseq) and ln[17:20].strip().upper() == target_res
     ]
     residue = next(
         (ln[21:27] for ln in lines if ln[12:16].strip().upper() == anchor), None
@@ -414,7 +426,8 @@ def run_multipass_seed_dock(
 
     # 2) Cofactor reactive atom xyz from receptor.
     cof_xyz = cofactor_reactive_xyz(
-        receptor_pdb, spec.cofactor_resname, spec.cofactor_atom_name
+        receptor_pdb, spec.cofactor_resname, spec.cofactor_atom_name,
+        spec.cofactor_resseq,
     )
     if cof_xyz is None:
         raise RuntimeError(
@@ -427,7 +440,7 @@ def run_multipass_seed_dock(
     if spec.cofactor_leaving_atom_name:
         leaving_xyz = cofactor_atom_xyz_in_residue(
             receptor_pdb, spec.cofactor_resname, spec.cofactor_atom_name,
-            spec.cofactor_leaving_atom_name,
+            spec.cofactor_leaving_atom_name, spec.cofactor_resseq,
         )
         if leaving_xyz is None:
             raise RuntimeError(
@@ -693,6 +706,9 @@ def resolve_multipass_yaml(block: dict) -> MultipassSpec:
         nac_score_weight=float(block.get("nac_score_weight", 1.0)),
         nac_target_aa=float(block.get("nac_target_aa", 3.0)),
         ligand_chain=str(block.get("ligand_chain", "X")),
+        cofactor_resseq=(
+            int(block["cofactor_resseq"]) if block.get("cofactor_resseq") is not None else None
+        ),
         base_seed=int(block.get("base_seed", 1)),
         cofactor_leaving_atom_name=(
             str(block["cofactor_leaving_atom_name"])

@@ -276,8 +276,10 @@ def write_complex(
     xyz = molh.GetConformer().GetPositions()
     for a in molh.GetAtoms():
         q, nm, el = xyz[a.GetIdx()], names[a.GetIdx()], a.GetSymbol()
+        fc = a.GetFormalCharge()
+        chg = f"{abs(fc)}{'+' if fc > 0 else '-'}" if fc else ""
         lines.append(f"HETATM{first + a.GetIdx():5d} {nm:<4s} {resname:>3s} {chain}   1    "
-                     f"{q[0]:8.3f}{q[1]:8.3f}{q[2]:8.3f}  1.00  0.00          {el.upper():>2s}")
+                     f"{q[0]:8.3f}{q[1]:8.3f}{q[2]:8.3f}  1.00  0.00          {el.upper():>2s}{chg}")
     elems = [a.GetSymbol() for a in molh.GetAtoms()]
     bonds = smiles_bonds(elems, xyz, pose.smiles)
     lines.append("TER")

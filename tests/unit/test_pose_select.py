@@ -130,3 +130,19 @@ def test_curate_selects_chain_drops_residues_and_accepts_metal_links(tmp_path):
     text = out.read_text()
     assert " B 141" not in text and "BME" not in text
     assert link_mg.rstrip() in text and link_cov.rstrip() not in text
+
+
+def test_write_complex_keeps_formal_charges(tmp_path):
+    from enzyrxpair.pose_select import Pose, write_complex
+    smi = "OC[C@@H](OP(=O)([O-])[O-])C(=O)[O-]"
+    mol = Chem.MolFromSmiles(smi)
+    mh = Chem.AddHs(mol)
+    AllChem.EmbedMolecule(mh, randomSeed=3)
+    heavy = Chem.RemoveHs(mh)
+    rec = tmp_path / "rec.pdb"
+    rec.write_text("ATOM      1  CA  ALA A   1      30.000  30.000  30.000  1.00  0.00           C\n")
+    pose = Pose("x", 1, 1, -5.0, smi, heavy, list(range(heavy.GetNumAtoms())))
+    info = write_complex(pose, rec, tmp_path / "c.pdb", resname="PG2")
+    lines = [ln for ln in (tmp_path / "c.pdb").read_text().splitlines() if ln.startswith("HETATM")]
+    assert sum(1 for ln in lines if ln[78:80] == "1-") == 3
+    assert info["stereo_ok"]

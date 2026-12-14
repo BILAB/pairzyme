@@ -41,6 +41,20 @@ selected original complex, mapping, full component inventory and provenance
 to `md-flow`. That skill owns parameterization, MD setup/execution and
 trajectory analyses. Keep atom correspondence across any downstream rename.
 
+## From multiseed poses to one complex
+
+`enzyrxpair select-pose` reads `_multipass/multipass_seed*.pdbqt` under the
+build output, measures the reactive distance (`--receptor-atom` to the first
+atom of `--ligand-smarts`), the attack angle (`--angle-atom`) and the closest
+ligand-protein distance for every pose, keeps poses within `--max-distance`
+(5 Å) and with clearance ≥ `--min-clearance` (2.0 Å), and ranks them by the
+largest angle (or `--rank distance|affinity`); `--pose SEED:MODE` writes a
+chosen pose instead. The complex has RDKit hydrogens and CONECT records whose
+bonds and bond orders come from the SMILES graph, so `validate` and `handoff`
+read it directly. `add-ligand-conect` uses the same SMILES matching, so close
+non-bonded pairs such as the two P of a diphosphate (about 2.8 Å) are not
+written as bonds.
+
 ## From the reviewed bundle to md-flow input
 
 `enzyrxpair mdflow-input` writes the md-flow input from the selected

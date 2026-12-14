@@ -12,6 +12,7 @@ Top-level commands are flat; run `enzyrxpair --help` for the installed list.
 | sub | role | minimal command | primary output |
 |---|---|---|---|
 | `preflight` | Import/path and executable checks | `enzyrxpair preflight --mode existing` | JSON checks; nonzero on missing prerequisites |
+| `select-pose` | Measure every multiseed pose (reactive distance, attack angle, clearance) and write one as a complex | `enzyrxpair select-pose --docked docked --receptor rec.pdb --receptor-atom SAM:CE --angle-atom SAM:SD --ligand-smarts '[CH1]=[CX3]([CH3])[CH3]' --resname GPP --out sel` | `poses.json`, `complex.pdb` (H added, CONECT with SMILES bond orders), `selection.json`; exit 1 if no pose passes or the stereo differs |
 | `handoff` | Validate and package a complex for review before md-flow | `enzyrxpair handoff --complex-pdb C.pdb --smiles 'CCO' --out bundle` | candidate PDB, validation/mapping/provenance JSON and report; exit 1 if rejected |
 | `mdflow-input` | Turn a reviewed complex into md-flow input | `enzyrxpair mdflow-input --spec spec.yaml --out md_in [--parameterize --amber-bin DIR]` | `complex_md.pdb`, `components/RES.pdb` (+ prep/frcmod), `system.yaml`, `restraints.request.json`, `mdflow_input.json`; exit 1 on a stereo (R/S, E/Z) mismatch |
 | `mdflow-restraints` | After `mdflow run --to prepare`, write restraints with md-flow residue numbers | `enzyrxpair mdflow-restraints --input md_in --prepared md_in/run/a_top/complex.pdb` | `restraints.distance` in `system.yaml` (atoms matched by coordinates) |

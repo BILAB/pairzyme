@@ -2603,12 +2603,13 @@ def project_curated_cli(r_pdb: Path, spec: Path, out_pdb: Path,
 @click.option("--pdb-out", "pdb_out", type=click.Path(path_type=Path),
               required=True, help="output PDB with injected CONECT records")
 @click.option("--residue", "residues", multiple=True,
-              help='ligand residue spec, "RESNAME:SMILES" (the SMILES heavy-atom '
-                   'count is checked against the PDB residue and a NOTE is '
-                   'printed on mismatch; the bond connectivity itself is '
-                   'derived from the PDB heavy-atom distances using a '
-                   'covalent-radius heuristic). Pass multiple times for '
-                   'multi-ligand systems.')
+              help='ligand residue spec, "RESNAME:SMILES". Bonds and bond '
+                   'orders come from the SMILES graph matched onto the PDB '
+                   'atoms, so close non-bonded pairs (e.g. P-P in a '
+                   'diphosphate) are not bonded. If the SMILES cannot be '
+                   'matched, a NOTE is printed and bonds fall back to the '
+                   'covalent-radius heuristic (single bonds). Pass multiple '
+                   'times for multi-ligand systems.')
 @click.option("--cross-bond", "cross_bonds", multiple=True,
               help='additional cross-residue CONECT pair, '
                    '"RES1:ATOM1-RES2:ATOM2". Use for new bonds formed by a '
@@ -2664,6 +2665,7 @@ def add_ligand_conect_cli(
 
     # Index atoms by residue.
     by_resname: dict[str, list[dict]] = {}
+    with_h: dict[str, list[dict]] = {}
     name_to_serial: dict[tuple[str, str], int] = {}
     for ln in raw_no_conect:
         if not ln.startswith(("ATOM", "HETATM")):
@@ -2675,13 +2677,16 @@ def add_ligand_conect_cli(
         name = ln[12:16].strip()
         res = ln[17:20].strip()
         elem = (ln[76:78].strip() or name[:1]).upper()
-        if elem == "H":
-            continue
         try:
             xyz = np.array([
                 float(ln[30:38]), float(ln[38:46]), float(ln[46:54])
             ])
         except ValueError:
+            continue
+        with_h.setdefault(res, []).append({
+            "serial": serial, "name": name, "elem": elem, "xyz": xyz,
+        })
+        if elem == "H":
             continue
         by_resname.setdefault(res, []).append({
             "serial": serial, "name": name, "elem": elem, "xyz": xyz,
@@ -2700,6 +2705,21 @@ def add_ligand_conect_cli(
         atoms = by_resname.get(resname, [])
         if not atoms:
             click.echo(f"  WARN: no atoms for residue {resname!r}", err=True)
+            continue
+        from .pose_select import BondAssignError, smiles_bonds
+        allat = with_h[resname]
+        try:
+            sb = smiles_bonds([a["elem"] for a in allat],
+                              np.array([a["xyz"] for a in allat]), smi,
+                              multiplier=bond_multiplier)
+        except BondAssignError as exc:
+            click.echo(f"  NOTE: {resname}: SMILES not matched ({exc}); "
+                       "using the covalent-radius heuristic.", err=True)
+        else:
+            for i, j, order in sb:
+                s1, s2 = allat[i]["serial"], allat[j]["serial"]
+                all_bonds.extend([(min(s1, s2), max(s1, s2))] * order)
+            click.echo(f"  {resname}: {len(sb)} bonds from SMILES")
             continue
         # SMILES heavy-count vs PDB heavy-count (best-effort NOTE).
         smi_mol = Chem.MolFromSmiles(smi)
@@ -2747,13 +2767,22 @@ def add_ligand_conect_cli(
                 f"  WARN: cross-bond {cb} atom missing in PDB", err=True,
             )
             continue
-        all_bonds.append((min(s1, s2), max(s1, s2)))
+        if (min(s1, s2), max(s1, s2)) not in all_bonds:
+            all_bonds.append((min(s1, s2), max(s1, s2)))
         n_cross += 1
     if n_cross:
         click.echo(f"  cross-residue CONECT: {n_cross}")
 
-    all_bonds = sorted(set(all_bonds))
-    conect_lines = [f"CONECT{i:>5}{j:>5}" for i, j in all_bonds]
+    # Bond order k is written as k repeated partners: SMILES bonds are listed
+    # k times, heuristic and cross bonds once (a cross bond that repeats a
+    # SMILES bond is not added again).
+    counts: dict[tuple[int, int], int] = {}
+    for b in all_bonds:
+        counts[b] = counts.get(b, 0) + 1
+    conect_lines = []
+    for (i, j) in sorted(counts):
+        conect_lines.append(f"CONECT{i:>5}" + f"{j:>5}" * counts[(i, j)])
+    all_bonds = sorted(counts)
 
     # Insert CONECTs before the trailing END (or at EOF if no END).
     end_idx = next(
@@ -2765,6 +2794,89 @@ def add_ligand_conect_cli(
     click.echo(
         f"add-ligand-conect: wrote {pdb_out} ({len(all_bonds)} CONECT)"
     )
+
+
+@cli.command("select-pose")
+@click.option("--docked", type=click.Path(exists=True, file_okay=False, path_type=Path),
+              required=True, help="build output dir (reads _multipass/multipass_seed*.pdbqt)")
+@click.option("--receptor", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              required=True, help="receptor PDB used for docking (protein + cofactors)")
+@click.option("--receptor-atom", required=True,
+              help='reactive receptor/cofactor atom, "RES:ATOM" or "CHAIN:RESSEQ:ATOM" (e.g. SAM:CE)')
+@click.option("--ligand-smarts", required=True,
+              help="SMARTS whose first atom is the reactive ligand atom; must match once")
+@click.option("--angle-atom", default=None,
+              help='atom bonded to --receptor-atom for the attack angle '
+                   '(angle-atom - receptor-atom ... ligand-atom, e.g. SAM:SD)')
+@click.option("--max-distance", type=float, default=5.0, show_default=True,
+              help="keep poses with reactive distance <= this (A)")
+@click.option("--min-clearance", type=float, default=2.0, show_default=True,
+              help="keep poses whose closest ligand-protein heavy-atom distance is >= this (A)")
+@click.option("--rank", type=click.Choice(["angle", "distance", "affinity"]),
+              default=None, help="order among kept poses (default: angle if --angle-atom, else distance)")
+@click.option("--pose", "pose_key", default=None,
+              help='write this pose instead of the ranked best, "SEED:MODE"')
+@click.option("--resname", default="LIG", show_default=True, help="ligand residue name in the output")
+@click.option("--chain", default="X", show_default=True, help="ligand chain ID in the output")
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="output dir")
+def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, max_distance,
+                    min_clearance, rank, pose_key, resname, chain, out):
+    """Measure every multiseed pose and write one as a receptor complex.
+
+    Writes ``poses.json`` (seed, mode, affinity, distance, angle, clearance
+    for every pose), ``complex.pdb`` (receptor + pose with hydrogens and
+    CONECT records whose bond orders come from the SMILES, ready for
+    ``validate`` / ``handoff``) and ``selection.json``. Exit code 1 if no
+    pose passes the filters or the pose's stereochemistry differs from the
+    docked SMILES.
+
+    Example::
+
+        enzyrxpair select-pose --docked docked_s100 --receptor receptor_SAM.pdb \\
+          --receptor-atom SAM:CE --angle-atom SAM:SD \\
+          --ligand-smarts '[CH1]=[CX3]([CH3])[CH3]' --resname GPP --out select
+    """
+    import sys
+
+    from .pose_select import choose, default_pose_files, scan_poses, write_complex
+
+    files = default_pose_files(docked)
+    if not files:
+        raise click.ClickException(f"no _multipass/multipass_seed*.pdbqt under {docked}")
+    rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "poses.json").write_text(json.dumps(rows, indent=1))
+    if rank is None:
+        rank = "angle" if angle_atom else "distance"
+    if pose_key:
+        seed, mode = (int(t) for t in pose_key.split(":"))
+        pick = next((r for r in rows if (r["seed"], r["mode"]) == (seed, mode)), None)
+        if pick is None:
+            raise click.ClickException(f"pose {pose_key} not found")
+    else:
+        pick = choose(rows, max_distance, min_clearance, rank)
+    n_ok = sum(1 for r in rows if r["distance"] <= max_distance and r["clearance"] >= min_clearance)
+    click.echo(f"select-pose: {len(rows)} poses from {len(files)} files; "
+               f"{n_ok} within {max_distance} A with clearance >= {min_clearance} A")
+    sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance,
+           "min_clearance": min_clearance, "receptor_atom": receptor_atom,
+           "angle_atom": angle_atom, "ligand_smarts": ligand_smarts, "chosen": pick}
+    if pick is None:
+        (out / "selection.json").write_text(json.dumps(sel, indent=1))
+        click.echo("  no pose passes the filters", err=True)
+        sys.exit(1)
+    info = write_complex(by_key[(pick["seed"], pick["mode"])], receptor, out / "complex.pdb",
+                         resname=resname, chain=chain)
+    sel.update(info)
+    (out / "selection.json").write_text(json.dumps(sel, indent=1))
+    ang = f", angle {pick['angle']:.1f} deg" if pick["angle"] is not None else ""
+    click.echo(f"  chose seed {pick['seed']} mode {pick['mode']}: distance "
+               f"{pick['distance']:.2f} A{ang}, affinity {pick['affinity']:.2f}, "
+               f"clearance {pick['clearance']:.2f} A -> {out / 'complex.pdb'}")
+    if not info["stereo_ok"]:
+        click.echo(f"  stereo differs: docked {info['smiles_docked']} vs pose "
+                   f"{info['smiles_pose']}", err=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":  # pragma: no cover

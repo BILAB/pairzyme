@@ -1,0 +1,84 @@
+"""select-pose helpers and SMILES-based CONECT (add-ligand-conect)."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from click.testing import CliRunner
+from rdkit import Chem
+from rdkit.Chem import AllChem
+
+from enzyrxpair.cli import cli
+from enzyrxpair.pose_select import BondAssignError, choose, conect_lines, smiles_bonds
+
+GPP = "CC(C)=CCC/C(C)=C/COP(=O)(O)OP(=O)(O)O"
+
+
+def _embedded(smiles: str):
+    m = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(m, randomSeed=7)
+    return m, [a.GetSymbol() for a in m.GetAtoms()], m.GetConformer().GetPositions()
+
+
+def _pp_index(elems):
+    return [i for i, e in enumerate(elems) if e == "P"]
+
+
+def test_smiles_bonds_skips_close_nonbonded_pair():
+    m, elems, xyz = _embedded(GPP)
+    p1, p2 = _pp_index(elems)
+    # a generous cutoff makes P...P a distance candidate; the SMILES must still win
+    assert np.linalg.norm(xyz[p1] - xyz[p2]) < (1.07 + 1.07) * 1.6
+    bonds = smiles_bonds(elems, xyz, GPP, multiplier=1.6)
+    pairs = {(i, j) for i, j, _ in bonds}
+    assert (min(p1, p2), max(p1, p2)) not in pairs
+    assert len(bonds) == m.GetNumBonds()
+    assert sum(o for *_, o in bonds) == sum(int(b.GetBondTypeAsDouble()) for b in m.GetBonds())
+
+
+def test_smiles_bonds_rejects_wrong_atom_count():
+    _, elems, xyz = _embedded(GPP)
+    with pytest.raises(BondAssignError):
+        smiles_bonds(elems, xyz, "CCO")
+
+
+def test_conect_lines_repeat_partner_for_bond_order():
+    lines = conect_lines([(0, 1, 2), (1, 2, 1)], [10, 11, 12])
+    assert lines == ["CONECT   10   11   11", "CONECT   11   12"]
+
+
+def test_choose_ranks_and_filters():
+    rows = [
+        {"seed": 1, "mode": 1, "affinity": -9.0, "distance": 6.0, "angle": 170.0, "clearance": 3.0},
+        {"seed": 1, "mode": 2, "affinity": -7.0, "distance": 4.0, "angle": 120.0, "clearance": 3.0},
+        {"seed": 2, "mode": 1, "affinity": -8.0, "distance": 3.5, "angle": 90.0, "clearance": 3.0},
+        {"seed": 2, "mode": 2, "affinity": -8.5, "distance": 3.0, "angle": 160.0, "clearance": 1.5},
+    ]
+    assert choose(rows, 5.0, 2.0, "angle")["mode"] == 2 and choose(rows, 5.0, 2.0, "angle")["seed"] == 1
+    assert choose(rows, 5.0, 2.0, "distance")["seed"] == 2
+    assert choose(rows, 5.0, 2.0, "affinity")["seed"] == 2
+    assert choose(rows, 2.0, 2.0, "angle") is None
+
+
+def test_add_ligand_conect_uses_smiles_orders(tmp_path):
+    m, elems, xyz = _embedded(GPP)
+    lines, count = [], {}
+    for i, (e, q) in enumerate(zip(elems, xyz), start=1):
+        count[e] = count.get(e, 0) + 1
+        lines.append(f"HETATM{i:5d} {e + str(count[e]):<4s} GPP X   1    "
+                     f"{q[0]:8.3f}{q[1]:8.3f}{q[2]:8.3f}  1.00  0.00          {e:>2s}")
+    src = tmp_path / "in.pdb"
+    src.write_text("\n".join(lines) + "\nEND\n")
+    out = tmp_path / "out.pdb"
+    res = CliRunner().invoke(cli, ["add-ligand-conect", "--pdb-in", str(src), "--pdb-out", str(out),
+                                   "--residue", f"GPP:{GPP}", "--bond-multiplier", "1.6"])
+    assert res.exit_code == 0, res.output
+    p1, p2 = (i + 1 for i in _pp_index(elems))
+    seen = {}
+    for ln in out.read_text().splitlines():
+        if ln.startswith("CONECT"):
+            t = [int(ln[k:k + 5]) for k in range(6, len(ln), 5)]
+            for j in t[1:]:
+                key = tuple(sorted((t[0], j)))
+                seen[key] = seen.get(key, 0) + 1
+    assert (min(p1, p2), max(p1, p2)) not in seen
+    assert sum(seen.values()) == sum(int(b.GetBondTypeAsDouble()) for b in m.GetBonds())

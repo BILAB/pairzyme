@@ -149,3 +149,11 @@ def test_write_complex_keeps_formal_charges(tmp_path):
     lines = [ln for ln in (tmp_path / "c.pdb").read_text().splitlines() if ln.startswith("HETATM")]
     assert sum(1 for ln in lines if ln[78:80] == "1-") == 3
     assert info["stereo_ok"]
+    # charges and CONECT bond orders must describe the same molecule
+    back = Chem.MolFromPDBFile(str(tmp_path / "c.pdb"), removeHs=False, proximityBonding=False)
+    assert back is not None
+    lig = Chem.RWMol(back)
+    for a in reversed([a.GetIdx() for a in lig.GetAtoms()
+                       if a.GetPDBResidueInfo().GetResidueName() != "PG2"]):
+        lig.RemoveAtom(a)
+    assert Chem.MolToSmiles(Chem.RemoveHs(lig.GetMol())) == Chem.MolToSmiles(Chem.MolFromSmiles(smi))

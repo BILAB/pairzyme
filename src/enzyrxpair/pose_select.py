@@ -283,8 +283,14 @@ def write_complex(
         chg = f"{abs(fc)}{'+' if fc > 0 else '-'}" if fc else ""
         lines.append(f"HETATM{first + a.GetIdx():5d} {nm:<4s} {resname:>3s} {chain}   1    "
                      f"{q[0]:8.3f}{q[1]:8.3f}{q[2]:8.3f}  1.00  0.00          {el.upper():>2s}{chg}")
-    elems = [a.GetSymbol() for a in molh.GetAtoms()]
-    bonds = smiles_bonds(elems, xyz, pose.smiles)
+    # bonds straight from the pose molecule (it is the SMILES graph), so bond
+    # orders stay on the same atoms as the formal charges; geometric matching
+    # could swap equivalent atoms (e.g. P=O vs P-O-)
+    kek = Chem.Mol(molh)
+    Chem.Kekulize(kek, clearAromaticFlags=True)
+    bonds = sorted((min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+                    max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+                    int(b.GetBondTypeAsDouble())) for b in kek.GetBonds())
     lines.append("TER")
     lines += conect_lines(bonds, [first + i for i in range(molh.GetNumAtoms())])
     out.write_text("\n".join(lines) + "\nEND\n")

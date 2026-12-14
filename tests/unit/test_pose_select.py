@@ -102,3 +102,31 @@ def test_multipass_reactive_atom_can_be_a_protein_atom(tmp_path):
     spec = resolve_multipass_yaml({"enabled": True, "cofactor_resname": "ASP",
                                  "cofactor_atom_name": "OD2", "cofactor_resseq": 124})
     assert spec.cofactor_resseq == 124
+
+
+def test_multipass_acceptor_smarts_is_read():
+    from enzyrxpair.docking.multipass_seed import resolve_multipass_yaml
+    spec = resolve_multipass_yaml({"enabled": True, "acceptor_smarts": "[CH2](Cl)[CH2]Cl"})
+    assert spec.acceptor_smarts == "[CH2](Cl)[CH2]Cl"
+    assert resolve_multipass_yaml({"enabled": True}).acceptor_smarts is None
+
+
+def test_curate_selects_chain_drops_residues_and_accepts_metal_links(tmp_path):
+    from enzyrxpair.receptor.curator import _is_metal_link, _select_pdb
+    link_mg = "LINK         OD1 ASP A 141                MG    MG A 300     1555   1555  2.10  "
+    link_cov = "LINK         SG  CYS A 152                S2  BME A 401     1555   1555  2.03  "
+    assert _is_metal_link(link_mg) and not _is_metal_link(link_cov)
+    src = tmp_path / "in.pdb"
+    src.write_text("\n".join([
+        link_mg, link_cov,
+        "ATOM      1  CA  ASP A 141       0.000   0.000   0.000  1.00  0.00           C",
+        "ATOM      2  SG  CYS A 152       1.000   0.000   0.000  1.00  0.00           S",
+        "HETATM    3 MG    MG A 300       2.000   0.000   0.000  1.00  0.00          MG",
+        "HETATM    4  S2  BME A 401       3.000   0.000   0.000  1.00  0.00           S",
+        "ATOM      5  CA  ASP B 141       9.000   0.000   0.000  1.00  0.00           C",
+        "END",
+    ]) + "\n")
+    out = _select_pdb(src, tmp_path / "sel.pdb", "A", {"BME"})
+    text = out.read_text()
+    assert " B 141" not in text and "BME" not in text
+    assert link_mg.rstrip() in text and link_cov.rstrip() not in text

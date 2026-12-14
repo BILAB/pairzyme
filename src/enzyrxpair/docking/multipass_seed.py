@@ -75,6 +75,12 @@ class MultipassSpec:
     # When set, the reactive atom may be a protein atom (ATOM record): it is
     # looked up by residue name + residue number (e.g. ASP 124 OD2).
     cofactor_resseq: Optional[int] = None
+    # When set, the substrate acceptors are the first atoms of this SMARTS
+    # matches on the docked ligand (the closest one counts) instead of the forming-bond atom
+    # from map.json: for reactions whose map has no intermolecular forming
+    # heavy-atom bond (proton or hydride transfer, isomerization) or whose map
+    # includes the cofactor in the R-side SMILES.
+    acceptor_smarts: Optional[str] = None
     base_seed: int = 1               # gnina --seed = base_seed .. base_seed+N-1
     # Optional in-line (SN2) angle: leaving atom – cofactor reactive atom ···
     # substrate acceptor, e.g. SAM SD–CE···C. ``None`` (default) = not
@@ -346,6 +352,32 @@ def _angle_deg(
 # ---------------------------------------------------------------------------
 
 
+def _acceptor_rows_from_map(map_json_path, acceptor_idxs, source, input_graph, ligand_mol):
+    """Ligand atom indices of the map's acceptor atoms (R-side SMILES bridged to the ligand)."""
+    from ..aam.mapping import bridge_smiles_to_sdf
+    from rdkit import Chem
+
+    data = json.loads(Path(map_json_path).read_text())
+    r_smiles = (data.get("mapped_smiles") or {}).get("R")
+    if not r_smiles:
+        r_smiles = data.get("mapped_rxn", "").split(">>", 1)[0]
+    reactive_mol = Chem.MolFromSmiles(r_smiles)
+    if reactive_mol is None:
+        raise ValueError("multipass_seed: invalid reactant SMILES")
+    bridge = bridge_smiles_to_sdf(reactive_mol, source)
+    if not all(idx in bridge for idx in acceptor_idxs):
+        raise ValueError("multipass_seed: incomplete reactive-atom correspondence")
+    if ligand_mol is None:
+        # Without SDF provenance, a symmetry-equivalent atom must not be
+        # chosen arbitrarily when its reactive identity is ambiguous.
+        query = Chem.RemoveHs(reactive_mol)
+        matches = input_graph.GetSubstructMatches(query, uniquify=False, useChirality=True)
+        choices = {tuple(match[idx] for idx in acceptor_idxs) for match in matches}
+        if len(choices) != 1:
+            raise ValueError("multipass_seed: ambiguous reactive-atom correspondence")
+    return [bridge[idx] for idx in acceptor_idxs]
+
+
 def run_multipass_seed_dock(
     receptor_pdbqt: Path,
     receptor_pdb: Path,
@@ -379,7 +411,6 @@ def run_multipass_seed_dock(
     """
     from .gnina import parse_gnina_pdbqt, run_gnina as _real_run_gnina
     from .coupled import _pdbqt_smiles_map, _pdbqt_coordinates_by_source
-    from ..aam.mapping import bridge_smiles_to_sdf
     from rdkit import Chem
 
     if run_gnina_fn is None:
@@ -391,7 +422,20 @@ def run_multipass_seed_dock(
     # 1) Substrate acceptor heavy-atom idxs (multi-pair extension, PHASE 11
     # Phase D). Single-pair systems return [idx]; multi-pair systems with
     # multiple intermolecular forming bonds return all acceptor idxs.
-    acceptor_idxs = _substrate_acceptor_heavy_idxs(map_json_path, side="R")
+    input_block = ligand_pdbqt.read_text()
+    input_graph, _ = _pdbqt_smiles_map(input_block)
+    source = ligand_mol if ligand_mol is not None else input_graph
+    if spec.acceptor_smarts:
+        patt = Chem.MolFromSmarts(spec.acceptor_smarts)
+        if patt is None:
+            raise ValueError(f"multipass_seed: invalid acceptor_smarts {spec.acceptor_smarts!r}")
+        # every distinct first atom is an acceptor (e.g. the two equivalent
+        # C of 1,2-dichloroethane); the closest one gives the distance.
+        firsts = sorted({m[0] for m in source.GetSubstructMatches(patt, uniquify=False)})
+        acceptor_idxs = firsts
+        acceptor_rows = firsts
+    else:
+        acceptor_idxs = _substrate_acceptor_heavy_idxs(map_json_path, side="R")
     if not acceptor_idxs:
         raise RuntimeError(
             f"multipass_seed: could not resolve substrate acceptor atom(s) "
@@ -400,28 +444,9 @@ def run_multipass_seed_dock(
 
     # Map the reactive SMILES atoms to the actual input ligand, then carry
     # their verified serial identities into each output pose.
-    input_block = ligand_pdbqt.read_text()
-    input_graph, _ = _pdbqt_smiles_map(input_block)
-    source = ligand_mol if ligand_mol is not None else input_graph
-    data = json.loads(map_json_path.read_text())
-    r_smiles = (data.get("mapped_smiles") or {}).get("R")
-    if not r_smiles:
-        r_smiles = data.get("mapped_rxn", "").split(">>", 1)[0]
-    reactive_mol = Chem.MolFromSmiles(r_smiles)
-    if reactive_mol is None:
-        raise ValueError("multipass_seed: invalid reactant SMILES")
-    bridge = bridge_smiles_to_sdf(reactive_mol, source)
-    if not all(idx in bridge for idx in acceptor_idxs):
-        raise ValueError("multipass_seed: incomplete reactive-atom correspondence")
-    acceptor_rows = [bridge[idx] for idx in acceptor_idxs]
-    if ligand_mol is None:
-        # Without SDF provenance, a symmetry-equivalent atom must not be
-        # chosen arbitrarily when its reactive identity is ambiguous.
-        query = Chem.RemoveHs(reactive_mol)
-        matches = input_graph.GetSubstructMatches(query, uniquify=False, useChirality=True)
-        choices = {tuple(match[idx] for idx in acceptor_idxs) for match in matches}
-        if len(choices) != 1:
-            raise ValueError("multipass_seed: ambiguous reactive-atom correspondence")
+    if not spec.acceptor_smarts:
+        acceptor_rows = _acceptor_rows_from_map(
+            map_json_path, acceptor_idxs, source, input_graph, ligand_mol)
     _pdbqt_coordinates_by_source(source, input_block, input_block)
 
     # 2) Cofactor reactive atom xyz from receptor.
@@ -710,6 +735,7 @@ def resolve_multipass_yaml(block: dict) -> MultipassSpec:
             int(block["cofactor_resseq"]) if block.get("cofactor_resseq") is not None else None
         ),
         base_seed=int(block.get("base_seed", 1)),
+        acceptor_smarts=(str(block["acceptor_smarts"]) if block.get("acceptor_smarts") else None),
         cofactor_leaving_atom_name=(
             str(block["cofactor_leaving_atom_name"])
             if block.get("cofactor_leaving_atom_name") else None

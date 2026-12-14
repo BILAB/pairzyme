@@ -28,6 +28,7 @@ import click
 from . import __version__
 from .defaults import (
     DEFAULT_HEAVY_ATOM_RMSD_THRESH_A,
+    DEFAULT_KEEP_STATIC_ENTITIES,
     DEFAULT_RXN_CENTER_RMSD_THRESH_A,
 )
 
@@ -1307,6 +1308,11 @@ def _run_build_coupled(
          "ligand pose lines up with the SMILES the pipeline assumes).",
 )
 @click.option("--keep-waters", is_flag=True, help="Retain ordered waters; review their role before docking or MD.")
+@click.option("--chain", default=None, help="keep only this chain (PDB input)")
+@click.option("--keep-resname", "keep_resnames", multiple=True,
+              help="also keep this cofactor/ion residue (added to the default list, e.g. NAP)")
+@click.option("--drop-resname", "drop_resnames", multiple=True,
+              help="remove this residue first, with its LINK records (e.g. BME, a second-site ion)")
 @click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path))
 def curate(
     pdb: Path,
@@ -1315,6 +1321,9 @@ def curate(
     pocket_center: str | None,
     verify_smiles: str | None,
     keep_waters: bool,
+    chain: str | None,
+    keep_resnames: tuple[str, ...],
+    drop_resnames: tuple[str, ...],
     out_dir: Path,
 ) -> None:
     """Curate any receptor PDB and emit receptor.pdb + pocket.json.
@@ -1338,6 +1347,10 @@ def curate(
         ligand_resnames=[ligand_resname] if ligand_resname else None,
         pocket_center=center,
         keep_waters=keep_waters,
+        chain=chain,
+        drop_resnames=list(drop_resnames),
+        keep_static=(None if not keep_resnames else
+                     [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
     )
     payload: dict = {
         "receptor_pdb": str(res.receptor_pdb),
@@ -2804,7 +2817,7 @@ def add_ligand_conect_cli(
 @click.option("--receptor-atom", required=True,
               help='reactive receptor/cofactor atom, "RES:ATOM" or "CHAIN:RESSEQ:ATOM" (e.g. SAM:CE)')
 @click.option("--ligand-smarts", required=True,
-              help="SMARTS whose first atom is the reactive ligand atom; must match once")
+              help="SMARTS whose first atom is the reactive ligand atom (several equivalent atoms: the closest counts)")
 @click.option("--angle-atom", default=None,
               help='atom bonded to --receptor-atom for the attack angle '
                    '(angle-atom - receptor-atom ... ligand-atom, e.g. SAM:SD)')

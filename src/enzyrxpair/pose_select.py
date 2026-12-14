@@ -27,6 +27,9 @@ COV_R = {
 }
 
 
+METALS = ("MG", "ZN", "MN", "CA", "FE", "CO", "NI", "CU", "NA", "K", "CD")
+
+
 class BondAssignError(ValueError):
     """The SMILES graph could not be matched onto the atom coordinates."""
 
@@ -199,20 +202,22 @@ def scan_poses(
     rec = [ln for ln in receptor_pdb.read_text().splitlines() if ln.startswith(("ATOM", "HETATM"))]
     r_at = receptor_atom(rec, receptor_spec)
     a_at = receptor_atom(rec, angle_spec) if angle_spec else None
+    # clearance counts protein and cofactor heavy atoms; metal ions are left
+    # out because a coordinated ligand sits ~2 A from them by design
     prot = np.array([_xyz(ln) for ln in rec
-                     if ln.startswith("ATOM") and ln[76:78].strip().upper() != "H"])
+                     if ln[76:78].strip().upper() not in ("H", *METALS)])
     patt = Chem.MolFromSmarts(ligand_smarts)
     if patt is None:
         raise ValueError(f"cannot parse SMARTS {ligand_smarts!r}")
     rows, by_key = [], {}
     for f in pose_files:
         for p in read_pdbqt_poses(f):
-            hits = p.mol.GetSubstructMatches(patt)
-            if len(hits) != 1:
-                raise ValueError(f"SMARTS {ligand_smarts!r} matched {len(hits)} times in "
-                                 f"{p.smiles} (need exactly 1)")
+            firsts = sorted({h[0] for h in p.mol.GetSubstructMatches(patt, uniquify=False)})
+            if not firsts:
+                raise ValueError(f"SMARTS {ligand_smarts!r} does not match {p.smiles}")
             pos = p.mol.GetConformer().GetPositions()
-            lig = pos[hits[0][0]]
+            # equivalent atoms (several first atoms): the closest one counts
+            lig = min((pos[i] for i in firsts), key=lambda q: float(np.linalg.norm(q - r_at)))
             rows.append({
                 "seed": p.seed, "mode": p.mode, "affinity": p.affinity,
                 "distance": float(np.linalg.norm(lig - r_at)),

@@ -35,6 +35,14 @@ import numpy as np
 import yaml
 
 WATER_NAMES = {"WAT", "HOH", "H2O", "TIP3", "SOL"}
+# AMBER residue names for protonation states that tleap builds from heavy atoms
+PROTONATION_STATES = {
+    "ASP": {"ASP", "ASH"}, "GLU": {"GLU", "GLH"}, "LYS": {"LYS", "LYN"},
+    "HIS": {"HIS", "HID", "HIE", "HIP"}, "CYS": {"CYS", "CYM"},
+}
+for _k, _v in list(PROTONATION_STATES.items()):
+    for _n in _v:
+        PROTONATION_STATES.setdefault(_n, _v)
 
 
 # --------------------------------------------------------------------------- PDB
@@ -127,7 +135,37 @@ def parse_selector(sel: str) -> tuple[str, int, str]:
 
 
 def build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, resseq: int):
-    """Heavy atoms of one residue + intended SMILES -> RDKit mol with H, names, charge, stereo check."""
+    """Heavy atoms of one residue + intended SMILES -> atoms with H and names, bonds, charge, stereo check."""
+    return _build_component(atoms, smiles, resname, chain, resseq)[:4]
+
+
+def _resolve_smarts_selector(sel: str, comp_mols: dict) -> str:
+    """``X:1@smarts:<SMARTS>`` -> ``X:1@<name>`` of the SMARTS's first atom in that component.
+
+    Ligand atom names are set by docking, so restraints on ligand atoms can be
+    written before docking by SMARTS. The first atom must be unique.
+    """
+    if "@smarts:" not in sel:
+        return sel
+    from rdkit import Chem
+
+    head, smarts = sel.split("@smarts:", 1)
+    chain, _, resseq = head.partition(":")
+    key = (chain.strip(), int(resseq))
+    if key not in comp_mols:
+        raise ValueError(f"restraint selector {sel!r}: {head} is not a component")
+    patt = Chem.MolFromSmarts(smarts)
+    if patt is None:
+        raise ValueError(f"restraint selector {sel!r}: invalid SMARTS")
+    molh, c_atoms = comp_mols[key]
+    firsts = sorted({m[0] for m in molh.GetSubstructMatches(patt, uniquify=False)})
+    if len(firsts) != 1:
+        raise ValueError(f"restraint selector {sel!r}: the SMARTS's first atom matches "
+                         f"{len(firsts)} atoms (need 1)")
+    return f"{key[0]}:{key[1]}@{c_atoms[firsts[0]].name}"
+
+
+def _build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, resseq: int):
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
@@ -196,7 +234,7 @@ def build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, re
         p = conf.GetAtomPosition(i)
         out.append(Atom("HETATM", nm, resname, chain, resseq, "", "", np.array([p.x, p.y, p.z]), el))
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in molh.GetBonds()]
-    return out, bonds, Chem.GetFormalCharge(molh), stereo
+    return out, bonds, Chem.GetFormalCharge(molh), stereo, molh
 
 
 def write_component_pdb(path: Path, atoms: list[Atom], bonds) -> None:
@@ -395,6 +433,30 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def apply_protonation(protein: list[Atom], states: dict) -> list[dict]:
+    """Rename protein residues to AMBER protonation-state names, e.g. ``{"A:345": "LYN"}``.
+
+    Only heavy atoms are written, so tleap adds the hydrogens of the named state.
+    """
+    out = []
+    for key, new in states.items():
+        chain, _, resseq = str(key).partition(":")
+        if not resseq:
+            raise ValueError(f"protonation key must be CHAIN:RESSEQ, got {key!r}")
+        res = [a for a in protein if a.chain == chain and a.resseq == int(resseq)]
+        if not res:
+            raise ValueError(f"protonation: no protein residue {key}")
+        old = res[0].resname
+        new = str(new).upper()
+        if new not in PROTONATION_STATES.get(old, set()):
+            raise ValueError(f"protonation: {key} is {old}; allowed states "
+                             f"{sorted(PROTONATION_STATES.get(old, {old}))}, got {new}")
+        for a in res:
+            a.resname = new
+        out.append({"residue": key, "from": old, "to": new})
+    return out
+
+
 def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_components: bool = False,
                        amber_bin: Path | None = None) -> dict:
     spec_path = Path(spec_path)
@@ -411,11 +473,13 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                and not a.is_h and a.altloc in ("", "A")]
     if not protein:
         raise ValueError(f"no protein atoms in chains {chains}")
+    protonation = apply_protonation(protein, spec.get("protein", {}).get("protonation") or {})
     out_dir.mkdir(parents=True)
     (out_dir / "components").mkdir()
     out_atoms: list[Atom] = list(protein)
     blocks: list[list[Atom]] = [list(protein)]
     comps = []
+    comp_mols: dict = {}
     for entry in spec.get("components", []):
         sel = entry["from"]
         res_atoms = [a for a in _select(atoms, sel) if a.record in ("ATOM", "HETATM")]
@@ -427,7 +491,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             raise ValueError(f"resname {resname!r} longer than 3 characters")
         chain = str(entry.get("chain") or res_atoms[0].chain)
         resseq = int(entry.get("resseq", res_atoms[0].resseq))
-        c_atoms, bonds, charge, stereo = build_component(res_atoms, entry["smiles"], resname, chain, resseq)
+        c_atoms, bonds, charge, stereo, molh = _build_component(res_atoms, entry["smiles"], resname, chain, resseq)
+        comp_mols[(chain, resseq)] = (molh, c_atoms)
         if "charge" in entry and int(entry["charge"]) != charge:
             raise ValueError(f"component {resname}: SMILES charge {charge}, spec charge {entry['charge']}")
         comp_pdb = out_dir / "components" / f"{resname}.pdb"
@@ -467,13 +532,16 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     by_sel = {f"{a.chain}:{a.resseq}@{a.name}": a for a in out_atoms}
     req = []
     for r in restraints:
-        sels = r["atoms"]
+        sels = [_resolve_smarts_selector(s_, comp_mols) for s_ in r["atoms"]]
         missing = [s for s in sels if s not in by_sel]
         if missing:
             raise ValueError(f"restraint atoms not in complex_md.pdb: {missing}")
         item = {k: v for k, v in r.items() if k != "atoms"}
         item["atoms"] = [{"selector": s, "resname": by_sel[s].resname, "name": by_sel[s].name,
                           "xyz": [round(float(x), 3) for x in by_sel[s].xyz]} for s in sels]
+        for a_, given in zip(item["atoms"], r["atoms"]):
+            if given != a_["selector"]:
+                a_["given"] = given
         item["distance_A_now"] = (round(float(np.linalg.norm(by_sel[sels[0]].xyz - by_sel[sels[1]].xyz)), 2)
                                   if len(sels) == 2 else None)
         req.append(item)
@@ -507,7 +575,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     manifest = {
         "schema_version": 1, "spec": str(spec_path.resolve()), "complex": str(complex_path),
         "complex_sha256": _sha(complex_path), "protein_chains": chains,
-        "protein_heavy_atoms": len(protein), "components": comps, "placement": placement,
+        "protein_heavy_atoms": len(protein), "protonation": protonation, "components": comps, "placement": placement,
         "restraints": len(req), "net_charge_ligands": sum(c["net_charge"] for c in comps),
         "status": "stereo_mismatch" if stereo_bad else "ready_for_mdflow_prepare",
         "review": ["chemical state of each component", "placed atoms against their citation",

@@ -45,7 +45,10 @@ trajectory analyses. Keep atom correspondence across any downstream rename.
 
 `enzyrxpair select-pose` reads `_multipass/multipass_seed*.pdbqt` under the
 build output, measures the reactive distance (`--receptor-atom` to the first
-atom of `--ligand-smarts`), the attack angle (`--angle-atom`) and the closest
+atom of `--ligand-smarts`), the attack angle (`--angle-atom`, vertex on the
+receptor atom; or `--angle-ligand-index k`, vertex on the ligand atom, with
+atom `k` of the same SMARTS match as the third atom, e.g. `--ligand-smarts
+'[CX4]Cl' --angle-ligand-index 1` for Asp OD2···C–Cl) and the closest
 ligand-protein distance for every pose, keeps poses within `--max-distance`
 (5 Å) and with clearance ≥ `--min-clearance` (2.0 Å), and ranks them by the
 largest angle (or `--rank distance|affinity`); `--pose SEED:MODE` writes a
@@ -65,13 +68,18 @@ R/S centre and E/Z bond is compared with the 3D structure. A mismatch gives
 `status: stereo_mismatch` and exit 1; fix the structure or the SMILES before
 MD. Metals and waters absent from the structure are copied from a cited
 model by a local backbone fit and can be moved to a target distance from
-named donors. Restraints are written in the complex's own `CHAIN:RESSEQ@NAME`
-terms; md-flow numbers residues only when it builds the topology and puts
-ions before waters, so they are resolved after `prepare`.
+named donors. Protein residues can be given an AMBER protonation state
+(`protein.protonation`, e.g. `{"A:345": LYN}`; ASH, GLH, LYN, HID/HIE/HIP,
+CYM); tleap then adds the hydrogens of that state. Restraints are written in
+the complex's own `CHAIN:RESSEQ@NAME` terms, or `CHAIN:RESSEQ@smarts:<SMARTS>`
+for a component atom (the SMARTS's first atom, which must be unique) when the
+ligand atom names are set only by docking; md-flow numbers residues only when
+it builds the topology and puts ions before waters, so they are resolved
+after `prepare`.
 
 ```yaml
 complex: candidate.pdb
-protein: {chains: [A]}
+protein: {chains: [A]}           # optional protonation: {"A:40": ASH}
 components:
   - from: {chain: A, resname: SAM}
     smiles: "C[S@@+](CC[C@H]([NH3+])C(=O)[O-])C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O"
@@ -93,6 +101,7 @@ placed:                        # optional
       adjust: {donors: ["M:1@MG"], target: 2.1, min_other: 2.6}
 restraints:                    # optional; min/eq only unless restrained_production: true
   - {atoms: ["M:1@MG", "A:277@OG"], r2: 1.9, r3: 2.3, r4: 4.0, k: 20.0}
+  - {atoms: ["M:1@MG", "X:1@smarts:[O-]P(=O)(OC)OP"], r2: 1.9, r3: 2.3, r4: 4.0, k: 20.0}
 mdflow:                        # merged into system.yaml
   forcefield: {protein: ff19SB, water: opc, general: gaff2}
 ```

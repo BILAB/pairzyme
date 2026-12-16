@@ -193,9 +193,17 @@ def _angle(a, b, c) -> float:
 
 def scan_poses(
     pose_files: list[str], receptor_pdb: Path, receptor_spec: str, ligand_smarts: str,
-    angle_spec: str | None = None,
+    angle_spec: str | None = None, angle_ligand_index: int | None = None,
 ) -> tuple[list[dict], dict[tuple[int, int], Pose]]:
-    """Measure every pose. Row keys: seed, mode, affinity, distance, angle, clearance."""
+    """Measure every pose. Row keys: seed, mode, affinity, distance, angle, clearance.
+
+    The angle is ``angle_spec`` atom - receptor atom ... ligand atom (vertex on
+    the receptor side, e.g. SAM SD-CE...O), or, with ``angle_ligand_index``,
+    receptor atom ... ligand atom - ligand atom ``k`` of the same SMARTS match
+    (vertex on the substrate, e.g. Asp OD2...C1-Cl1 of an SN2 at the substrate).
+    """
+    if angle_spec and angle_ligand_index is not None:
+        raise ValueError("give either a receptor angle atom or a ligand angle index, not both")
     rec = [ln for ln in receptor_pdb.read_text().splitlines() if ln.startswith(("ATOM", "HETATM"))]
     r_at = receptor_atom(rec, receptor_spec)
     a_at = receptor_atom(rec, angle_spec) if angle_spec else None
@@ -205,19 +213,31 @@ def scan_poses(
     patt = Chem.MolFromSmarts(ligand_smarts)
     if patt is None:
         raise ValueError(f"cannot parse SMARTS {ligand_smarts!r}")
+    if angle_ligand_index is not None and not 0 < angle_ligand_index < patt.GetNumAtoms():
+        raise ValueError(f"ligand angle index {angle_ligand_index} outside the SMARTS's "
+                         f"{patt.GetNumAtoms()} atoms (index 0 is the reactive atom)")
     rows, by_key = [], {}
     for f in pose_files:
         for p in read_pdbqt_poses(f):
-            firsts = sorted({h[0] for h in p.mol.GetSubstructMatches(patt, uniquify=False)})
+            hits = p.mol.GetSubstructMatches(patt, uniquify=False)
+            firsts = sorted({h[0] for h in hits})
             if not firsts:
                 raise ValueError(f"SMARTS {ligand_smarts!r} does not match {p.smiles}")
             pos = p.mol.GetConformer().GetPositions()
             # equivalent atoms (several first atoms): the closest one counts
-            lig = min((pos[i] for i in firsts), key=lambda q: float(np.linalg.norm(q - r_at)))
+            i_lig = min(firsts, key=lambda i: float(np.linalg.norm(pos[i] - r_at)))
+            lig = pos[i_lig]
+            if a_at is not None:
+                angle = _angle(a_at, r_at, lig)
+            elif angle_ligand_index is not None:
+                # several partners of the same reactive atom (e.g. CCl3): the most in-line one
+                angle = max(_angle(r_at, lig, pos[h[angle_ligand_index]]) for h in hits if h[0] == i_lig)
+            else:
+                angle = None
             rows.append({
                 "seed": p.seed, "mode": p.mode, "affinity": p.affinity,
                 "distance": float(np.linalg.norm(lig - r_at)),
-                "angle": _angle(a_at, r_at, lig) if a_at is not None else None,
+                "angle": angle,
                 "clearance": float(np.min(np.linalg.norm(pos[:, None] - prot[None], axis=2))),
             })
             by_key[(p.seed, p.mode)] = p
@@ -242,7 +262,7 @@ def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: st
         return None
     if rank == "angle":
         if ok[0]["angle"] is None:
-            raise ValueError("--rank angle needs --angle-atom")
+            raise ValueError("--rank angle needs --angle-atom or --angle-ligand-index")
         key = lambda r: (-r["angle"], r["affinity"])  # noqa: E731
     elif rank == "distance":
         key = lambda r: (r["distance"], r["affinity"])  # noqa: E731

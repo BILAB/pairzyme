@@ -32,7 +32,9 @@ Algorithm:
 5. Reject poses with ``nac > nac_threshold_aa``. Optionally (when
    ``cofactor_leaving_atom_name`` is set) measure the in-line angle
    leaving atom – cofactor reactive atom ··· acceptor (SAM: SD–CE···C) for
-   the same acceptor used for the distance, record it, and (when
+   the same acceptor used for the distance, or (when
+   ``acceptor_leaving_index`` is set) cofactor reactive atom ··· acceptor –
+   substrate leaving atom (DhlA: OD2···C1–Cl1), record it, and (when
    ``nac_angle_min_deg`` is set) reject poses below that angle.
 6. Combined score = ``affinity + nac_score_weight * (nac - nac_target_aa)``
    (lower-better; gnina affinity is already lower-better). Default weight 1.0.
@@ -91,11 +93,24 @@ class MultipassSpec:
     # (Lau & Bruice 1998) or 180° ± 15° for PRMT1 (Price 2021).
     cofactor_leaving_atom_name: Optional[str] = None
     nac_angle_min_deg: Optional[float] = None
+    # Substrate-side angle for an SN2 at the substrate (e.g. DhlA Asp OD2···C1–Cl1):
+    # index, in the ``acceptor_smarts`` match, of the substrate atom bonded to
+    # the acceptor (the leaving group). The angle is then cofactor reactive
+    # atom ··· acceptor – that atom, with the vertex on the substrate.
+    acceptor_leaving_index: Optional[int] = None
 
     def __post_init__(self) -> None:
-        if self.nac_angle_min_deg is not None and not self.cofactor_leaving_atom_name:
+        if self.cofactor_leaving_atom_name and self.acceptor_leaving_index is not None:
             raise ValueError(
-                "multipass: nac_angle_min_deg requires cofactor_leaving_atom_name"
+                "multipass: give cofactor_leaving_atom_name or acceptor_leaving_index, not both"
+            )
+        if self.acceptor_leaving_index is not None and not self.acceptor_smarts:
+            raise ValueError("multipass: acceptor_leaving_index requires acceptor_smarts")
+        if (self.nac_angle_min_deg is not None and not self.cofactor_leaving_atom_name
+                and self.acceptor_leaving_index is None):
+            raise ValueError(
+                "multipass: nac_angle_min_deg requires cofactor_leaving_atom_name "
+                "or acceptor_leaving_index"
             )
 
 
@@ -431,9 +446,16 @@ def run_multipass_seed_dock(
             raise ValueError(f"multipass_seed: invalid acceptor_smarts {spec.acceptor_smarts!r}")
         # every distinct first atom is an acceptor (e.g. the two equivalent
         # C of 1,2-dichloroethane); the closest one gives the distance.
-        firsts = sorted({m[0] for m in source.GetSubstructMatches(patt, uniquify=False)})
+        hits = source.GetSubstructMatches(patt, uniquify=False)
+        firsts = sorted({m[0] for m in hits})
         acceptor_idxs = firsts
         acceptor_rows = firsts
+        if spec.acceptor_leaving_index is not None:
+            k = spec.acceptor_leaving_index
+            if not 0 < k < patt.GetNumAtoms():
+                raise ValueError(f"multipass_seed: acceptor_leaving_index {k} outside the "
+                                 f"{patt.GetNumAtoms()} atoms of acceptor_smarts")
+            leaving_rows = {i: sorted({m[k] for m in hits if m[0] == i}) for i in firsts}
     else:
         acceptor_idxs = _substrate_acceptor_heavy_idxs(map_json_path, side="R")
     if not acceptor_idxs:
@@ -537,6 +559,11 @@ def run_multipass_seed_dock(
                 # Same acceptor as the distance (closest one when several).
                 closest = acceptor_rows[per_acceptor.index(d)]
                 angle = _angle_deg(leaving_xyz, cof_xyz, pose_xyz[closest])
+            elif spec.acceptor_leaving_index is not None:
+                closest = acceptor_rows[per_acceptor.index(d)]
+                # vertex on the substrate; the most in-line leaving atom when several
+                angle = max(_angle_deg(cof_xyz, pose_xyz[closest], pose_xyz[j])
+                            for j in leaving_rows[closest])
             combined = (
                 p.affinity
                 + spec.nac_score_weight * (d - spec.nac_target_aa)
@@ -743,5 +770,9 @@ def resolve_multipass_yaml(block: dict) -> MultipassSpec:
         nac_angle_min_deg=(
             float(block["nac_angle_min_deg"])
             if block.get("nac_angle_min_deg") is not None else None
+        ),
+        acceptor_leaving_index=(
+            int(block["acceptor_leaving_index"])
+            if block.get("acceptor_leaving_index") is not None else None
         ),
     )

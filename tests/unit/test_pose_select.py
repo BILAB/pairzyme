@@ -157,3 +157,28 @@ def test_write_complex_keeps_formal_charges(tmp_path):
                        if a.GetPDBResidueInfo().GetResidueName() != "PG2"]):
         lig.RemoveAtom(a)
     assert Chem.MolToSmiles(Chem.RemoveHs(lig.GetMol())) == Chem.MolToSmiles(Chem.MolFromSmiles(smi))
+
+
+def test_scan_poses_substrate_side_angle(tmp_path):
+    """--angle-ligand-index: Asp OD2 ... C-Cl with the vertex on the substrate."""
+    from enzyrxpair.pose_select import scan_poses
+
+    rec = tmp_path / "rec.pdb"
+    rec.write_text("ATOM      1  OD2 ASP A 124       0.000   0.000   0.000  1.00  0.00           O\n")
+
+    def model(k, rows):
+        out = [f"MODEL {k}", "REMARK minimizedAffinity -5.0", "REMARK SMILES ClCCCl",
+               "REMARK SMILES IDX 1 1 2 2 3 3 4 4"]
+        for i, (el, (x, y, z)) in enumerate(zip(("Cl", "C", "C", "Cl"), rows), start=1):
+            out.append(f"HETATM{i:5d} {el:>2}{i:<2} UNL X   1    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00"
+                       f"     0.000 {el}")
+        return "\n".join([*out, "ENDMDL"])
+
+    pdbqt = tmp_path / "multipass_seed7.pdbqt"
+    pdbqt.write_text(model(1, [(4.8, 0, 0), (3.0, 0, 0), (3.0, 0, 1.5), (3.0, 0, 3.3)]) + "\n"
+                     + model(2, [(3.0, 1.8, 0), (3.0, 0, 0), (3.0, 0, 1.5), (3.0, 0, 3.3)]) + "\n")
+    rows, _ = scan_poses([str(pdbqt)], rec, "ASP:OD2", "[CX4]Cl", angle_ligand_index=1)
+    assert [round(r["angle"]) for r in rows] == [180, 90]
+    assert rows[0]["distance"] == pytest.approx(3.0)
+    with pytest.raises(ValueError, match="outside"):
+        scan_poses([str(pdbqt)], rec, "ASP:OD2", "[CX4]Cl", angle_ligand_index=2)

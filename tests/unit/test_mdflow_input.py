@@ -243,3 +243,40 @@ def test_cli_exit_codes(tmp_path):
     bad = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "C/C=C\\CO"}])
     r = CliRunner().invoke(cli, ["mdflow-input", "--spec", str(bad), "--out", str(tmp_path / "b")])
     assert r.exit_code == 1
+
+
+def test_protonation_state_renames_residue(tmp_path):
+    prot = _protein()
+    for a in prot:
+        if a.resseq == 12:
+            a.resname = "LYS"
+    lig = _ligand_atoms("CCO", "ETH", "X", 1)
+    spec = _spec(tmp_path, prot + lig, [{"from": {"chain": "X"}, "smiles": "CCO"}])
+    data = yaml.safe_load(spec.read_text())
+    data["protein"]["protonation"] = {"A:12": "LYN"}
+    spec.write_text(yaml.safe_dump(data))
+    m = build_mdflow_input(spec, tmp_path / "out")
+    assert m["protonation"] == [{"residue": "A:12", "from": "LYS", "to": "LYN"}]
+    written = read_pdb(tmp_path / "out" / "complex_md.pdb")
+    assert {a.resname for a in written if a.resseq == 12 and a.chain == "A"} == {"LYN"}
+    data["protein"]["protonation"] = {"A:12": "ASH"}  # not a state of LYS
+    spec.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="allowed states"):
+        build_mdflow_input(spec, tmp_path / "bad")
+
+
+def test_restraint_atom_by_smarts(tmp_path):
+    """Ligand atom names come from docking; a SMARTS picks the atom instead."""
+    lig = _ligand_atoms("OCCN", "ETA", "X", 1)
+    restraints = [{"atoms": ["A:12@O", "X:1@smarts:[OX2H1]CCN"], "r2": 2.5, "r3": 3.0, "r4": 5.0, "k": 10.0}]
+    spec = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "OCCN"}],
+                 restraints=restraints)
+    build_mdflow_input(spec, tmp_path / "out")
+    req = json.loads((tmp_path / "out" / "restraints.request.json").read_text())
+    atom = req[0]["atoms"][1]
+    assert atom["selector"] == "X:1@O1" and atom["given"] == "X:1@smarts:[OX2H1]CCN"
+    restraints[0]["atoms"][1] = "X:1@smarts:[#6]"  # two carbons
+    spec = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "OCCN"}],
+                 restraints=restraints)
+    with pytest.raises(ValueError, match="matches 2 atoms"):
+        build_mdflow_input(spec, tmp_path / "bad")

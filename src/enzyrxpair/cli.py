@@ -1410,6 +1410,18 @@ def curate(
     help="optional cofactor reactive atom name for NAC-distance probe (e.g. CE)",
 )
 @click.option(
+    "--cofactor-resseq",
+    type=int,
+    default=None,
+    help="residue number of the NAC partner; needed when it is a protein residue "
+         "(e.g. --cofactor-resname ASP --cofactor-atom-name OD2 --cofactor-resseq 124)",
+)
+@click.option(
+    "--cofactor-chain",
+    default=None,
+    help="chain of the NAC partner (with --cofactor-resseq, when several chains are present)",
+)
+@click.option(
     "--out",
     "out_path",
     default=None,
@@ -1428,6 +1440,8 @@ def validate(
     ligand_chain: str,
     cofactor_resname: str | None,
     cofactor_atom_name: str | None,
+    cofactor_resseq: int | None,
+    cofactor_chain: str | None,
     out_path: Path | None,
     atom_mapping_out: Path | None,
 ) -> None:
@@ -1446,6 +1460,8 @@ def validate(
         ligand_chain=ligand_chain,
         cofactor_resname=cofactor_resname,
         cofactor_atom_name=cofactor_atom_name,
+        cofactor_resseq=cofactor_resseq,
+        cofactor_chain=cofactor_chain,
     )
     payload = res.to_json()
     if atom_mapping_out is not None:
@@ -2821,6 +2837,10 @@ def add_ligand_conect_cli(
 @click.option("--angle-atom", default=None,
               help='atom bonded to --receptor-atom for the attack angle '
                    '(angle-atom - receptor-atom ... ligand-atom, e.g. SAM:SD)')
+@click.option("--angle-ligand-index", type=int, default=None,
+              help="index, in the --ligand-smarts match, of the ligand atom bonded to the reactive "
+                   "one; the angle is then receptor-atom ... ligand-atom - that atom (an SN2 at the "
+                   "substrate, e.g. --ligand-smarts '[CX4]Cl' --angle-ligand-index 1 for OD2...C-Cl)")
 @click.option("--max-distance", type=float, default=5.0, show_default=True,
               help="keep poses with reactive distance <= this (A)")
 @click.option("--min-clearance", type=float, default=2.0, show_default=True,
@@ -2835,8 +2855,8 @@ def add_ligand_conect_cli(
 @click.option("--resname", default="LIG", show_default=True, help="ligand residue name in the output")
 @click.option("--chain", default="X", show_default=True, help="ligand chain ID in the output")
 @click.option("--out", type=click.Path(path_type=Path), required=True, help="output dir")
-def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, max_distance,
-                    min_clearance, max_affinity, rank, pose_key, resname, chain, out):
+def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, angle_ligand_index,
+                    max_distance, min_clearance, max_affinity, rank, pose_key, resname, chain, out):
     """Measure every multiseed pose and write one as a receptor complex.
 
     Writes ``poses.json`` (seed, mode, affinity, distance, angle, clearance
@@ -2859,11 +2879,14 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
     files = default_pose_files(docked)
     if not files:
         raise click.ClickException(f"no _multipass/multipass_seed*.pdbqt under {docked}")
-    rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom)
+    if angle_atom and angle_ligand_index is not None:
+        raise click.ClickException("give --angle-atom or --angle-ligand-index, not both")
+    rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom,
+                              angle_ligand_index)
     out.mkdir(parents=True, exist_ok=True)
     (out / "poses.json").write_text(json.dumps(rows, indent=1))
     if rank is None:
-        rank = "angle" if angle_atom else "distance"
+        rank = "angle" if (angle_atom or angle_ligand_index is not None) else "distance"
     if pose_key:
         seed, mode = (int(t) for t in pose_key.split(":"))
         pick = next((r for r in rows if (r["seed"], r["mode"]) == (seed, mode)), None)
@@ -2877,7 +2900,8 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
     sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance,
            "min_clearance": min_clearance, "max_affinity": max_affinity,
            "receptor_atom": receptor_atom,
-           "angle_atom": angle_atom, "ligand_smarts": ligand_smarts, "chosen": pick}
+           "angle_atom": angle_atom, "angle_ligand_index": angle_ligand_index,
+           "ligand_smarts": ligand_smarts, "chosen": pick}
     if pick is None:
         (out / "selection.json").write_text(json.dumps(sel, indent=1))
         click.echo("  no pose passes the filters", err=True)

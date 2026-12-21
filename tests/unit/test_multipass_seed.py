@@ -484,3 +484,16 @@ def test_multipass_substrate_side_angle(tmp_path: Path, monkeypatch) -> None:
     assert summary["n_passed_distance"] == 2 and summary["n_passed"] == 1
     (top,) = summary["top_k"]
     assert top["seed"] == 2 and top["nac_angle_deg"] == pytest.approx(180.0, abs=0.1)
+    assert summary["spec"]["acceptor_leaving_index"] == 1
+
+    strict = MultipassSpec(enabled=True, n_seeds=2, nac_threshold_aa=5.0, return_top_k=3,
+                           acceptor_smarts="[CX4]Cl", acceptor_leaving_index=1,
+                           nac_angle_min_deg=181.0)
+    with pytest.raises(RuntimeError, match=r"acceptor-ligand\[1\]"):
+        run_multipass_seed_dock(
+            receptor_pdbqt=tmp_path / "fake.pdbqt", receptor_pdb=_sam_receptor(tmp_path),
+            ligand_pdbqt=ligand_path, ligand_mol=lig, out_pdbqt=tmp_path / "seed_dock2.pdbqt",
+            spec=strict, pocket_center=(0.0, 0.0, 0.0), pocket_size=(20.0, 20.0, 20.0),
+            map_json_path=tmp_path / "unused.json", num_modes=1, exhaustiveness=1, cpu=1,
+            run_gnina_fn=fake_gnina,
+        )

@@ -618,6 +618,11 @@ def run_multipass_seed_dock(
     n_passed_distance = len(kept)
     if spec.nac_angle_min_deg is not None:
         kept_angle = [r for r in kept if _angle_or_neg(r) >= spec.nac_angle_min_deg]
+        angle_label = (
+            f"{spec.cofactor_leaving_atom_name}-{spec.cofactor_atom_name}···acceptor"
+            if spec.cofactor_leaving_atom_name
+            else f"{spec.cofactor_atom_name}···acceptor-ligand[{spec.acceptor_leaving_index}]"
+        )
         if not kept_angle:
             best_angle = max(kept, key=_angle_or_neg)
             best_dist = min(kept, key=lambda r: r.nac_distance_aa)
@@ -625,8 +630,7 @@ def run_multipass_seed_dock(
                 f"multipass_seed: 0 of {n_passed_distance} poses within NAC "
                 f"threshold {spec.nac_threshold_aa:.2f} Å passed NAC angle "
                 f">= {spec.nac_angle_min_deg:.1f}° "
-                f"({spec.cofactor_leaving_atom_name}-{spec.cofactor_atom_name}"
-                f"···acceptor; best angle found: {_fmt_angle(best_angle)} at "
+                f"({angle_label}; best angle found: {_fmt_angle(best_angle)} at "
                 f"{best_angle.nac_distance_aa:.2f} Å, affinity "
                 f"{best_angle.affinity:.2f}; best NAC found: "
                 f"{best_dist.nac_distance_aa:.2f} Å at {_fmt_angle(best_dist)}); "
@@ -664,6 +668,7 @@ def run_multipass_seed_dock(
             "base_seed": spec.base_seed,
             "cofactor_leaving_atom_name": spec.cofactor_leaving_atom_name,
             "nac_angle_min_deg": spec.nac_angle_min_deg,
+            "acceptor_leaving_index": spec.acceptor_leaving_index,
         },
         "acceptor_heavy_idxs": acceptor_idxs,
         "acceptor_source_rows": acceptor_rows,
@@ -680,7 +685,7 @@ def run_multipass_seed_dock(
         "histogram_bins_aa": list(histogram["bin_edges"]),
         "histogram_counts": list(histogram["counts"]),
         # In-line angle distribution over every harvested pose (pre-filter);
-        # None when cofactor_leaving_atom_name is unset.
+        # None when neither cofactor_leaving_atom_name nor acceptor_leaving_index is set.
         "nac_angle_min": min(angle_vals) if angle_vals else None,
         "nac_angle_max": max(angle_vals) if angle_vals else None,
         "nac_angle_mean": sum(angle_vals) / len(angle_vals) if angle_vals else None,

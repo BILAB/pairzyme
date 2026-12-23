@@ -32,7 +32,9 @@ Algorithm:
 5. Reject poses with ``nac > nac_threshold_aa``. Optionally (when
    ``cofactor_leaving_atom_name`` is set) measure the in-line angle
    leaving atom – cofactor reactive atom ··· acceptor (SAM: SD–CE···C) for
-   the same acceptor used for the distance, record it, and (when
+   the same acceptor used for the distance, or (when
+   ``acceptor_leaving_index`` is set) cofactor reactive atom ··· acceptor –
+   substrate leaving atom (DhlA: OD2···C1–Cl1), record it, and (when
    ``nac_angle_min_deg`` is set) reject poses below that angle.
 6. Combined score = ``affinity + nac_score_weight * (nac - nac_target_aa)``
    (lower-better; gnina affinity is already lower-better). Default weight 1.0.
@@ -72,6 +74,15 @@ class MultipassSpec:
     nac_score_weight: float = 1.0    # combined score = affinity + w * (nac - target)
     nac_target_aa: float = 3.0       # "ideal" NAC distance (Å); below = bonus
     ligand_chain: str = "X"          # docked ligand chain in complex PDBs
+    # When set, the reactive atom may be a protein atom (ATOM record): it is
+    # looked up by residue name + residue number (e.g. ASP 124 OD2).
+    cofactor_resseq: Optional[int] = None
+    # When set, the substrate acceptors are the first atoms of this SMARTS
+    # matches on the docked ligand (the closest one counts) instead of the forming-bond atom
+    # from map.json: for reactions whose map has no intermolecular forming
+    # heavy-atom bond (proton or hydride transfer, isomerization) or whose map
+    # includes the cofactor in the R-side SMILES.
+    acceptor_smarts: Optional[str] = None
     base_seed: int = 1               # gnina --seed = base_seed .. base_seed+N-1
     # Optional in-line (SN2) angle: leaving atom – cofactor reactive atom ···
     # substrate acceptor, e.g. SAM SD–CE···C. ``None`` (default) = not
@@ -82,11 +93,24 @@ class MultipassSpec:
     # (Lau & Bruice 1998) or 180° ± 15° for PRMT1 (Price 2021).
     cofactor_leaving_atom_name: Optional[str] = None
     nac_angle_min_deg: Optional[float] = None
+    # Substrate-side angle for an SN2 at the substrate (e.g. DhlA Asp OD2···C1–Cl1):
+    # index, in the ``acceptor_smarts`` match, of the substrate atom bonded to
+    # the acceptor (the leaving group). The angle is then cofactor reactive
+    # atom ··· acceptor – that atom, with the vertex on the substrate.
+    acceptor_leaving_index: Optional[int] = None
 
     def __post_init__(self) -> None:
-        if self.nac_angle_min_deg is not None and not self.cofactor_leaving_atom_name:
+        if self.cofactor_leaving_atom_name and self.acceptor_leaving_index is not None:
             raise ValueError(
-                "multipass: nac_angle_min_deg requires cofactor_leaving_atom_name"
+                "multipass: give cofactor_leaving_atom_name or acceptor_leaving_index, not both"
+            )
+        if self.acceptor_leaving_index is not None and not self.acceptor_smarts:
+            raise ValueError("multipass: acceptor_leaving_index requires acceptor_smarts")
+        if (self.nac_angle_min_deg is not None and not self.cofactor_leaving_atom_name
+                and self.acceptor_leaving_index is None):
+            raise ValueError(
+                "multipass: nac_angle_min_deg requires cofactor_leaving_atom_name "
+                "or acceptor_leaving_index"
             )
 
 
@@ -219,17 +243,25 @@ def _substrate_acceptor_heavy_idx(map_json_path: Path, side: str = "R") -> Optio
 # ---------------------------------------------------------------------------
 
 
+def _reactive_record(line: str, resseq: Optional[int]) -> bool:
+    if resseq is None:
+        return line.startswith("HETATM")
+    return line.startswith(("ATOM", "HETATM")) and line[22:26].strip() == str(resseq)
+
+
 def cofactor_reactive_xyz(
-    receptor_pdb: Path, resname: str, atom_name: str
+    receptor_pdb: Path, resname: str, atom_name: str, resseq: Optional[int] = None,
 ) -> Optional[tuple[float, float, float]]:
     """Return xyz of the first HETATM line matching ``resname`` + ``atom_name``.
 
-    Atom-name comparison ignores leading/trailing whitespace.
+    With ``resseq``, ATOM lines are searched too and the residue number must
+    match (a protein residue as the reactive partner). Atom-name comparison
+    ignores leading/trailing whitespace.
     """
     target = atom_name.strip().upper()
     target_res = resname.strip().upper()
     for line in Path(receptor_pdb).read_text().splitlines():
-        if not line.startswith("HETATM"):
+        if not _reactive_record(line, resseq):
             continue
         if line[17:20].strip().upper() != target_res:
             continue
@@ -243,7 +275,8 @@ def cofactor_reactive_xyz(
 
 
 def cofactor_atom_xyz_in_residue(
-    receptor_pdb: Path, resname: str, anchor_atom_name: str, atom_name: str
+    receptor_pdb: Path, resname: str, anchor_atom_name: str, atom_name: str,
+    resseq: Optional[int] = None,
 ) -> Optional[tuple[float, float, float]]:
     """Return xyz of ``atom_name`` in the same residue (chain, resseq,
     insertion code) as the first HETATM ``resname``/``anchor_atom_name``.
@@ -256,7 +289,7 @@ def cofactor_atom_xyz_in_residue(
     target_res = resname.strip().upper()
     lines = [
         ln for ln in Path(receptor_pdb).read_text().splitlines()
-        if ln.startswith("HETATM") and ln[17:20].strip().upper() == target_res
+        if _reactive_record(ln, resseq) and ln[17:20].strip().upper() == target_res
     ]
     residue = next(
         (ln[21:27] for ln in lines if ln[12:16].strip().upper() == anchor), None
@@ -334,6 +367,32 @@ def _angle_deg(
 # ---------------------------------------------------------------------------
 
 
+def _acceptor_rows_from_map(map_json_path, acceptor_idxs, source, input_graph, ligand_mol):
+    """Ligand atom indices of the map's acceptor atoms (R-side SMILES bridged to the ligand)."""
+    from ..aam.mapping import bridge_smiles_to_sdf
+    from rdkit import Chem
+
+    data = json.loads(Path(map_json_path).read_text())
+    r_smiles = (data.get("mapped_smiles") or {}).get("R")
+    if not r_smiles:
+        r_smiles = data.get("mapped_rxn", "").split(">>", 1)[0]
+    reactive_mol = Chem.MolFromSmiles(r_smiles)
+    if reactive_mol is None:
+        raise ValueError("multipass_seed: invalid reactant SMILES")
+    bridge = bridge_smiles_to_sdf(reactive_mol, source)
+    if not all(idx in bridge for idx in acceptor_idxs):
+        raise ValueError("multipass_seed: incomplete reactive-atom correspondence")
+    if ligand_mol is None:
+        # Without SDF provenance, a symmetry-equivalent atom must not be
+        # chosen arbitrarily when its reactive identity is ambiguous.
+        query = Chem.RemoveHs(reactive_mol)
+        matches = input_graph.GetSubstructMatches(query, uniquify=False, useChirality=True)
+        choices = {tuple(match[idx] for idx in acceptor_idxs) for match in matches}
+        if len(choices) != 1:
+            raise ValueError("multipass_seed: ambiguous reactive-atom correspondence")
+    return [bridge[idx] for idx in acceptor_idxs]
+
+
 def run_multipass_seed_dock(
     receptor_pdbqt: Path,
     receptor_pdb: Path,
@@ -367,7 +426,6 @@ def run_multipass_seed_dock(
     """
     from .gnina import parse_gnina_pdbqt, run_gnina as _real_run_gnina
     from .coupled import _pdbqt_smiles_map, _pdbqt_coordinates_by_source
-    from ..aam.mapping import bridge_smiles_to_sdf
     from rdkit import Chem
 
     if run_gnina_fn is None:
@@ -379,7 +437,27 @@ def run_multipass_seed_dock(
     # 1) Substrate acceptor heavy-atom idxs (multi-pair extension, PHASE 11
     # Phase D). Single-pair systems return [idx]; multi-pair systems with
     # multiple intermolecular forming bonds return all acceptor idxs.
-    acceptor_idxs = _substrate_acceptor_heavy_idxs(map_json_path, side="R")
+    input_block = ligand_pdbqt.read_text()
+    input_graph, _ = _pdbqt_smiles_map(input_block)
+    source = ligand_mol if ligand_mol is not None else input_graph
+    if spec.acceptor_smarts:
+        patt = Chem.MolFromSmarts(spec.acceptor_smarts)
+        if patt is None:
+            raise ValueError(f"multipass_seed: invalid acceptor_smarts {spec.acceptor_smarts!r}")
+        # every distinct first atom is an acceptor (e.g. the two equivalent
+        # C of 1,2-dichloroethane); the closest one gives the distance.
+        hits = source.GetSubstructMatches(patt, uniquify=False)
+        firsts = sorted({m[0] for m in hits})
+        acceptor_idxs = firsts
+        acceptor_rows = firsts
+        if spec.acceptor_leaving_index is not None:
+            k = spec.acceptor_leaving_index
+            if not 0 < k < patt.GetNumAtoms():
+                raise ValueError(f"multipass_seed: acceptor_leaving_index {k} outside the "
+                                 f"{patt.GetNumAtoms()} atoms of acceptor_smarts")
+            leaving_rows = {i: sorted({m[k] for m in hits if m[0] == i}) for i in firsts}
+    else:
+        acceptor_idxs = _substrate_acceptor_heavy_idxs(map_json_path, side="R")
     if not acceptor_idxs:
         raise RuntimeError(
             f"multipass_seed: could not resolve substrate acceptor atom(s) "
@@ -388,33 +466,15 @@ def run_multipass_seed_dock(
 
     # Map the reactive SMILES atoms to the actual input ligand, then carry
     # their verified serial identities into each output pose.
-    input_block = ligand_pdbqt.read_text()
-    input_graph, _ = _pdbqt_smiles_map(input_block)
-    source = ligand_mol if ligand_mol is not None else input_graph
-    data = json.loads(map_json_path.read_text())
-    r_smiles = (data.get("mapped_smiles") or {}).get("R")
-    if not r_smiles:
-        r_smiles = data.get("mapped_rxn", "").split(">>", 1)[0]
-    reactive_mol = Chem.MolFromSmiles(r_smiles)
-    if reactive_mol is None:
-        raise ValueError("multipass_seed: invalid reactant SMILES")
-    bridge = bridge_smiles_to_sdf(reactive_mol, source)
-    if not all(idx in bridge for idx in acceptor_idxs):
-        raise ValueError("multipass_seed: incomplete reactive-atom correspondence")
-    acceptor_rows = [bridge[idx] for idx in acceptor_idxs]
-    if ligand_mol is None:
-        # Without SDF provenance, a symmetry-equivalent atom must not be
-        # chosen arbitrarily when its reactive identity is ambiguous.
-        query = Chem.RemoveHs(reactive_mol)
-        matches = input_graph.GetSubstructMatches(query, uniquify=False, useChirality=True)
-        choices = {tuple(match[idx] for idx in acceptor_idxs) for match in matches}
-        if len(choices) != 1:
-            raise ValueError("multipass_seed: ambiguous reactive-atom correspondence")
+    if not spec.acceptor_smarts:
+        acceptor_rows = _acceptor_rows_from_map(
+            map_json_path, acceptor_idxs, source, input_graph, ligand_mol)
     _pdbqt_coordinates_by_source(source, input_block, input_block)
 
     # 2) Cofactor reactive atom xyz from receptor.
     cof_xyz = cofactor_reactive_xyz(
-        receptor_pdb, spec.cofactor_resname, spec.cofactor_atom_name
+        receptor_pdb, spec.cofactor_resname, spec.cofactor_atom_name,
+        spec.cofactor_resseq,
     )
     if cof_xyz is None:
         raise RuntimeError(
@@ -427,7 +487,7 @@ def run_multipass_seed_dock(
     if spec.cofactor_leaving_atom_name:
         leaving_xyz = cofactor_atom_xyz_in_residue(
             receptor_pdb, spec.cofactor_resname, spec.cofactor_atom_name,
-            spec.cofactor_leaving_atom_name,
+            spec.cofactor_leaving_atom_name, spec.cofactor_resseq,
         )
         if leaving_xyz is None:
             raise RuntimeError(
@@ -499,6 +559,11 @@ def run_multipass_seed_dock(
                 # Same acceptor as the distance (closest one when several).
                 closest = acceptor_rows[per_acceptor.index(d)]
                 angle = _angle_deg(leaving_xyz, cof_xyz, pose_xyz[closest])
+            elif spec.acceptor_leaving_index is not None:
+                closest = acceptor_rows[per_acceptor.index(d)]
+                # vertex on the substrate; the most in-line leaving atom when several
+                angle = max(_angle_deg(cof_xyz, pose_xyz[closest], pose_xyz[j])
+                            for j in leaving_rows[closest])
             combined = (
                 p.affinity
                 + spec.nac_score_weight * (d - spec.nac_target_aa)
@@ -553,6 +618,11 @@ def run_multipass_seed_dock(
     n_passed_distance = len(kept)
     if spec.nac_angle_min_deg is not None:
         kept_angle = [r for r in kept if _angle_or_neg(r) >= spec.nac_angle_min_deg]
+        angle_label = (
+            f"{spec.cofactor_leaving_atom_name}-{spec.cofactor_atom_name}···acceptor"
+            if spec.cofactor_leaving_atom_name
+            else f"{spec.cofactor_atom_name}···acceptor-ligand[{spec.acceptor_leaving_index}]"
+        )
         if not kept_angle:
             best_angle = max(kept, key=_angle_or_neg)
             best_dist = min(kept, key=lambda r: r.nac_distance_aa)
@@ -560,8 +630,7 @@ def run_multipass_seed_dock(
                 f"multipass_seed: 0 of {n_passed_distance} poses within NAC "
                 f"threshold {spec.nac_threshold_aa:.2f} Å passed NAC angle "
                 f">= {spec.nac_angle_min_deg:.1f}° "
-                f"({spec.cofactor_leaving_atom_name}-{spec.cofactor_atom_name}"
-                f"···acceptor; best angle found: {_fmt_angle(best_angle)} at "
+                f"({angle_label}; best angle found: {_fmt_angle(best_angle)} at "
                 f"{best_angle.nac_distance_aa:.2f} Å, affinity "
                 f"{best_angle.affinity:.2f}; best NAC found: "
                 f"{best_dist.nac_distance_aa:.2f} Å at {_fmt_angle(best_dist)}); "
@@ -599,6 +668,7 @@ def run_multipass_seed_dock(
             "base_seed": spec.base_seed,
             "cofactor_leaving_atom_name": spec.cofactor_leaving_atom_name,
             "nac_angle_min_deg": spec.nac_angle_min_deg,
+            "acceptor_leaving_index": spec.acceptor_leaving_index,
         },
         "acceptor_heavy_idxs": acceptor_idxs,
         "acceptor_source_rows": acceptor_rows,
@@ -615,7 +685,7 @@ def run_multipass_seed_dock(
         "histogram_bins_aa": list(histogram["bin_edges"]),
         "histogram_counts": list(histogram["counts"]),
         # In-line angle distribution over every harvested pose (pre-filter);
-        # None when cofactor_leaving_atom_name is unset.
+        # None when neither cofactor_leaving_atom_name nor acceptor_leaving_index is set.
         "nac_angle_min": min(angle_vals) if angle_vals else None,
         "nac_angle_max": max(angle_vals) if angle_vals else None,
         "nac_angle_mean": sum(angle_vals) / len(angle_vals) if angle_vals else None,
@@ -693,7 +763,11 @@ def resolve_multipass_yaml(block: dict) -> MultipassSpec:
         nac_score_weight=float(block.get("nac_score_weight", 1.0)),
         nac_target_aa=float(block.get("nac_target_aa", 3.0)),
         ligand_chain=str(block.get("ligand_chain", "X")),
+        cofactor_resseq=(
+            int(block["cofactor_resseq"]) if block.get("cofactor_resseq") is not None else None
+        ),
         base_seed=int(block.get("base_seed", 1)),
+        acceptor_smarts=(str(block["acceptor_smarts"]) if block.get("acceptor_smarts") else None),
         cofactor_leaving_atom_name=(
             str(block["cofactor_leaving_atom_name"])
             if block.get("cofactor_leaving_atom_name") else None
@@ -701,5 +775,9 @@ def resolve_multipass_yaml(block: dict) -> MultipassSpec:
         nac_angle_min_deg=(
             float(block["nac_angle_min_deg"])
             if block.get("nac_angle_min_deg") is not None else None
+        ),
+        acceptor_leaving_index=(
+            int(block["acceptor_leaving_index"])
+            if block.get("acceptor_leaving_index") is not None else None
         ),
     )

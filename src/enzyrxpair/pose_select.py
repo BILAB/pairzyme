@@ -1,0 +1,323 @@
+"""Pick one docked pose by reactive geometry and write it as a receptor complex.
+
+Two pieces used between ``build`` and ``validate``:
+
+* :func:`smiles_bonds` assigns ligand bonds (with bond orders) by matching the
+  SMILES graph onto the atoms, so close non-bonded pairs (e.g. the two P of a
+  diphosphate, 2.7-2.8 A apart) are never written as bonds.
+* :func:`scan_poses` / :func:`write_complex` measure every multiseed pose
+  (reactive distance, optional attack angle, clearance from the protein) and
+  write the chosen pose with hydrogens and CONECT records.
+"""
+from __future__ import annotations
+
+import glob
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from rdkit import Chem
+from rdkit.Geometry import Point3D
+
+# Cordero 2008 single-bond covalent radii (A); used only to list candidate bonds.
+COV_R = {
+    "H": 0.31, "C": 0.76, "N": 0.71, "O": 0.66, "S": 1.05, "P": 1.07,
+    "F": 0.57, "CL": 1.02, "BR": 1.20, "I": 1.39, "B": 0.84, "SE": 1.20,
+}
+
+
+class BondAssignError(ValueError):
+    """The SMILES graph could not be matched onto the atom coordinates."""
+
+
+def _finish(rw: Chem.RWMol) -> Chem.Mol:
+    m = rw.GetMol()
+    m.UpdatePropertyCache(strict=False)
+    Chem.FastFindRings(m)
+    return m
+
+
+def _candidate_graph(elems: list[str], xyz: np.ndarray, multiplier: float) -> Chem.Mol:
+    rw = Chem.RWMol()
+    for el in elems:
+        a = Chem.Atom(el.capitalize() if len(el) > 1 else el)
+        a.SetNoImplicit(True)
+        rw.AddAtom(a)
+    for i in range(len(elems)):
+        for j in range(i + 1, len(elems)):
+            ri, rj = COV_R.get(elems[i].upper()), COV_R.get(elems[j].upper())
+            if ri is None or rj is None:
+                continue
+            d = float(np.linalg.norm(xyz[i] - xyz[j]))
+            if 0.4 < d < (ri + rj) * multiplier:
+                rw.AddBond(i, j, Chem.BondType.SINGLE)
+    return _finish(rw)
+
+
+def _plain_template(mol: Chem.Mol) -> Chem.Mol:
+    rw = Chem.RWMol()
+    for a in mol.GetAtoms():
+        b = Chem.Atom(a.GetAtomicNum())
+        b.SetNoImplicit(True)
+        rw.AddAtom(b)
+    for b in mol.GetBonds():
+        rw.AddBond(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), Chem.BondType.SINGLE)
+    return _finish(rw)
+
+
+def smiles_bonds(
+    elems: list[str], xyz: np.ndarray, smiles: str, multiplier: float = 1.30,
+) -> list[tuple[int, int, int]]:
+    """Return ``(i, j, order)`` bonds for atoms ``elems``/``xyz`` from ``smiles``.
+
+    Heavy atoms are matched as a subgraph of the distance-based candidate graph
+    (extra close contacts are allowed and ignored); among the matches the one
+    with the smallest summed bond length is kept. Each H is bonded to its
+    nearest matched heavy atom, and the H count per heavy atom must agree with
+    the SMILES. Bond orders come from the Kekule form of the SMILES.
+    """
+    ref = Chem.MolFromSmiles(smiles)
+    if ref is None:
+        raise BondAssignError(f"cannot parse SMILES {smiles!r}")
+    Chem.Kekulize(ref, clearAromaticFlags=True)
+    heavy = [i for i, e in enumerate(elems) if e.upper() != "H"]
+    hyd = [i for i, e in enumerate(elems) if e.upper() == "H"]
+    if len(heavy) != ref.GetNumAtoms():
+        raise BondAssignError(
+            f"heavy-atom count {len(heavy)} != SMILES heavy-atom count {ref.GetNumAtoms()}")
+    cand = _candidate_graph([elems[i] for i in heavy], xyz[heavy], multiplier)
+    matches = cand.GetSubstructMatches(_plain_template(ref), uniquify=False, maxMatches=2000)
+    if not matches:
+        raise BondAssignError("SMILES bond graph not found among close heavy-atom pairs")
+    hxyz = xyz[heavy]
+
+    def length(m):
+        return sum(float(np.linalg.norm(hxyz[m[b.GetBeginAtomIdx()]] - hxyz[m[b.GetEndAtomIdx()]]))
+                   for b in ref.GetBonds())
+
+    best = min(matches, key=length)
+    bonds = []
+    for b in ref.GetBonds():
+        i, j = heavy[best[b.GetBeginAtomIdx()]], heavy[best[b.GetEndAtomIdx()]]
+        bonds.append((min(i, j), max(i, j), int(b.GetBondTypeAsDouble())))
+    if hyd:
+        want = {heavy[best[a.GetIdx()]]: a.GetTotalNumHs() for a in ref.GetAtoms()}
+        got = dict.fromkeys(want, 0)
+        for h in hyd:
+            d = np.linalg.norm(xyz[heavy] - xyz[h], axis=1)
+            k = heavy[int(np.argmin(d))]
+            if float(d.min()) > 1.3:
+                raise BondAssignError(f"H atom {h} is {d.min():.2f} A from any heavy atom")
+            got[k] += 1
+            bonds.append((min(h, k), max(h, k), 1))
+        bad = [k for k in want if want[k] != got[k]]
+        if bad:
+            raise BondAssignError(f"H count differs from the SMILES at {len(bad)} heavy atom(s)")
+    return sorted(bonds)
+
+
+def conect_lines(bonds: list[tuple[int, int, int]], serial: list[int]) -> list[str]:
+    """CONECT records; bond order is written as repeated partners (PDB convention)."""
+    partners: dict[int, list[int]] = {}
+    for i, j, order in bonds:
+        partners.setdefault(serial[i], []).extend([serial[j]] * order)
+    out = []
+    for s in sorted(partners):
+        js = partners[s]
+        for k in range(0, len(js), 4):
+            out.append("CONECT" + f"{s:5d}" + "".join(f"{t:5d}" for t in js[k:k + 4]))
+    return out
+
+
+# ---------------------------------------------------------------- multiseed poses
+
+@dataclass
+class Pose:
+    path: str
+    seed: int
+    mode: int
+    affinity: float
+    smiles: str
+    mol: Chem.Mol          # heavy atoms, conformer from the pose, PDBQT order kept in `order`
+    order: list[int]       # SMILES atom index sorted by PDBQT serial
+
+
+def read_pdbqt_poses(path: str) -> list[Pose]:
+    m = re.search(r"seed(\d+)", Path(path).name)
+    seed = int(m.group(1)) if m else 0
+    poses = []
+    for k, block in enumerate(Path(path).read_text().split("MODEL")[1:], start=1):
+        lines = block.splitlines()
+        aff = float([x for x in lines if "minimizedAffinity" in x][0].split()[-1])
+        smi = [x.split(None, 2)[2] for x in lines
+               if x.startswith("REMARK SMILES ") and "IDX" not in x][0]
+        idx = [int(t) for x in lines if x.startswith("REMARK SMILES IDX") for t in x.split()[3:]]
+        s2p = dict(zip(idx[0::2], idx[1::2]))
+        at = {int(x[6:11]): (float(x[30:38]), float(x[38:46]), float(x[46:54]))
+              for x in lines if x.startswith(("ATOM", "HETATM"))}
+        mol = Chem.MolFromSmiles(smi)
+        conf = Chem.Conformer(mol.GetNumAtoms())
+        for i in range(mol.GetNumAtoms()):
+            conf.SetAtomPosition(i, Point3D(*at[s2p[i + 1]]))
+        mol.AddConformer(conf, assignId=True)
+        order = sorted(range(mol.GetNumAtoms()), key=lambda i: s2p[i + 1])
+        poses.append(Pose(path, seed, k, aff, smi, mol, order))
+    return poses
+
+
+def _xyz(line: str) -> np.ndarray:
+    return np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])])
+
+
+def receptor_atom(rec_lines: list[str], spec: str) -> np.ndarray:
+    """``RESNAME:ATOM`` (or ``CHAIN:RESSEQ:ATOM``) -> coordinates; must be unique."""
+    parts = spec.split(":")
+    if len(parts) == 2:
+        hits = [ln for ln in rec_lines
+                if ln[17:20].strip() == parts[0] and ln[12:16].strip() == parts[1]]
+    elif len(parts) == 3:
+        hits = [ln for ln in rec_lines if ln[21].strip() == parts[0]
+                and ln[22:26].strip() == parts[1] and ln[12:16].strip() == parts[2]]
+    else:
+        raise ValueError(f"atom spec must be RES:ATOM or CHAIN:RESSEQ:ATOM, got {spec!r}")
+    if len(hits) != 1:
+        raise ValueError(f"atom spec {spec!r} matched {len(hits)} receptor atoms (need 1)")
+    return _xyz(hits[0])
+
+
+def _angle(a, b, c) -> float:
+    u, v = a - b, c - b
+    return float(np.degrees(np.arccos(np.clip(np.dot(u, v) / np.linalg.norm(u) / np.linalg.norm(v), -1, 1))))
+
+
+def scan_poses(
+    pose_files: list[str], receptor_pdb: Path, receptor_spec: str, ligand_smarts: str,
+    angle_spec: str | None = None, angle_ligand_index: int | None = None,
+) -> tuple[list[dict], dict[tuple[int, int], Pose]]:
+    """Measure every pose. Row keys: seed, mode, affinity, distance, angle, clearance.
+
+    The angle is ``angle_spec`` atom - receptor atom ... ligand atom (vertex on
+    the receptor side, e.g. SAM SD-CE...O), or, with ``angle_ligand_index``,
+    receptor atom ... ligand atom - ligand atom ``k`` of the same SMARTS match
+    (vertex on the substrate, e.g. Asp OD2...C1-Cl1 of an SN2 at the substrate).
+    """
+    if angle_spec and angle_ligand_index is not None:
+        raise ValueError("give either a receptor angle atom or a ligand angle index, not both")
+    rec = [ln for ln in receptor_pdb.read_text().splitlines() if ln.startswith(("ATOM", "HETATM"))]
+    r_at = receptor_atom(rec, receptor_spec)
+    a_at = receptor_atom(rec, angle_spec) if angle_spec else None
+    # clearance counts every receptor heavy atom (protein, cofactors, metal
+    # ions), as validate's clash check does
+    prot = np.array([_xyz(ln) for ln in rec if ln[76:78].strip().upper() != "H"])
+    patt = Chem.MolFromSmarts(ligand_smarts)
+    if patt is None:
+        raise ValueError(f"cannot parse SMARTS {ligand_smarts!r}")
+    if angle_ligand_index is not None and not 0 < angle_ligand_index < patt.GetNumAtoms():
+        raise ValueError(f"ligand angle index {angle_ligand_index} outside the SMARTS's "
+                         f"{patt.GetNumAtoms()} atoms (index 0 is the reactive atom)")
+    rows, by_key = [], {}
+    for f in pose_files:
+        for p in read_pdbqt_poses(f):
+            hits = p.mol.GetSubstructMatches(patt, uniquify=False)
+            firsts = sorted({h[0] for h in hits})
+            if not firsts:
+                raise ValueError(f"SMARTS {ligand_smarts!r} does not match {p.smiles}")
+            pos = p.mol.GetConformer().GetPositions()
+            # equivalent atoms (several first atoms): the closest one counts
+            i_lig = min(firsts, key=lambda i: float(np.linalg.norm(pos[i] - r_at)))
+            lig = pos[i_lig]
+            if a_at is not None:
+                angle = _angle(a_at, r_at, lig)
+            elif angle_ligand_index is not None:
+                # several partners of the same reactive atom (e.g. CCl3): the most in-line one
+                angle = max(_angle(r_at, lig, pos[h[angle_ligand_index]]) for h in hits if h[0] == i_lig)
+            else:
+                angle = None
+            rows.append({
+                "seed": p.seed, "mode": p.mode, "affinity": p.affinity,
+                "distance": float(np.linalg.norm(lig - r_at)),
+                "angle": angle,
+                "clearance": float(np.min(np.linalg.norm(pos[:, None] - prot[None], axis=2))),
+            })
+            by_key[(p.seed, p.mode)] = p
+    return rows, by_key
+
+
+def keep(r: dict, max_distance: float, min_clearance: float, max_affinity: float) -> bool:
+    return (r["distance"] <= max_distance and r["clearance"] >= min_clearance
+            and r["affinity"] <= max_affinity)
+
+
+def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: str,
+           max_affinity: float = 0.0) -> dict | None:
+    """Among poses within ``max_distance``, with clearance >= ``min_clearance``
+    and gnina affinity <= ``max_affinity`` (0: drop poses scored as repulsive).
+
+    rank: ``angle`` (largest angle first), ``distance`` (shortest first) or
+    ``affinity`` (most negative first); ties are broken by affinity.
+    """
+    ok = [r for r in rows if keep(r, max_distance, min_clearance, max_affinity)]
+    if not ok:
+        return None
+    if rank == "angle":
+        if ok[0]["angle"] is None:
+            raise ValueError("--rank angle needs --angle-atom or --angle-ligand-index")
+        key = lambda r: (-r["angle"], r["affinity"])  # noqa: E731
+    elif rank == "distance":
+        key = lambda r: (r["distance"], r["affinity"])  # noqa: E731
+    else:
+        key = lambda r: (r["affinity"], r["distance"])  # noqa: E731
+    return min(ok, key=key)
+
+
+def write_complex(
+    pose: Pose, receptor_pdb: Path, out: Path, resname: str = "LIG", chain: str = "X",
+) -> dict:
+    """Receptor + pose with RDKit hydrogens, PDBQT-order atom names, SMILES CONECT.
+
+    Returns the stereo check: the pose's 3D stereo against the docked SMILES.
+    """
+    molh = Chem.AddHs(pose.mol, addCoords=True)
+    Chem.AssignStereochemistryFrom3D(molh)
+    want = Chem.MolToSmiles(Chem.MolFromSmiles(pose.smiles))
+    got = Chem.MolToSmiles(Chem.RemoveHs(molh))
+    names, count = {}, {}
+    for i in pose.order:
+        el = pose.mol.GetAtomWithIdx(i).GetSymbol()
+        count[el] = count.get(el, 0) + 1
+        names[i] = f"{el}{count[el]}"
+    nh = 0
+    for a in molh.GetAtoms():
+        if a.GetIdx() >= pose.mol.GetNumAtoms():
+            nh += 1
+            names[a.GetIdx()] = f"H{nh}"
+    rec = [ln.rstrip("\n") for ln in receptor_pdb.read_text().splitlines()
+           if ln.startswith(("ATOM", "HETATM"))]
+    lines = rec + ["TER"]
+    first = len(rec) + 1
+    xyz = molh.GetConformer().GetPositions()
+    for a in molh.GetAtoms():
+        q, nm, el = xyz[a.GetIdx()], names[a.GetIdx()], a.GetSymbol()
+        fc = a.GetFormalCharge()
+        chg = f"{abs(fc)}{'+' if fc > 0 else '-'}" if fc else ""
+        lines.append(f"HETATM{first + a.GetIdx():5d} {nm:<4s} {resname:>3s} {chain}   1    "
+                     f"{q[0]:8.3f}{q[1]:8.3f}{q[2]:8.3f}  1.00  0.00          {el.upper():>2s}{chg}")
+    # bonds straight from the pose molecule (it is the SMILES graph), so bond
+    # orders stay on the same atoms as the formal charges; geometric matching
+    # could swap equivalent atoms (e.g. P=O vs P-O-)
+    kek = Chem.Mol(molh)
+    Chem.Kekulize(kek, clearAromaticFlags=True)
+    bonds = sorted((min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+                    max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+                    int(b.GetBondTypeAsDouble())) for b in kek.GetBonds())
+    lines.append("TER")
+    lines += conect_lines(bonds, [first + i for i in range(molh.GetNumAtoms())])
+    out.write_text("\n".join(lines) + "\nEND\n")
+    return {"n_receptor_atoms": len(rec), "n_ligand_atoms": molh.GetNumAtoms(),
+            "n_bonds": len(bonds), "stereo_ok": want == got,
+            "smiles_docked": want, "smiles_pose": got}
+
+
+def default_pose_files(docked: Path) -> list[str]:
+    return sorted(glob.glob(str(docked / "_multipass" / "multipass_seed*.pdbqt")))

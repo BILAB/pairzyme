@@ -64,7 +64,9 @@ Before choosing settings or interpreting scores, read
    overrides, and their reasons; cite a source for the chemical system when
    defining a catalytic/NAC criterion, or report it as unassessed.
    Deliver the chosen complex, mapping, and provenance to `md-flow` only
-   after user selection. Stop before MD or trajectory analysis.
+   after user selection, through `enzyrxpair mdflow-input` (charge state,
+   hydrogens, cited metals/waters, `system.yaml`; see the handoff contract).
+   Stop before MD or trajectory analysis.
 
 Run `enzyrxpair --help` and the relevant subcommand's `--help` for installed
 flags. Read only the reference needed for the chosen route. Missing external

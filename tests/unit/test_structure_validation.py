@@ -146,3 +146,21 @@ def test_handoff_positive_hashes(tmp_path):
     for name, expected in result["files_sha256"].items():
         assert hashlib.sha256((out / name).read_bytes()).hexdigest() == expected
     assert len(json.loads((out / "atom_mapping.json").read_text())) == 3
+
+
+def test_nac_partner_can_be_a_protein_residue(tmp_path):
+    pdb = complex_pdb(tmp_path)
+    lines = pdb.read_text().splitlines()
+    lines[1:1] = [
+        "ATOM    101  OD2 ASP A 124       3.900   3.000   0.000  1.00  0.00           O  ",
+        "ATOM    102  OD2 ASP A 260      20.000  25.000  20.000  1.00  0.00           O  ",
+    ]
+    pdb.write_text("\n".join(lines) + "\n")
+    nac = lambda r: next(c for c in r.checks if c.name == "nac_distance")  # noqa: E731
+    ambiguous = validate_complex(pdb, "CCO", cofactor_resname="ASP", cofactor_atom_name="OD2")
+    assert not nac(ambiguous).ok and nac(ambiguous).details["n_matches"] == 2
+    res = validate_complex(pdb, "CCO", cofactor_resname="ASP", cofactor_atom_name="OD2",
+                           cofactor_resseq=124, cofactor_chain="A")
+    assert nac(res).ok and nac(res).details["closest_3_aa"][0] == pytest.approx(3.162, abs=1e-3)
+    assert nac(res).details["cofactor"] == "A:ASP124/OD2"
+    assert res.provenance["cofactor_resseq"] == 124

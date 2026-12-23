@@ -302,8 +302,14 @@ def _check_clash(mol_complex, ligand_chain: str, *, threshold: float = 2.0) -> C
 
 
 def _check_nac(mol_complex, ligand_chain: str,
-               cofactor_resname: Optional[str], cofactor_atom_name: Optional[str]) -> CheckResult:
-    """Closest 3 heavy-heavy distances between ligand chain and cofactor atom (when supplied)."""
+               cofactor_resname: Optional[str], cofactor_atom_name: Optional[str],
+               cofactor_resseq: Optional[int] = None,
+               cofactor_chain: Optional[str] = None) -> CheckResult:
+    """Closest 3 heavy-heavy distances between ligand chain and cofactor atom (when supplied).
+
+    The partner may be a protein residue atom (e.g. ASP/OD2); ``cofactor_resseq``
+    (and ``cofactor_chain``) then pick the one residue.
+    """
     if bool(cofactor_resname) != bool(cofactor_atom_name):
         return CheckResult(name="nac_distance", ok=False,
                            details={"error": "supply both cofactor resname and atom name"})
@@ -322,12 +328,19 @@ def _check_nac(mol_complex, ligand_chain: str,
         if info.GetChainId() == ligand_chain:
             lig_xyzs.append((p.x, p.y, p.z))
         elif (info.GetResidueName().strip() == cofactor_resname and
-              info.GetName().strip() == cofactor_atom_name):
+              info.GetName().strip() == cofactor_atom_name and
+              (cofactor_resseq is None or info.GetResidueNumber() == cofactor_resseq) and
+              (cofactor_chain is None or info.GetChainId().strip() == cofactor_chain)):
             cof_xyzs.append((p.x, p.y, p.z))
     if len(cof_xyzs) != 1:
         return CheckResult(name="nac_distance", ok=False,
-                           details={"error": f"cofactor atom {cofactor_resname}/{cofactor_atom_name} must match exactly once", "n_matches": len(cof_xyzs)})
+                           details={"error": f"cofactor atom {cofactor_resname}/{cofactor_atom_name} must match exactly once"
+                                    + ("" if cofactor_resseq is not None else " (pass the residue number for a protein residue)"),
+                                    "n_matches": len(cof_xyzs)})
     cof_xyz = cof_xyzs[0]
+    label = f"{cofactor_resname}/{cofactor_atom_name}"
+    if cofactor_resseq is not None:
+        label = f"{cofactor_chain + ':' if cofactor_chain else ''}{cofactor_resname}{cofactor_resseq}/{cofactor_atom_name}"
     if not lig_xyzs:
         return CheckResult(name="nac_distance", ok=False,
                            details={"error": f"ligand chain {ligand_chain} empty"})
@@ -339,7 +352,7 @@ def _check_nac(mol_complex, ligand_chain: str,
         name="nac_distance",
         ok=True,  # informational; "ok" doesn't fail
         details={"closest_3_aa": [round(d, 3) for d in dists[:3]],
-                 "cofactor": f"{cofactor_resname}/{cofactor_atom_name}"},
+                 "cofactor": label},
     )
 
 
@@ -350,6 +363,8 @@ def validate_complex(
     ligand_chain: str = "X",
     cofactor_resname: Optional[str] = None,
     cofactor_atom_name: Optional[str] = None,
+    cofactor_resseq: Optional[int] = None,
+    cofactor_chain: Optional[str] = None,
 ) -> StructureValidationResult:
     """Run all checks on one complex_pdb + reference SMILES."""
     from rdkit import Chem
@@ -402,7 +417,8 @@ def validate_complex(
         atom_mapping = _atom_mapping_table(lig_only, smiles)
     if finite:
         checks.append(_check_clash(mol_complex, ligand_chain))
-        checks.append(_check_nac(mol_complex, ligand_chain, cofactor_resname, cofactor_atom_name))
+        checks.append(_check_nac(mol_complex, ligand_chain, cofactor_resname, cofactor_atom_name,
+                                  cofactor_resseq, cofactor_chain))
     overall_ok = all(c.ok for c in checks)
 
     return StructureValidationResult(
@@ -424,6 +440,8 @@ def validate_complex(
             "reference_smiles": smiles,
             "cofactor_resname": cofactor_resname,
             "cofactor_atom_name": cofactor_atom_name,
+            "cofactor_resseq": cofactor_resseq,
+            "cofactor_chain": cofactor_chain,
             "clash_threshold_aa": 2.0,
             "nac_is_informational": True,
         },

@@ -98,6 +98,46 @@ def _with_connections(lines: list[str], records: list[tuple[int, ...]]) -> str:
     return ''.join(lines + connections) + 'END\n'
 
 
+_METAL_RES = {"MG", "ZN", "MN", "FE", "FE2", "CA", "CO", "CU", "NI", "K", "NA", "CD"}
+
+
+def _is_metal_link(line: str) -> bool:
+    """LINK between a metal ion and another atom (coordination)."""
+    return line[17:20].strip().upper() in _METAL_RES or line[47:50].strip().upper() in _METAL_RES
+
+
+def _select_pdb(src: Path, dst: Path, chain: str | None, drop: set[str]) -> Path:
+    """Write ``src`` restricted to ``chain`` and without residues in ``drop``.
+
+    A LINK record is kept only when both of its residues are kept.
+    """
+    kept: set[tuple[str, str, str]] = set()
+    out = []
+    lines = src.read_text().splitlines()
+    for ln in lines:
+        if ln.startswith(("ATOM", "HETATM", "ANISOU", "TER")):
+            if ln.startswith("TER") and len(ln) < 22:
+                continue
+            if chain and ln[21] != chain:
+                continue
+            if ln[17:20].strip().upper() in drop:
+                continue
+            if ln.startswith(("ATOM", "HETATM")):
+                kept.add((ln[17:20].strip(), ln[21], ln[22:27].strip()))
+        elif ln.startswith("LINK"):
+            continue
+        elif ln.startswith(("SSBOND", "CONECT", "MODEL", "ENDMDL", "MASTER")):
+            continue
+        out.append(ln)
+    links = [ln for ln in lines if ln.startswith("LINK")
+             and (ln[17:20].strip(), ln[21], ln[22:27].strip()) in kept
+             and (ln[47:50].strip(), ln[51], ln[52:57].strip()) in kept]
+    ssbonds = [ln for ln in lines if ln.startswith("SSBOND")
+               and (not chain or (ln[15] == chain and ln[29] == chain))]
+    dst.write_text("\n".join(ssbonds + links + out) + "\n")
+    return dst
+
+
 def curate_receptor(
     in_pdb: Path | str,
     out_dir: Path | str,
@@ -111,14 +151,28 @@ def curate_receptor(
     ranking_score: float | None = None,
     ranking_score_source: str | None = None,
     ranking_score_direction: str | None = None,
+    chain: str | None = None,
+    drop_resnames: list[str] | None = None,
 ) -> CuratedReceptor:
     """Curate any receptor PDB (AF3, apo, analogue, homologue, product) into
     EnzyRxPair's downstream conventions.
 
     `pocket_center` is honored only for `apo` mode. For other modes the box is
     derived from the (kept-or-dropped) ligand position.
+
+    `chain` keeps only that chain; `drop_resnames` removes residues (e.g.
+    crystallization additives) before anything else, together with their
+    LINK records. LINK records to metal ions are coordination, not bonds, and
+    are accepted, as `metalc` is for mmCIF.
     """
     in_pdb = Path(in_pdb)
+    out_dir = Path(out_dir)
+    if chain or drop_resnames:
+        if in_pdb.suffix.lower() in {".cif", ".mmcif"}:
+            raise ValueError("chain / drop_resnames selection needs a PDB-format input")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        in_pdb = _select_pdb(in_pdb, out_dir / "selected_input.pdb", chain,
+                             {r.upper() for r in (drop_resnames or [])})
     if in_pdb.suffix.lower() in {".cif", ".mmcif"}:
         import gemmi
 
@@ -127,12 +181,12 @@ def curate_receptor(
                        if value.lower() in {'disulf', 'covale'}]
     else:
         unsupported = [line[:6].strip() for line in in_pdb.read_text().splitlines()
-                       if line.startswith(('SSBOND', 'LINK'))]
+                       if line.startswith('SSBOND')
+                       or (line.startswith('LINK') and not _is_metal_link(line))]
     if unsupported:
         raise ValueError('Curation cannot preserve explicit inter-residue bonds; '
                          'provide an independently prepared and bond-validated receptor. '
                          'Do not delete connection records to bypass this check.')
-    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     keep_static = list(keep_static or DEFAULT_KEEP_STATIC_ENTITIES)
 

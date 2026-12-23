@@ -1,16 +1,9 @@
-"""§1. SDF → canonical reference PDB.
+"""Reference PDB of a ligand from its SDF, for ``pairzyme build-rp --ref-pdb``.
 
-For ligands that lack a CCD entry / QM-MM oracle PDB (cqsB family, custom
-intermediates), build a reference PDB directly from the SDF using
-per-element-indexed atom naming (C1, C2, ..., N1, O1, ...).
+For a ligand without an entry in the Chemical Component Dictionary. Atoms are named by
+element and number: C1, C2, ..., N1, O1, ...
 
-The resulting ref-PDB has identical RDKit Mol-level bond perception to
-the source SDF, so `canonicalize_ligand_names`'s SubstructMatch on a
-heavy-atom graph match succeeds without aromaticity / bond-order
-mismatch issues.
-
-Usage:
-    python build_ref_pdb.py --sdf <input.sdf> --resname <RES> --out <out.pdb>
+  python build_ref_pdb.py --sdf ligand.sdf --resname LIG --out ref.pdb
 """
 from __future__ import annotations
 

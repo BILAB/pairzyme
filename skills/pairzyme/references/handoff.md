@@ -136,26 +136,20 @@ restraints are set.
 
 ## Before passing a docked complex to mdflow
 
-These checks come from the BezA (7FBO, SAM + GPP) run, where each one
-caused a wrong value or a lost step.
-
-- **Look up reactive atoms in `atom_mapping.json`, not by atom name.**
-  Atom names in a docked complex follow the PDBQT atom order (C1, C2, ...),
-  not the chemical numbering. In BezA the atom named `C6` was chemical C5
-  and chemical C6 was `C7`; distances were measured on the wrong atom twice.
-  Resolve each reactive atom from its SMILES index or map number.
-- **Restore the biochemical charge state before parameterization.** The
-  docking SMILES is the state that was docked (BezA docked a neutral
-  diphosphate). Set the intended state (GPP diphosphate −3, SAM +1) on the
-  selected pose, then check the summed partial charges against the
+- **Look up reactive atoms in `atom_mapping.json` or `components.json`, not by
+  atom name.** Atom names in a docked complex follow the order of the atoms in
+  the file (C1, C2, ...), not the chemical numbering: `C6` need not be carbon 6.
+- **Check the charge state before parameterization.** The docked SMILES is the
+  state that was docked, for example a neutral diphosphate. Set the intended
+  state on the selected pose, then compare the summed partial charges with the
   intended net charge.
 - **Place a metal that the structure lacks with its full coordination
   shell.** When the mechanism needs a metal absent from the source
   structure (7FBO has no Mg²⁺), take its position from a cited model or
   homologous structure and keep every donor it reports, including protein
   side chains. Do not move the metal away from a protein donor to make it
-  fit the docked ligand alone. In the published BezA QM/MM reactant
-  (Tsutsumi et al. 2022, doi:10.1002/anie.202111217), Mg²⁺ is
+  fit the docked ligand alone. An example is the methyltransferase BezA
+  (7FBO; Tsutsumi et al. 2022, doi:10.1002/anie.202111217), where Mg²⁺ is
   six-coordinate: Ser277 OG, Asn281 OD1, three diphosphate oxygens and
   one water, all at 2.0–2.2 Å. Record the source and check every
   metal–donor distance after minimization and during MD; `validate` does

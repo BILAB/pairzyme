@@ -21,16 +21,14 @@ this overview just sketches the elevator pitch.
 
 Three things make it different from gluing together AF3 + gnina manually:
 
-1. **Reaction-state aware.** Inputs span multiple states (R, optional IM,
-   P) sharing one curated receptor; scoring penalises receptor /
-   reaction-center inconsistency across the path, not just per-state pose
-   quality.
-2. **Source-mode aware.** The same downstream pipeline accepts AF3 output,
-   apo crystal (no ligand), analogue-bound crystal, homologue, or
-   product-only PDB. Mode is a single CLI flag.
-3. **AAM-driven scoring.** RXNMapper-derived bond changes seed a
-   reaction-center geometry term that ranks gnina poses by how well they
-   reproduce forming / breaking bond distances between consecutive states.
+1. **The states belong together.** The reactant is docked and the product is
+   placed from it through the atom map, so both complexes show the same pose of
+   the same atoms.
+2. **Any source of the protein.** AF3 output, an apo crystal, a crystal with an
+   analogue, a homologue or a product-only PDB; one option of `curate` tells
+   which.
+3. **The reaction selects the poses.** The atoms whose bonds form or break come
+   from the atom map, and poses that keep them apart are rejected.
 
 ## When to use it
 
@@ -38,7 +36,7 @@ Three things make it different from gluing together AF3 + gnina manually:
 |---|---|
 | Generate R / IM / P complex PDBs for an enzyme reaction | Primary use case |
 | Pose a substrate analogue or homologue ligand into an apo crystal | Use `--mode apo` / `--mode homologue` (on `curate`) |
-| Map a reaction, then build and validate with a prepared receptor | `pairzyme run -r 'CCO>>CC=O' --protein-fasta P.fa --build-yaml build.yaml --out out/` |
+| Map a reaction, then build and validate with a prepared receptor | `pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out/` |
 | AF3 holo-guided receptor → strip → redock | Default `--mode af3` on `curate` |
 | Validate an external docked complex against a SMILES | `pairzyme validate --complex-pdb C.pdb --smiles 'CCO...'` |
 
@@ -49,9 +47,8 @@ Three things make it different from gluing together AF3 + gnina manually:
 - ΔG‡ or thermochemistry — pass the output PDB to a path-search tool and
   let that do the energetics.
 - Free-energy simulations — out of scope.
-- Strict ground-state binding affinity ranking — the reaction-aware score
-  trades off binding affinity against reaction-center geometry; for
-  pure-affinity ranking, use the `gnina_only` ablation.
+- Ranking ligands by binding affinity — poses are chosen for the geometry of
+  the reaction.
 
 ## Quick check
 

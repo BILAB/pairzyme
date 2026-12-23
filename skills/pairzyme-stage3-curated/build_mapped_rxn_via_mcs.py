@@ -1,37 +1,19 @@
-"""§3c. Generalized MCS-based atom-mapped reaction SMILES builder.
+"""Atom-mapped reaction SMILES from pairs of fragments, for ``pairzyme build-rp --curated-mapped-rxn``.
 
-For reactions where D-P3 (`build_curated_rxn.py --mode dp3`) refuses but
-the chemistry is still substrate↔product per-fragment matchable
-(stereochemistry quirks / split-fragment SDFs / multi-byproduct):
-build the mapped SMILES via explicit per-fragment MCS + hint-driven
-atom matching.
+The specification names the SDF files of both sides, which fragments correspond, and the
+atoms that move from one fragment to another:
 
-The caller supplies a SPEC JSON:
   {
-    "r_frags": ["path/sub.sdf", "path/cof.sdf"],
-    "p_frags": ["path/prod_sub.sdf", "path/prod_cof.sdf", "path/byprod.sdf"],
-    "frag_pairs": [
-      {"r_idx": 0, "p_idx": 0, "comment": "substrate (GPP -> 6MGPP)"},
-      {"r_idx": 1, "p_idx": 1, "comment": "cofactor  (SAM -> SAH)"}
-    ],
-    "migrations": [
-      {"r_frag_idx": 1, "r_unmapped_atom_idx": 0,
-       "p_frag_idx": 0, "p_unmapped_atom_idx": 19,
-       "comment": "SAM methyl C (idx 0 in SAM SDF) migrates to GPP C7 (= idx 19 in 6MGPP SDF)"}
-    ]
+    "r_frags": ["acceptor.sdf", "donor.sdf"],
+    "p_frags": ["product.sdf", "donor_product.sdf"],
+    "frag_pairs": [{"r_idx": 0, "p_idx": 0}, {"r_idx": 1, "p_idx": 1}],
+    "migrations": [{"r_frag_idx": 1, "r_unmapped_atom_idx": 0, "p_frag_idx": 0, "p_unmapped_atom_idx": 19}]
   }
 
-The script:
-  1. Parses each SDF -> RDKit Mol (heavy-only)
-  2. For each frag_pair (r_idx, p_idx): runs rdFMCS to find the common
-     substructure, assigns same map numbers to matched atoms
-  3. For each migration entry: assigns same map number to the
-     specified unmapped atom pair (= the migrating group)
-  4. Emits "R_mapped.R_mapped...>>P_mapped.P_mapped..." SMILES
-  5. Validates: heavy-atom conservation + unique map numbers
+Atoms are counted from 0 without hydrogens. The atoms of a pair are matched by their maximum
+common substructure; atoms that stay unmatched get numbers of their own and are listed.
 
-Usage:
-    python build_mapped_rxn_via_mcs.py --spec spec.json --out curated.txt
+  python build_mapped_rxn_via_mcs.py --spec spec.json --out mapped.txt
 """
 from __future__ import annotations
 
@@ -61,7 +43,7 @@ def build_mapped_rxn(spec_path: Path) -> str:
     p_mols = [Chem.RWMol(m) for m in p_frags]
 
     next_map = 1
-    # Step 2: per-pair MCS atom matching.
+    # per-pair MCS atom matching.
     for pair in spec.get("frag_pairs", []):
         ri = pair["r_idx"]; pi = pair["p_idx"]
         rmol = r_mols[ri]; pmol = p_mols[pi]
@@ -82,7 +64,7 @@ def build_mapped_rxn(spec_path: Path) -> str:
             pmol.GetAtomWithIdx(p_idx).SetAtomMapNum(next_map)
             next_map += 1
 
-    # Step 3: explicit migration mappings.
+    # explicit migration mappings.
     for mig in spec.get("migrations", []):
         rmol = r_mols[mig["r_frag_idx"]]
         pmol = p_mols[mig["p_frag_idx"]]
@@ -96,7 +78,7 @@ def build_mapped_rxn(spec_path: Path) -> str:
               f"P[{mig['p_frag_idx']}].atom{mig['p_unmapped_atom_idx']} map={next_map}")
         next_map += 1
 
-    # Step 4: assign sequential maps to any still-unmapped atoms (= drops).
+    # assign sequential maps to any still-unmapped atoms (= drops).
     drop_warnings = []
     for side, mols in [("R", r_mols), ("P", p_mols)]:
         for fi, mol in enumerate(mols):
@@ -110,7 +92,7 @@ def build_mapped_rxn(spec_path: Path) -> str:
         for w in drop_warnings:
             print(w)
 
-    # Step 5: emit SMILES.
+    # emit SMILES.
     r_smi = ".".join(Chem.MolToSmiles(m) for m in r_mols)
     p_smi = ".".join(Chem.MolToSmiles(m) for m in p_mols)
     return f"{r_smi}>>{p_smi}"

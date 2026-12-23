@@ -1,26 +1,12 @@
-"""§3. Curated atom-mapped reaction SMILES generator.
+"""Write or check an atom-mapped reaction SMILES for ``pairzyme build-rp --curated-mapped-rxn``.
 
-Two paths:
-  - `--mode dp3`: D-P3 propose_group_transfer auto-generation for clean
-    single-group transfer reactions (cqsB4 prenyl, bezA methyl).
-  - `--mode oracle`: derive mapping from a QM/MM oracle (1.R.pdb / 5.P.pdb).
-    Uses `moves_from_oracle` to get the canonical bond changes, then
-    emits an atom-mapped SMILES whose moves match the oracle.
-  - `--mode manual`: just validate a hand-written mapped SMILES JSON
-    (parses + heavy-atom conservation + unique map numbers).
+  --mode transfer   map a reaction in which one group moves from one molecule to another
+  --mode oracle     list the bond changes between two QM/MM structures (R and P) as JSON
+  --mode validate   check a hand-written mapped SMILES: same atoms and numbers on both sides
 
-Usage:
-  # Auto via D-P3
-  python build_curated_rxn.py --mode dp3 \\
-    --r-sdfs sub.sdf cof.sdf --p-sdfs prod.sdf byproduct.sdf \\
-    --out curated_rxn.txt
-
-  # From QM/MM oracle (bezA-like)
-  python build_curated_rxn.py --mode oracle \\
-    --oracle-a 1.R.pdb --oracle-b 5.P.pdb --out curated_rxn.txt
-
-  # Validate hand-written SMILES
-  python build_curated_rxn.py --mode validate --mapped-rxn-file foo.txt
+  python build_curated_rxn.py --mode transfer --r-sdfs sub.sdf cof.sdf --p-sdfs prod.sdf cof_product.sdf --out mapped.txt
+  python build_curated_rxn.py --mode oracle --oracle-a R.pdb --oracle-b P.pdb --out changes.json
+  python build_curated_rxn.py --mode validate --mapped-rxn-file mapped.txt
 """
 from __future__ import annotations
 
@@ -32,8 +18,8 @@ from collections import Counter
 from rdkit import Chem
 
 
-def mode_dp3(r_sdfs: list[Path], p_sdfs: list[Path]) -> str | None:
-    """Try D-P3 propose_group_transfer."""
+def mode_transfer(r_sdfs: list[Path], p_sdfs: list[Path]) -> str | None:
+    """The map of a reaction that moves one group, or None."""
     from pairzyme.aam.mcs_mapper import propose_group_transfer
 
     r_smis = []
@@ -52,25 +38,15 @@ def mode_dp3(r_sdfs: list[Path], p_sdfs: list[Path]) -> str | None:
     print(f"  input rxn ({len(rxn)} chars): {rxn[:120]}...")
     res = propose_group_transfer(rxn)
     if res is None:
-        print("  D-P3 REFUSED — invariant violated (multi-bond / multi-byproduct / "
-              "mixed donor-acceptor). Try `--mode manual` with hand-crafted SMILES.",
-              file=sys.stderr)
+        print("  refused: more than one group moves, or the leaving parts are not connected. "
+              "Write the mapped SMILES by hand and check it with --mode validate.", file=sys.stderr)
         return None
-    print(f"  D-P3 SUCCESS confidence={res.confidence}")
     print(f"  migration_pairs={res.migration_pairs}")
     return res.mapped_rxn
 
 
 def mode_oracle(oracle_a: Path, oracle_b: Path) -> str | None:
-    """Derive curated mapping from QM/MM oracle PDBs via moves_from_oracle.
-
-    This produces a list of moves in oracle atom-name space. To emit an
-    atom-mapped SMILES we need the per-side SMILES strings AND the
-    oracle-derived atom-id mapping; that requires bridge_smiles_to_sdf
-    via the substrate / cofactor SDFs of the system (separate dataset).
-    For now, just dump the moves + bond changes as a JSON spec the
-    caller can use to hand-craft the mapped SMILES.
-    """
+    """The bond changes between two QM/MM structures, as JSON for writing the mapped SMILES by hand."""
     import json
     from pairzyme.docking.aam_projection import moves_from_oracle
     moves, map_to_pdb, report = moves_from_oracle(oracle_a, oracle_b)
@@ -89,7 +65,7 @@ def mode_oracle(oracle_a: Path, oracle_b: Path) -> str | None:
         ],
         "report": report,
     }
-    return "# oracle-derived moves spec (NOT a SMILES — use to hand-craft):\n" + json.dumps(spec, indent=2, default=str)
+    return json.dumps(spec, indent=2, default=str)
 
 
 def mode_validate(mapped_rxn: str) -> bool:
@@ -133,7 +109,7 @@ def mode_validate(mapped_rxn: str) -> bool:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=["dp3", "oracle", "validate"], required=True)
+    p.add_argument("--mode", choices=["transfer", "oracle", "validate"], required=True)
     p.add_argument("--r-sdfs", nargs="+", type=Path)
     p.add_argument("--p-sdfs", nargs="+", type=Path)
     p.add_argument("--oracle-a", type=Path)
@@ -142,10 +118,10 @@ def main() -> int:
     p.add_argument("--out", type=Path)
     args = p.parse_args()
 
-    if args.mode == "dp3":
+    if args.mode == "transfer":
         if not args.r_sdfs or not args.p_sdfs:
-            print("  --r-sdfs and --p-sdfs required for dp3 mode"); return 1
-        out = mode_dp3(args.r_sdfs, args.p_sdfs)
+            print("  --r-sdfs and --p-sdfs required for transfer mode"); return 1
+        out = mode_transfer(args.r_sdfs, args.p_sdfs)
         if out is None: return 1
         if args.out:
             args.out.write_text(out + "\n")

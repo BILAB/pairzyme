@@ -14,7 +14,7 @@ Curation keeps the protein, the residues on the keep list and, with `--keep-wate
 
 - Common metal ions and cofactors are on the keep list; add others with `--keep-resname`, and remove residues with `--drop-resname`. Every other residue that was removed is reported and listed in `pocket.json`.
 - Disulfides, and the bonds inside kept residues, are carried over. Coordination bonds to metals are accepted. Any other bond between residues stops the curation, because the receptor would lose it.
-- Of alternate locations, the one with the highest occupancy is kept.
+- Of the alternate locations of a residue, the most complete one is kept, and of equally complete ones the one with the highest occupancy.
 - A file with several models is refused; write the model to use to its own file.
 - A modified amino acid stops the curation unless you keep or drop it by name, because removing it would cut the chain.
 

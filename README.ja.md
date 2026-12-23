@@ -21,9 +21,10 @@ enzyrxpair run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
 
 ## 機能
 
-- RXNMapper（既定）、SLAP、MCS、またはこれらの投票で反応の原子を対応付け、切れる結合とできる結合を列挙する（[Atom mapping](docs/atom_mapping.md)）。
+- RXNMapper（既定）、SLAP、共通部分構造の探索、またはこれらの投票で反応の原子を対応付け、切れる結合とできる結合を列挙する（[Atom mapping](docs/atom_mapping.md)）。
 - 受容体とポケットを、AF3 または Boltz の予測（[Structure prediction](docs/structure_prediction.md)）か、既存の構造から 5 つの入力モードで用意する（[Receptor source modes](docs/receptor_modes.md)）。
-- gnina で R をドッキングし、P は再びドッキングせず、対応付けた原子を R の座標に合わせて配置する（[Docking](docs/docking.md)）。
+- gnina で R をドッキングし、P は再びドッキングせず、R での同じ原子の位置から配置する（[Docking](docs/docking.md)）。
+- 複数の分子が関わる反応を扱う。基質が 2 つ以上の反応、補因子、水、脱離基、反応するタンパク質の残基に対応する（[States with several molecules](docs/docking.md#states-with-several-molecules)）。
 - 各複合体を SMILES と照合し、原子の対応表と入力ファイルとともに確認用にまとめる（[Validation and handoff](docs/validation_and_handoff.md)）。
 - 別々にドッキングした R と P の姿勢の比較や、反応座標に沿った R の射影を、診断として行う（[Pair diagnostics](docs/pair_diagnostics.md)）。
 - 同梱の skill で、AI エージェントにワークフローを実行させる（[Agent skills](#agent-skills)）。
@@ -35,7 +36,7 @@ enzyrxpair run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
 ```bash
 conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
 conda activate <env_name>
-pip install -e .                       # validation and MCS mapping
+pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping
 enzyrxpair preflight --mode docking    # checks Meeko, gnina and Open Babel
 ```

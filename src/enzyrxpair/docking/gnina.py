@@ -111,8 +111,9 @@ def run_gnina(
             f"gnina failed (rc={proc.returncode}): "
             f"stderr={proc.stderr[-400:]}"
         )
-    if not out_pdbqt.exists():
-        raise RuntimeError(f"gnina produced no output at {out_pdbqt}")
+    if not out_pdbqt.exists() or out_pdbqt.stat().st_size == 0:
+        # gnina exits 0 when it cannot write a format (Open Babel plugins not found)
+        raise RuntimeError(f"gnina wrote no pose to {out_pdbqt}: {proc.stderr.strip()[-400:] or 'no message'}")
     return out_pdbqt
 
 

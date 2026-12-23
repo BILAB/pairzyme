@@ -52,13 +52,14 @@ Before choosing settings or interpreting scores, read
    never manufacture it by copying the desired graph onto an incompatible pose.
    Report failures without relaxing the criteria. The closest-distance probe
    is informational and does not establish a near-attack conformation (NAC).
-   Full-state acceptance requires the mapping from every expected component
-   to the final PDB residues/chains. Retain all components and resolve missing
-   provenance before accepting a multicomponent `run` result.
+   For a reaction with more than one molecule on either side, list every
+   molecule of each state in the build YAML; `run` and `handoff --components`
+   then check each one in its own residue. Do not accept a state whose
+   molecules were not all checked.
 6. Use [the handoff contract](references/handoff.md) to run `enzyrxpair handoff`.
-   Review protein completeness, every ligand/cofactor, protonation, metal/water
-   placement, and atom identities, as the validator checks only a single ligand
-   chain. Show all candidates in the [HTML report template](assets/report-template.html),
+   Review protein completeness, cofactors that do not react, protonation,
+   metal/water placement, and atom identities, which the validator does not
+   check. Show all candidates in the [HTML report template](assets/report-template.html),
    with its [editable Markdown outline](assets/report-template.md).
    Cite the primary papers for methods used. Record effective settings,
    overrides, and their reasons; cite a source for the chemical system when

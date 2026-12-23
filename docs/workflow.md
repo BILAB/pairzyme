@@ -10,7 +10,7 @@ EnzyRxPair is a reaction-aware multistate initializer for enzyme complexes. It t
 |---|---|---|
 | 1. Atom map | `map` | Maps reactant atoms to product atoms and lists the bonds that break and form. |
 | 2. Receptor + pocket | `predict` or `curate` | Predicts the complex with AF3 or Boltz, or curates an existing structure, and writes `receptor.pdb` and `pocket.json`. |
-| 3. R/P pair | `build` | Docks the seed state R with gnina, then places P on the R pose by a rigid fit of the mapped atoms, then a UFF relaxation of the other atoms. |
+| 3. R/P pair | `build` | Docks the seed state R with gnina, then places P from the R positions of the mapped atoms. |
 | 4. Validate | `validate` | Compares the ligand with its SMILES and counts clashes. |
 | 5. Handoff | `handoff` | Packages one complex with its atom mapping and sources as `candidate_for_review` or `rejected`. |
 
@@ -32,7 +32,7 @@ enzyrxpair run \
 - `run` replaces the `maps:` entries of the build YAML with its own `map/mapping.json`.
 - `--reactive-dock` picks the NAC enforcement variant (`gauss`, `multiseed` [default], or `tether`; see [Docking](docking.md)); `--backend` selects `af3` (default) or `boltz`.
 - Validate each candidate against its own state.
-- Full-state acceptance also requires an authoritative mapping from each expected component to the final PDB residues/chains; `run` reports multicomponent states as unassessed when that mapping is unavailable.
+- If the build YAML lists every molecule of each state, `run` checks each one in its own residue. A state with several molecules that is given as one SDF is reported as unassessed.
 
 ## After `run`
 

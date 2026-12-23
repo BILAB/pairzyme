@@ -5,7 +5,7 @@ common edge subgraph (RDKit RascalMCES), which may be spread over several
 molecules, leaves the smallest number of bonds that differ. Molecules are not
 paired first, so condensations, cleavages and group transfers need no special
 treatment. This is the principle of minimal chemical distance (Jochum,
-Gasteiger, Ugi 1980, doi:10.1002/anie.198004951).
+Gasteiger, Ugi 1980, doi:10.1002/anie.198004953).
 
 Among mappings with the same number of bonds changed, the one with the smaller
 change in hydrogens, bond orders and charges is taken. ``n_equivalent`` counts

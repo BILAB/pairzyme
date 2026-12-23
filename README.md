@@ -21,9 +21,10 @@ Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LO
 
 ## Features
 
-- Map the atoms of the reaction with RXNMapper (default), SLAP or MCS, or a vote across them, and list the bonds that break and form ([Atom mapping](docs/atom_mapping.md)).
+- Map the atoms of the reaction with RXNMapper (default), SLAP or a common-substructure search, or a vote across them, and list the bonds that break and form ([Atom mapping](docs/atom_mapping.md)).
 - Get the receptor and pocket from an AF3 or Boltz prediction ([Structure prediction](docs/structure_prediction.md)) or from an existing structure in five source modes ([Receptor source modes](docs/receptor_modes.md)).
-- Dock R with gnina, then place P by holding its mapped atoms at the R coordinates instead of docking it again ([Docking](docs/docking.md)).
+- Dock R with gnina, then place P from the R positions of the same atoms instead of docking it again ([Docking](docs/docking.md)).
+- Build reactions of several molecules: co-substrates, cofactors, waters, leaving groups and reacting protein residues ([States with several molecules](docs/docking.md#states-with-several-molecules)).
 - Check each complex against its SMILES and package it with its atom mapping and sources for review ([Validation and handoff](docs/validation_and_handoff.md)).
 - Compare independently docked R and P poses, or project R onto a reaction coordinate, as diagnostics ([Pair diagnostics](docs/pair_diagnostics.md)).
 - Let AI agents run the workflow with the bundled skills ([Agent skills](#agent-skills)).
@@ -35,7 +36,7 @@ Requirements: Python 3.11 or newer with RDKit (conda-forge). AF3 or Boltz, gnina
 ```bash
 conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
 conda activate <env_name>
-pip install -e .                       # validation and MCS mapping
+pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping
 enzyrxpair preflight --mode docking    # checks Meeko, gnina and Open Babel
 ```

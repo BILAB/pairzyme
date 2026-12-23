@@ -12,8 +12,12 @@ enzyrxpair map -r 'CCO>>CC=O' --mapper rxnmapper -o mapping.json
 |---|---|
 | `rxnmapper` (default) | Transformer model (RXNMapper, Schwaller 2021). Needs the `mapping` extra. |
 | `slap` | Deterministic graph matching (SLAPMapper, Koda 2025). |
-| `mcs` | Deterministic MCS-based per-fragment mapping with heuristic matching of migrating groups. Recommended for group-transfer reactions, where RXNMapper or SLAP can misread a cofactor methyl or prenyl migration. |
+| `mcs` | Deterministic. Compares the two sides of the reaction as a whole and takes the mapping that breaks and forms the fewest bonds between heavy atoms (maximum common edge subgraph, RDKit RascalMCES); ties are decided by the change in hydrogens, bond orders and charges. |
 | `auto` | Runs the three mappers in two modes, checks their consistency, and votes. When they disagree, every distinct mapping is reported with a warning. |
+
+Write a balanced reaction, with leaving groups and waters. `mcs` reports heavy atoms that have no partner.
+
+The fewest bonds do not always decide the mechanism: in an ester hydrolysis, the water oxygen can end in the acid or in the alcohol. `mcs` then lists the other mappings under `alternatives`, and its confidence is 1 divided by their number. Compare `bond_changes` with the known mechanism whichever mapper you use.
 
 ## Output
 

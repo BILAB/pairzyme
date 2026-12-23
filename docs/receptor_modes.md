@@ -10,6 +10,13 @@
 | `homologue` | superposed homologue with bound ligand | drop ligand | ligand centroid |
 | `product` | product-only crystal | **keep** ligand | ligand centroid + stripped sibling |
 
+Curation keeps the protein, the residues on the keep list and, with `--keep-waters`, the waters:
+
+- Common metal ions and cofactors are on the keep list; add others with `--keep-resname`, and remove residues with `--drop-resname`. Every other residue that was removed is reported and listed in `pocket.json`.
+- Disulfides, and the bonds inside kept residues, are carried over. Coordination bonds to metals are accepted. Any other bond between residues stops the curation, because the receptor would lose it.
+- Of alternate locations, the one with the highest occupancy is kept.
+- A modified amino acid stops the curation unless you keep or drop it by name, because removing it would cut the chain.
+
 ```bash
 # Curate + verify atom order in one shot
 enzyrxpair curate \

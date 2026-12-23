@@ -14,8 +14,10 @@ enzyrxpair map -r 'CCO>>CC=O' --mapper mcs --out mapping.json
 
 The SMILES are illustrative ethanol/acetaldehyde, not a mechanism assumption.
 `--verify-smiles` on `curate` is an atom-order aid, not chemical acceptance.
-`add-ligand-conect` is a distance-based rendering helper; its inferred
-single bonds are not authoritative chemical evidence for validation.
+`add-ligand-conect` writes the bonds, bond orders and charges of the SMILES
+you give; that SMILES must come from the source chemistry (SDF, CCD), not from
+the state you hope for. Bonds written with `--distance-bonds` are for display
+only and are not evidence for validation.
 `--mode product` keeps its ligand; do not redock into an occupied pocket.
 `--mode homologue` assumes the source is already aligned to the target.
 Default curation removes waters and records their removed atom count. Use
@@ -24,10 +26,14 @@ for review. Explicitly retain other required catalytic components via `keep_stat
 and check the output against the source inventory. Multiple identical
 residue names require unambiguous source selection before curation.
 Retained residues keep their explicit internal CONECT records, including
-bond-order multiplicity. Connections to absent atoms fail before output.
-Explicit SSBOND/LINK, inter-residue CONECT, or mmCIF disulfide/covalent connections stop curation
-because this path cannot preserve their full topology. Use an independently
-prepared, bond-validated receptor and keep the original connection evidence.
+bond-order multiplicity, and disulfides keep their SSBOND records. Connections
+to absent atoms fail before output. Metal coordination (LINK or CONECT) is
+accepted. Any other bond between residues stops curation because this path
+cannot preserve its topology: use an independently prepared, bond-validated
+receptor and keep the original connection evidence. Curation reports the
+residues it removed and the alternate locations it resolved; compare both with
+the source inventory. A modified amino acid stops curation until you name it
+with `--keep-resname` or `--drop-resname`.
 
 To turn a crystal cofactor into another state (e.g. SAH into SAM), give the
 target as SMILES with explicit stereo to `enzyrxpair cofactor-state`. Matched
@@ -46,7 +52,14 @@ enzyrxpair build --config build.yaml --out docked --reactive-dock multiseed
 
 Use the coupled build schema documented in `enzyrxpair-cli` and
 `common/yaml_loader.py`: `receptor` (or per-state `receptors`),
-`pocket_json` (or explicit center/size), `states` SDFs, `maps` and `coupled`.
+`pocket_json` (or explicit center/size), `states`, `maps` and `coupled`.
+If the reaction has more than one molecule on either side (co-substrate,
+cofactor that reacts, water, leaving group, reacting protein residue), write
+each state as a list of all of them: SDF files, `receptor:CHAIN:RESSEQ` for a
+molecule already in the receptor, or `{sdf, residue, resname}`. Set
+`coupled.assembly.contacts` for hydride or proton transfer, where no bond
+between heavy atoms changes, and `coupled.assembly.angles` for a minimum attack
+angle, both by map number. The keys and defaults are in `docs/docking.md`.
 Run `build --help`; a receptor is required by the coupled path, so do not
 assume `build` predicts it automatically. The `run` wrapper is map-only
 unless `--build-yaml` is supplied. Validate each resulting R/P independently.

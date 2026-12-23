@@ -28,8 +28,12 @@ symmetry assignments must be resolved against the supplied atom provenance,
 not the arbitrary first graph match. The validation mapping is one possible
 symmetry-equivalent match, not an independent determination of atom fate.
 
-Validate every separate ligand/cofactor chain against its own SMILES. The
-helper checks one selected ligand; it does not establish protein topology,
+For a build with several molecules, pass `--components components.json --state R`
+instead of `--smiles`: every molecule is checked in its own residue, and
+`handoff.json` lists them under `mdflow_components`, ready for the spec below.
+Otherwise validate every separate ligand/cofactor against its own SMILES
+(`--ligand-chain`, and `--ligand-resseq` if the chain holds several molecules).
+The checks do not establish protein topology,
 metal coordination, water placement, biochemical protonation or force-field
 readiness. Its 2 Å clash threshold and bond-length windows are coarse
 structural checks inherited from the package, not universal NAC criteria.
@@ -66,9 +70,12 @@ intended state (charges, protonation, stereo); bond orders and charges come
 from that SMILES, hydrogens are added, heavy-atom names are kept and every
 R/S centre and E/Z bond is compared with the 3D structure. A mismatch gives
 `status: stereo_mismatch` and exit 1; fix the structure or the SMILES before
-MD. Metals and waters absent from the structure are copied from a cited
-model by a local backbone fit and can be moved to a target distance from
-named donors. Protein residues can be given an AMBER protonation state
+MD. Every residue of the complex must be a component or be listed under `omit`,
+so that no metal or cofactor is lost unnoticed; a metal ion is a component with
+a SMILES such as `[Mg+2]`. Disulfides are passed on as SSBOND records. Metals
+and waters absent from the structure are copied from a cited model by a local
+backbone fit and can be moved to a target distance from named donors; an atom
+that coordinates the metal but is not named stops the command. Protein residues can be given an AMBER protonation state
 (`protein.protonation`, e.g. `{"A:345": LYN}`; ASH, GLH, LYN, HID/HIE/HIP,
 CYM); tleap then adds the hydrogens of that state. Restraints are written in
 the complex's own `CHAIN:RESSEQ@NAME` terms, or `CHAIN:RESSEQ@smarts:<SMARTS>`
@@ -79,7 +86,8 @@ after `prepare`.
 
 ```yaml
 complex: candidate.pdb
-protein: {chains: [A]}           # optional protonation: {"A:40": ASH}
+protein: {chains: [A]}           # optional protonation: {"A:40": ASH} and
+                                 # modified: [{residue: "A:100", prep: X.prep, frcmod: frcmod.X}]
 components:
   - from: {chain: A, resname: SAM}
     smiles: "C[S@@+](CC[C@H]([NH3+])C(=O)[O-])C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O"
@@ -88,6 +96,7 @@ components:
     smiles: "CC(C)=CCC/C(C)=C/COP(=O)([O-])OP(=O)([O-])[O-]"   # GPP, E
     resname: GPP
     charge: -3
+omit: [{resname: SO4}]         # optional: residues left out on purpose
 placed:                        # optional
   source: 1.R.pdb
   citation: "Tsutsumi et al. 2022, doi:10.1002/anie.202111217"
@@ -95,7 +104,7 @@ placed:                        # optional
   atoms:
     - select: {resname: MG}
       chain: M
-      adjust: {donors: ["A:277@OG", "X:1@O3", "X:1@O5"], target: 2.1, min_other: 2.8}
+      adjust: {donors: ["A:277@OG", "A:281@OD1", "X:1@O3", "X:1@O5"], target: 2.1, min_other: 2.8}
     - select: {resname: WAT, name: O, near: {resname: MG}, within: 2.6}
       chain: W
       adjust: {donors: ["M:1@MG"], target: 2.1, min_other: 2.6}

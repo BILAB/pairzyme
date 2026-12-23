@@ -1,7 +1,7 @@
 """End-to-end docking smoke on bezA: strip protein → obabel PDBQT →
 meeko ligand prep → gnina dock → pose parse.
 
-Skipped unless `ENZYRXPAIR_QMMM_DIR` is set and `gnina` / `obabel` are in
+Skipped unless `PAIRZYME_QMMM_DIR` is set and `gnina` / `obabel` are in
 PATH. Runs in ~5–10 s on a 4-CPU host with --num_modes 5 --exhaustiveness 4.
 """
 
@@ -13,16 +13,16 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.docking.gnina import parse_gnina_pdbqt, run_gnina
-from enzyrxpair.docking.meeko_prep import write_ligand_pdbqt
-from enzyrxpair.docking.receptor_prep import (
+from pairzyme.docking.gnina import parse_gnina_pdbqt, run_gnina
+from pairzyme.docking.meeko_prep import write_ligand_pdbqt
+from pairzyme.docking.receptor_prep import (
     estimate_box_from_ligand,
     receptor_pdb_to_pdbqt,
     strip_to_protein,
 )
 
 
-_QMMM = os.environ.get("ENZYRXPAIR_QMMM_DIR")
+_QMMM = os.environ.get("PAIRZYME_QMMM_DIR")
 pytestmark = pytest.mark.integration
 
 GPP_SMILES = "CC(=CCC/C(=C\\COP(=O)(O)OP(=O)(O)O)/C)C"
@@ -31,7 +31,7 @@ GPP_SMILES = "CC(=CCC/C(=C\\COP(=O)(O)OP(=O)(O)O)/C)C"
 @pytest.fixture(scope="module")
 def bezA_inputs(tmp_path_factory) -> tuple[Path, Path, tuple, tuple]:
     if not _QMMM:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
     if shutil.which("gnina") is None or shutil.which("obabel") is None:
         pytest.skip("gnina or obabel not in PATH")
     src = Path(_QMMM) / "bezA" / "model" / "1.R.pdb"

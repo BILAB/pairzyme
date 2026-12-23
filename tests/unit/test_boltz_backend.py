@@ -7,8 +7,8 @@ from pathlib import Path
 import yaml as pyyaml
 from rdkit import Chem
 
-from enzyrxpair.backends.boltz import BoltzBackend, build_boltz_yaml
-from enzyrxpair.common.run_inputs import LigandEntity, RunInputs, TemplateSpec
+from pairzyme.backends.boltz import BoltzBackend, build_boltz_yaml
+from pairzyme.common.run_inputs import LigandEntity, RunInputs, TemplateSpec
 
 
 def _sdf(tmp_path: Path, name: str, smi: str) -> Path:

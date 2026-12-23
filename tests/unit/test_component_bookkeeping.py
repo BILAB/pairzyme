@@ -10,11 +10,11 @@ from click.testing import CliRunner
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from enzyrxpair.cli import cli
-from enzyrxpair.mdflow_input import build_mdflow_input
-from enzyrxpair.pose_select import Pose, smiles_graph, write_complex
-from enzyrxpair.receptor.cofactor_state import build_cofactor_state
-from enzyrxpair.receptor.curator import curate_receptor
+from pairzyme.cli import cli
+from pairzyme.mdflow_input import build_mdflow_input
+from pairzyme.pose_select import Pose, smiles_graph, write_complex
+from pairzyme.receptor.cofactor_state import build_cofactor_state
+from pairzyme.receptor.curator import curate_receptor
 
 DMAPP = "CC(C)=CCOP(=O)([O-])OP(=O)([O-])[O-]"
 
@@ -260,8 +260,8 @@ def test_cofactor_state_that_only_removes_atoms(tmp_path):
 
 def test_cofactor_with_amino_acid_atom_names_is_not_part_of_the_chain(tmp_path):
     """SAM and SAH contain N, CA and C; only a peptide bond makes a residue part of the chain."""
-    from enzyrxpair.docking.assembly import load_components, parse_entry
-    from enzyrxpair.validation.qmmm_oracle import chain_residues
+    from pairzyme.docking.assembly import load_components, parse_entry
+    from pairzyme.validation.qmmm_oracle import chain_residues
 
     smiles = "NC(C=O)CCSC"
     atoms = _pdb_of(smiles, "SAM", "A", 301, 40, (30, 0, 0))

@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.scoring.edge_score import score_edge
-from enzyrxpair.scoring.state_score import score_state
-from enzyrxpair.validation.qmmm_oracle import parse_pdb
+from pairzyme.scoring.edge_score import score_edge
+from pairzyme.scoring.state_score import score_state
+from pairzyme.validation.qmmm_oracle import parse_pdb
 
 
 PDB_RX = """\

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from enzyrxpair.aam.bond_changes import extract_bond_changes
+from pairzyme.aam.bond_changes import extract_bond_changes
 
 
 def test_extract_bond_changes_esterification() -> None:

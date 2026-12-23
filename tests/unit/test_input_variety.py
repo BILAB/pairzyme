@@ -10,16 +10,16 @@ import yaml
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from enzyrxpair.aam.minimal_change import map_minimal_change
-from enzyrxpair.docking import assembly as asm
-from enzyrxpair.docking.assembly import AssemblySpec, parse_entry, run_assembly
-from enzyrxpair.docking.cofactor_inject import extract_cofactor_to_sdf
-from enzyrxpair.docking.reactive_distance import compute_reactive_distance
-from enzyrxpair.handoff import prepare_handoff
-from enzyrxpair.ligand_conect import add_ligand_conect
-from enzyrxpair.mdflow_input import _restore_names, build_mdflow_input
-from enzyrxpair.receptor.curator import curate_receptor
-from enzyrxpair.validation.structure_check import validate_complex, validate_component
+from pairzyme.aam.minimal_change import map_minimal_change
+from pairzyme.docking import assembly as asm
+from pairzyme.docking.assembly import AssemblySpec, parse_entry, run_assembly
+from pairzyme.docking.cofactor_inject import extract_cofactor_to_sdf
+from pairzyme.docking.reactive_distance import compute_reactive_distance
+from pairzyme.handoff import prepare_handoff
+from pairzyme.ligand_conect import add_ligand_conect
+from pairzyme.mdflow_input import _restore_names, build_mdflow_input
+from pairzyme.receptor.curator import curate_receptor
+from pairzyme.validation.structure_check import validate_complex, validate_component
 
 
 def atom(i, name, res, chain, n, xyz, el, record="HETATM", icode=" ", alt=" ", occ=1.0, q=""):
@@ -191,7 +191,7 @@ def test_copies_follow_the_map_numbers_of_their_sdf(tmp_path):
 
 
 def test_sdf_with_two_records_is_refused(tmp_path):
-    from enzyrxpair.docking.coupled import _read_sdf_explicit_h
+    from pairzyme.docking.coupled import _read_sdf_explicit_h
 
     path = sdf(tmp_path / "two.sdf", "CO", "O")
     for read in (asm._read_sdf, _read_sdf_explicit_h):
@@ -301,7 +301,7 @@ def test_cofactor_with_some_recorded_bonds_keeps_the_others(tmp_path, dimer):
 
 
 def test_symmetric_dimer_with_its_chains_named_the_other_way_is_in_the_same_frame(tmp_path):
-    from enzyrxpair.docking.receptor_align import frame_shift
+    from pairzyme.docking.receptor_align import frame_shift
     xyz = np.cumsum(np.random.default_rng(4).normal(0, 2.2, (33, 3)), axis=0) + [20, 0, 0]
     names = ["ALA", "GLY", "SER", "LEU", "ASP", "LYS", "PHE", "TRP"]
 

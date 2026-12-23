@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.docking.grid_bias import (
+from pairzyme.docking.grid_bias import (
     BiasGridSpec,
     build_bias_grid,
     find_atom_xyz_in_pdb,

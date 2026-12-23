@@ -8,11 +8,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from enzyrxpair.pair_selection.emit import write_pair
-from enzyrxpair.pair_selection.enumerate import PoseRecord
-from enzyrxpair.pair_selection.score import _kabsch_transform, _rmsd, pair_score
-from enzyrxpair.pair_selection.select import select_top_k
-from enzyrxpair.scoring.pair_reactive import (
+from pairzyme.pair_selection.emit import write_pair
+from pairzyme.pair_selection.enumerate import PoseRecord
+from pairzyme.pair_selection.score import _kabsch_transform, _rmsd, pair_score
+from pairzyme.pair_selection.select import select_top_k
+from pairzyme.scoring.pair_reactive import (
     compute_pair_reactive_deviation_by_atom_pairs,
     load_atom_pairs_from_map,
     parse_atom_pairs_arg,
@@ -224,7 +224,7 @@ def test_write_pair_preserves_native_endpoints(synth_pose_pair):
 
 def test_pair_search_native_export_with_real_enumeration_alignment_and_scoring(synth_pose_pair):
     from click.testing import CliRunner
-    from enzyrxpair.cli import cli
+    from pairzyme.cli import cli
 
     r, p, tmp = synth_pose_pair
     docked = tmp / "docked"

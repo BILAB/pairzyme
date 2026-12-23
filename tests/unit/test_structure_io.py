@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.validation.qmmm_oracle import parse_pdb
-from enzyrxpair.validation.structure_io import (
+from pairzyme.validation.qmmm_oracle import parse_pdb
+from pairzyme.validation.structure_io import (
     detect_format,
     read_as_pdb_text,
     write_as_pdb,

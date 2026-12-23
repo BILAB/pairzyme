@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from enzyrxpair.validation.reaction_success import _canon_name, _kabsch_rmsd
+from pairzyme.validation.reaction_success import _canon_name, _kabsch_rmsd
 
 
 def test_canon_name_cofactor_methyl_alias():

@@ -5,7 +5,7 @@ from __future__ import annotations
 import click
 import pytest
 
-from enzyrxpair.backends import get_backend
+from pairzyme.backends import get_backend
 
 
 def test_get_backend_af3_returns_af3backend() -> None:

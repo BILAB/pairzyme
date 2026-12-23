@@ -1,4 +1,4 @@
-# Example AF3 run config for `enzyrxpair predict --run-config <yaml>` and `predict --launcher <run.sh>`.
+# Example AF3 run config for `pairzyme predict --run-config <yaml>` and `predict --launcher <run.sh>`.
 # Copy this file, fill in your own paths, and pass via `--run-config <yaml>`.
 # Required: af3_dir, db_dir, hmmer_bindir. Other keys are optional.
 af3:

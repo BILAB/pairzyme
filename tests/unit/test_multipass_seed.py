@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.docking.multipass_seed import (
+from pairzyme.docking.multipass_seed import (
     MultipassSpec,
     _bin_distances,
     _distance,
@@ -152,7 +152,7 @@ def _multipass_ligand(tmp_path):
     pytest.importorskip("meeko")
     from rdkit import Chem
     from rdkit.Chem import AllChem
-    from enzyrxpair.docking.meeko_prep import mol_to_pdbqt_string
+    from pairzyme.docking.meeko_prep import mol_to_pdbqt_string
 
     mol = Chem.AddHs(Chem.MolFromSmiles(_bezA_map_json()["mapped_smiles"]["R"]))
     acceptor = next(a.GetIdx() for a in mol.GetAtoms() if a.GetAtomMapNum() == 9)
@@ -359,8 +359,8 @@ def _run_angle_case(tmp_path, monkeypatch, seed_to_pose, **spec_kwargs):
     Atom identity is covered by the Meeko-backed tests; here the pose rows
     are the heavy atoms in file order so the angle logic runs without Meeko.
     """
-    from enzyrxpair.aam import mapping
-    from enzyrxpair.docking import coupled
+    from pairzyme.aam import mapping
+    from pairzyme.docking import coupled
 
     monkeypatch.setattr(coupled, "_pdbqt_smiles_map", lambda block: (None, {}))
     monkeypatch.setattr(coupled, "_pdbqt_coordinates_by_source",
@@ -443,7 +443,7 @@ def test_multipass_substrate_side_angle(tmp_path: Path, monkeypatch) -> None:
     """acceptor_leaving_index: angle CE···C–Cl with the vertex on the substrate (SN2 at the substrate)."""
     from rdkit import Chem
 
-    from enzyrxpair.docking import coupled
+    from pairzyme.docking import coupled
 
     with pytest.raises(ValueError, match="requires acceptor_smarts"):
         MultipassSpec(enabled=True, acceptor_leaving_index=1)

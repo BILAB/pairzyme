@@ -1,8 +1,8 @@
 """Integration test: bezA edge1 (R → IM via TS1, methyl transfer from SAM CE to GPP C7).
 
-Skipped unless `ENZYRXPAIR_QMMM_DIR` env var points to a directory with
+Skipped unless `PAIRZYME_QMMM_DIR` env var points to a directory with
 the QMMM/ layout. CI does not set this; run locally with:
-    ENZYRXPAIR_QMMM_DIR=/path/to/QMMM \\
+    PAIRZYME_QMMM_DIR=/path/to/QMMM \\
       pytest -q tests/integration -m integration
 """
 
@@ -13,22 +13,22 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.validation.qmmm_oracle import (
+from pairzyme.validation.qmmm_oracle import (
     infer_reaction_center,
     parse_pdb,
     select_reactive_block,
 )
-from enzyrxpair.validation.reaction_success import evaluate_level1
+from pairzyme.validation.reaction_success import evaluate_level1
 
 
-_QMMM = os.environ.get("ENZYRXPAIR_QMMM_DIR")
+_QMMM = os.environ.get("PAIRZYME_QMMM_DIR")
 pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
 def bezA_edge1() -> tuple[Path, Path]:
     if not _QMMM:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
     base = Path(_QMMM) / "bezA" / "model"
     R = base / "1.R.pdb"
     IM = base / "3.IM.pdb"

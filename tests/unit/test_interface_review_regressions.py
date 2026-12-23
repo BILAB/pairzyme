@@ -12,9 +12,9 @@ import yaml
 from click.testing import CliRunner
 from rdkit import Chem
 
-from enzyrxpair.cli import cli
-from enzyrxpair.docking import aam_projection as ap
-from enzyrxpair.validation.reaction_success import evaluate_level1
+from pairzyme.cli import cli
+from pairzyme.docking import aam_projection as ap
+from pairzyme.validation.reaction_success import evaluate_level1
 
 
 def atom(serial, name, res, chain, resid, xyz, elem="C"):
@@ -24,7 +24,7 @@ def atom(serial, name, res, chain, resid, xyz, elem="C"):
 
 
 def helper(name):
-    path = Path(__file__).parents[2] / "skills/enzyrxpair-stage3-curated" / name
+    path = Path(__file__).parents[2] / "skills/pairzyme-stage3-curated" / name
     spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -67,7 +67,7 @@ def test_curated_accepts_complete_element_preserving_mapping():
 
 
 def test_worked_mapping_example_parses_and_preserves_elements():
-    text = (Path(__file__).parents[2] / "skills/enzyrxpair-stage3-curated/SKILL.md").read_text()
+    text = (Path(__file__).parents[2] / "skills/pairzyme-stage3-curated/SKILL.md").read_text()
     block = text.split("例 (cqsB1", 1)[1].split("```", 2)[1]
     assert helper("build_curated_rxn.py").mode_validate("".join(block.split()))
 
@@ -204,7 +204,7 @@ def test_mapping_sanity_rejects_element_swap_before_projection():
 
 @pytest.mark.parametrize("survives", [True, False])
 def test_actual_map_output_is_accepted_by_build(tmp_path, monkeypatch, survives):
-    import enzyrxpair.docking.coupled as coupled
+    import pairzyme.docking.coupled as coupled
     mapping, fasta, sdf, rec = (tmp_path / n for n in ["map.json", "p.fa", "s.sdf", "rec.pdb"])
     fasta.write_text(">p\nMK\n")
     sdf.write_text("")
@@ -233,8 +233,8 @@ def test_actual_map_output_is_accepted_by_build(tmp_path, monkeypatch, survives)
 
 
 def run_control(tmp_path, monkeypatch, *, mode="valid", multi=False):
-    import enzyrxpair.aam.mcs_mapper as mapper
-    import enzyrxpair.validation.structure_check as validator
+    import pairzyme.aam.mcs_mapper as mapper
+    import pairzyme.validation.structure_check as validator
     mapped = "[CH3:1][OH:2]>>[CH2:1]=[O:2]"
     if multi:
         mapped = "[CH3:1][OH:2].[NH3:3]>>[CH2:1]=[O:2].[NH3:3]"

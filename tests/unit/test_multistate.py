@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.scoring.beam_search import beam_search_paths
-from enzyrxpair.scoring.path_score import (
+from pairzyme.scoring.beam_search import beam_search_paths
+from pairzyme.scoring.path_score import (
     centroid_spread,
     contact_continuity,
     mapping_path_consistency_penalty,
     score_path_global,
 )
-from enzyrxpair.validation.qmmm_oracle import parse_pdb
+from pairzyme.validation.qmmm_oracle import parse_pdb
 
 
 PDB_TEMPLATE = """\

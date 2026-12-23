@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.common.run_inputs import (
+from pairzyme.common.run_inputs import (
     LigandEntity,
     RunInputs,
     TemplateSpec,

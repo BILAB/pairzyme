@@ -1,4 +1,4 @@
-"""Unit tests for ``enzyrxpair build`` wire-up (coupled-only after PHASE 11 cleanup).
+"""Unit tests for ``pairzyme build`` wire-up (coupled-only after PHASE 11 cleanup).
 
 The end-to-end docking path is covered in tests/unit/test_coupled_dock.py
 via a mocked gnina; here we exercise the CLI surface only — yaml schema
@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml as pyyaml
 from click.testing import CliRunner
 
-from enzyrxpair.cli import cli
+from pairzyme.cli import cli
 
 
 def _write_yaml(tmp_path: Path, body: dict) -> Path:
@@ -128,8 +128,8 @@ def test_build_coupled_invokes_run_coupled(tmp_path: Path, monkeypatch) -> None:
 
     called: dict[str, object] = {}
 
-    from enzyrxpair.docking.coupled import CoupledCandidate, CoupledResult
-    from enzyrxpair import cli as cli_mod
+    from pairzyme.docking.coupled import CoupledCandidate, CoupledResult
+    from pairzyme import cli as cli_mod
 
     out_dir = tmp_path / "out"
 
@@ -159,7 +159,7 @@ def test_build_coupled_invokes_run_coupled(tmp_path: Path, monkeypatch) -> None:
         )
 
     # Patch the run_coupled symbol that _run_build_coupled imports lazily.
-    import enzyrxpair.docking.coupled as coupled_mod
+    import pairzyme.docking.coupled as coupled_mod
 
     monkeypatch.setattr(coupled_mod, "run_coupled", fake_run_coupled)
     monkeypatch.setattr(cli_mod, "_run_build_coupled", cli_mod._run_build_coupled)

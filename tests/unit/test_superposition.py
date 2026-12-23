@@ -8,9 +8,9 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from enzyrxpair.docking.cofactor_inject import extract_cofactor_to_sdf, resolve_cofactor_yaml
-from enzyrxpair.docking.reactive_distance import compute_reactive_distance
-from enzyrxpair.docking.receptor_align import align_protein_backbone
+from pairzyme.docking.cofactor_inject import extract_cofactor_to_sdf, resolve_cofactor_yaml
+from pairzyme.docking.reactive_distance import compute_reactive_distance
+from pairzyme.docking.receptor_align import align_protein_backbone
 
 NAMES = ["ALA", "GLY", "SER", "LEU", "ASP", "LYS", "PHE", "TRP", "HIS", "VAL", "THR", "GLU"]
 

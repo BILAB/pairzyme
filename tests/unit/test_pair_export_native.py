@@ -8,9 +8,9 @@ from click.testing import CliRunner
 import numpy as np
 import pytest
 
-from enzyrxpair.cli import cli
-from enzyrxpair.pair_selection.emit import write_pair
-from enzyrxpair.pair_selection.enumerate import PoseRecord
+from pairzyme.cli import cli
+from pairzyme.pair_selection.emit import write_pair
+from pairzyme.pair_selection.enumerate import PoseRecord
 
 
 ROTATION = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
@@ -210,7 +210,7 @@ def test_export_refuses_to_overwrite_either_source(native_pair, tmp_path):
 
 
 def test_pair_search_calls_native_export_and_labels_unassessed_chemistry(native_pair, tmp_path, monkeypatch):
-    import enzyrxpair.pair_selection as selection
+    import pairzyme.pair_selection as selection
 
     r, p = native_pair
     docked = tmp_path / "docked"

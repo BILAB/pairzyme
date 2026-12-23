@@ -7,17 +7,17 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.integration
-_Q = os.environ.get("ENZYRXPAIR_QMMM_DIR")
-_L = os.environ.get("ENZYRXPAIR_LIG_DIR")
-_D = os.environ.get("ENZYRXPAIR_DOCK_PDB")  # a real gnina complex with resname UNL
+_Q = os.environ.get("PAIRZYME_QMMM_DIR")
+_L = os.environ.get("PAIRZYME_LIG_DIR")
+_D = os.environ.get("PAIRZYME_DOCK_PDB")  # a real gnina complex with resname UNL
 
 
 def test_canonicalize_unl_to_gpp_matches_oracle(tmp_path):
     if not (_Q and _L and _D):
-        pytest.skip("ENZYRXPAIR_QMMM_DIR / _LIG_DIR / _DOCK_PDB not set")
+        pytest.skip("PAIRZYME_QMMM_DIR / _LIG_DIR / _DOCK_PDB not set")
     from rdkit import Chem
 
-    from enzyrxpair.docking.aam_projection import canonicalize_ligand_names
+    from pairzyme.docking.aam_projection import canonicalize_ligand_names
     gpp = Chem.SDMolSupplier(str(Path(_L) / "GPP_R.sdf"), removeHs=False)[0]
     oa = Path(_Q) / "bezA" / "model" / "1.R.pdb"
     if not (oa.exists() and Path(_D).exists()):

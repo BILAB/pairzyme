@@ -1,10 +1,10 @@
-# EnzyRxPair Documentation
+# PairZyme Documentation
 
 [README](../README.md) | [日本語](index.ja.md)
 
-<img src="figures/enzyrxpair-overview.svg" alt="EnzyRxPair workflow" width="100%">
+<img src="figures/pairzyme-overview.svg" alt="PairZyme workflow" width="100%">
 
-EnzyRxPair builds the reactant (R) and product (P) complexes of an enzyme reaction from a reaction SMILES and a protein structure source, validates their chemistry, and packages reviewed complexes for MD in md-flow.
+PairZyme builds the reactant (R) and product (P) complexes of an enzyme reaction from a reaction SMILES and a protein structure source, validates their chemistry, and packages reviewed complexes for MD in md-flow.
 
 ## Getting started
 

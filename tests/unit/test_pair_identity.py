@@ -7,10 +7,10 @@ from click.testing import CliRunner
 import numpy as np
 import pytest
 
-from enzyrxpair.cli import cli
-from enzyrxpair.pair_selection.emit import write_pair
-from enzyrxpair.pair_selection.enumerate import PoseRecord, _read_heavy_ligand_xyz, iter_pose_pool
-from enzyrxpair.pair_selection.score import pair_score, _kabsch_transform
+from pairzyme.cli import cli
+from pairzyme.pair_selection.emit import write_pair
+from pairzyme.pair_selection.enumerate import PoseRecord, _read_heavy_ligand_xyz, iter_pose_pool
+from pairzyme.pair_selection.score import pair_score, _kabsch_transform
 
 ROT = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
 TRANS = np.array([10., -3., 5.])
@@ -120,7 +120,7 @@ def test_ranking_invariant_to_ligand_protein_row_permutation_and_interspersed_h(
 
 
 def test_identity_kabsch_matches_existing_numerical_method(identity_pair):
-    from enzyrxpair.docking.receptor_align import align_protein_backbone
+    from pairzyme.docking.receptor_align import align_protein_backbone
 
     r, p, _ = identity_pair
     expected_rotation, expected_translation, _rmsd = align_protein_backbone(p.receptor_pdb, r.receptor_pdb)

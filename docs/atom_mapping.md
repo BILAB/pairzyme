@@ -1,9 +1,9 @@
 # Atom Mapping
 
-`enzyrxpair map` assigns each reactant atom to a product atom and lists the bonds that break and form. Later stages use this map to place P on the R pose and to name the reactive atoms.
+`pairzyme map` assigns each reactant atom to a product atom and lists the bonds that break and form. Later stages use this map to place P on the R pose and to name the reactive atoms.
 
 ```bash
-enzyrxpair map -r 'CCO>>CC=O' --mapper rxnmapper -o mapping.json
+pairzyme map -r 'CCO>>CC=O' --mapper rxnmapper -o mapping.json
 ```
 
 ## Mappers (`--mapper`)
@@ -23,4 +23,4 @@ The fewest bonds do not always decide the mechanism: in an ester hydrolysis, the
 
 The JSON holds the mapped reaction, the mapped SMILES of each side (`R`, `P`), a confidence, and `bond_changes` (pairs of map numbers with their change). With `--analyzer atom-flow` (default), each atom is also classified as stationary, migrating, leaving, arriving or untracked. With `--mapper auto`, the JSON adds the ensemble status and the list of distinct mappings.
 
-Methods, primary references and default-value rationale: [`skills/enzy-rx-pair/references/methods_and_defaults.md`](../skills/enzy-rx-pair/references/methods_and_defaults.md).
+Methods, primary references and default-value rationale: [`skills/pairzyme/references/methods_and_defaults.md`](../skills/pairzyme/references/methods_and_defaults.md).

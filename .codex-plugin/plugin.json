@@ -1,5 +1,5 @@
 {
-  "name": "enzy-rx-pair",
+  "name": "pairzyme",
   "version": "0.0.1-dev.0",
   "description": "Prepare enzyme complex candidates and pass reviewed structures to md-flow.",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "displayName": "Enzy Rx Pair",
     "shortDescription": "Enzyme complex preparation, prediction and docking",
     "longDescription": "Prepare enzyme–substrate complex candidates, check chemical identity and preserve provenance for review before MD.",
-    "developerName": "EnzyRxPair contributors",
+    "developerName": "PairZyme contributors",
     "category": "Education & Research"
   }
 }

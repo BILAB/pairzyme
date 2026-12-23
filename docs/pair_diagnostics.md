@@ -20,4 +20,4 @@ Pair scores compare pose geometry. Their default weights are RMSD 1.0, reactive 
 
 ## Projections: `build-rp` and `project-curated`
 
-`build-rp` and `project-curated` generate reaction-coordinate projections, not independently relaxed product structures; validate them before further use. `project-curated` is the manual path for reactions the automatic mapping refuses (multi-step reactions, multi-fragment byproducts); the caller is responsible for its chemical validity. The [`enzyrxpair-reaction-mapping`](../skills/enzyrxpair-reaction-mapping/SKILL.md) skill describes how an agent judges the mapping when no QM/MM reference exists.
+`build-rp` and `project-curated` generate reaction-coordinate projections, not independently relaxed product structures; validate them before further use. `project-curated` is the manual path for reactions the automatic mapping refuses (multi-step reactions, multi-fragment byproducts); the caller is responsible for its chemical validity. The [`pairzyme-reaction-mapping`](../skills/pairzyme-reaction-mapping/SKILL.md) skill describes how an agent judges the mapping when no QM/MM reference exists.

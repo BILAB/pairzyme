@@ -3,7 +3,7 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "enzyrxpair"
+name = "pairzyme"
 version = "0.0.1.dev0"
 description = "AF3-guided reaction-aware multistate enzyme R/IM/P complex initializer."
 readme = "README.md"
@@ -33,27 +33,27 @@ mapping = ["rxnmapper>=0.4", "setuptools<70"]
 docking = ["meeko>=0.7"]
 
 [project.scripts]
-enzyrxpair = "enzyrxpair.cli:cli"
+pairzyme = "pairzyme.cli:cli"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.data-files]
-"share/enzyrxpair" = ["plugin.json"]
-"share/enzyrxpair/.claude-plugin" = [".claude-plugin/plugin.json"]
-"share/enzyrxpair/.codex-plugin" = [".codex-plugin/plugin.json"]
-"share/enzyrxpair/skills" = ["skills/README.md"]
-"share/enzyrxpair/skills/enzy-rx-pair" = ["skills/enzy-rx-pair/SKILL.md"]
-"share/enzyrxpair/skills/enzy-rx-pair/agents" = ["skills/enzy-rx-pair/agents/openai.yaml"]
-"share/enzyrxpair/skills/enzy-rx-pair/references" = ["skills/enzy-rx-pair/references/*.md"]
-"share/enzyrxpair/skills/enzy-rx-pair/assets" = ["skills/enzy-rx-pair/assets/*.md", "skills/enzy-rx-pair/assets/*.html"]
-"share/enzyrxpair/skills/enzyrxpair-af3" = ["skills/enzyrxpair-af3/SKILL.md"]
-"share/enzyrxpair/skills/enzyrxpair-cli" = ["skills/enzyrxpair-cli/SKILL.md"]
-"share/enzyrxpair/skills/enzyrxpair-install" = ["skills/enzyrxpair-install/SKILL.md"]
-"share/enzyrxpair/skills/enzyrxpair-overview" = ["skills/enzyrxpair-overview/SKILL.md"]
-"share/enzyrxpair/skills/enzyrxpair-reaction-mapping" = ["skills/enzyrxpair-reaction-mapping/SKILL.md"]
-"share/enzyrxpair/skills/enzyrxpair-receptor-modes" = ["skills/enzyrxpair-receptor-modes/SKILL.md"]
-"share/enzyrxpair/skills/enzyrxpair-stage3-curated" = ["skills/enzyrxpair-stage3-curated/SKILL.md", "skills/enzyrxpair-stage3-curated/*.py"]
+"share/pairzyme" = ["plugin.json"]
+"share/pairzyme/.claude-plugin" = [".claude-plugin/plugin.json"]
+"share/pairzyme/.codex-plugin" = [".codex-plugin/plugin.json"]
+"share/pairzyme/skills" = ["skills/README.md"]
+"share/pairzyme/skills/pairzyme" = ["skills/pairzyme/SKILL.md"]
+"share/pairzyme/skills/pairzyme/agents" = ["skills/pairzyme/agents/openai.yaml"]
+"share/pairzyme/skills/pairzyme/references" = ["skills/pairzyme/references/*.md"]
+"share/pairzyme/skills/pairzyme/assets" = ["skills/pairzyme/assets/*.md", "skills/pairzyme/assets/*.html"]
+"share/pairzyme/skills/pairzyme-af3" = ["skills/pairzyme-af3/SKILL.md"]
+"share/pairzyme/skills/pairzyme-cli" = ["skills/pairzyme-cli/SKILL.md"]
+"share/pairzyme/skills/pairzyme-install" = ["skills/pairzyme-install/SKILL.md"]
+"share/pairzyme/skills/pairzyme-overview" = ["skills/pairzyme-overview/SKILL.md"]
+"share/pairzyme/skills/pairzyme-reaction-mapping" = ["skills/pairzyme-reaction-mapping/SKILL.md"]
+"share/pairzyme/skills/pairzyme-receptor-modes" = ["skills/pairzyme-receptor-modes/SKILL.md"]
+"share/pairzyme/skills/pairzyme-stage3-curated" = ["skills/pairzyme-stage3-curated/SKILL.md", "skills/pairzyme-stage3-curated/*.py"]
 
 [tool.ruff]
 line-length = 100
@@ -67,7 +67,7 @@ extend-ignore = ["E701", "E702", "E731"]
 
 [tool.pytest.ini_options]
 markers = [
-    "integration: requires ENZYRXPAIR_QMMM_DIR (real QMMM/ dataset); skipped in CI",
+    "integration: requires PAIRZYME_QMMM_DIR (real QMMM/ dataset); skipped in CI",
 ]
 addopts = "-m 'not integration'"
 testpaths = ["tests"]

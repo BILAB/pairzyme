@@ -1,4 +1,4 @@
-"""Offline tests for `enzyrxpair mdflow-input` / `mdflow-restraints`."""
+"""Offline tests for `pairzyme mdflow-input` / `mdflow-restraints`."""
 from __future__ import annotations
 
 import json
@@ -11,8 +11,8 @@ from click.testing import CliRunner
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from enzyrxpair.cli import cli
-from enzyrxpair.mdflow_input import (
+from pairzyme.cli import cli
+from pairzyme.mdflow_input import (
     Atom,
     _fix_prepi_charge,
     build_mdflow_input,

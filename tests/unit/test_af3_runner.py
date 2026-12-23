@@ -7,9 +7,9 @@ import sys
 
 import pytest
 
-from enzyrxpair.af3.config import AF3RunConfig
-from enzyrxpair.af3.json_builder import build_af3_job, write_jobs
-from enzyrxpair.af3.local_runner import run_af3_jobs, write_launcher
+from pairzyme.af3.config import AF3RunConfig
+from pairzyme.af3.json_builder import build_af3_job, write_jobs
+from pairzyme.af3.local_runner import run_af3_jobs, write_launcher
 
 
 @pytest.fixture

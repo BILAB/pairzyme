@@ -1,15 +1,15 @@
-# EnzyRxPair: Reactant and Product Enzyme Complexes from a Reaction SMILES
+# PairZyme: Reactant and Product Enzyme Complexes from a Reaction SMILES
 
 [Documentation](docs/index.md) | [日本語](README.ja.md)
 
-<img src="docs/figures/enzyrxpair-overview.svg" alt="EnzyRxPair workflow: atom map, receptor and pocket, R docked and P placed from R, validation, handoff to md-flow" width="100%">
+<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme workflow: atom map, receptor and pocket, R docked and P placed from R, validation, handoff to md-flow" width="100%">
 
-`enzyrxpair` is a Python CLI that builds the **reactant (R)** and **product (P)** complexes of an enzyme reaction from a **reaction SMILES** and a protein structure source, checks their chemistry, and hands the reviewed complexes to md-flow for MD.
+`pairzyme` is a Python CLI that builds the **reactant (R)** and **product (P)** complexes of an enzyme reaction from a **reaction SMILES** and a protein structure source, checks their chemistry, and hands the reviewed complexes to md-flow for MD.
 
 You can build and check an R/P pair with a **single command**:
 
 ```bash
-enzyrxpair run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
+pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
     --build-yaml build.yaml --out out_dir/
 ```
 
@@ -17,7 +17,7 @@ Starting from the reaction SMILES and a build YAML that names the receptor, pock
 
 **Atom mapping → R docking in the pocket → P placement from R → Validation**
 
-Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LOG.md`, `REPORT.md`). `enzyrxpair handoff` then packages a passing complex for review; MD itself runs in md-flow.
+Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LOG.md`, `REPORT.md`). `pairzyme handoff` then packages a passing complex for review; MD itself runs in md-flow.
 
 ## Features
 
@@ -38,7 +38,7 @@ conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
 conda activate <env_name>
 pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping
-enzyrxpair preflight --mode docking    # checks Meeko, gnina and Open Babel
+pairzyme preflight --mode docking    # checks Meeko, gnina and Open Babel
 ```
 
 Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/installation.md).
@@ -60,7 +60,7 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 | `build-rp` / `project-curated` | R → P projection onto a reaction coordinate | [pair diagnostics](docs/pair_diagnostics.md) |
 | `validate-oracle` | Reaction-centre comparison with a QM/MM reference | [pair diagnostics](docs/pair_diagnostics.md) |
 
-`enzyrxpair <subcommand> --help` lists every option.
+`pairzyme <subcommand> --help` lists every option.
 
 ## Documentation
 
@@ -68,7 +68,7 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 
 ## Agent Skills
 
-`skills/` holds Agent Skills that let an AI coding agent run the `enzyrxpair` workflow; the entry point is `skills/enzy-rx-pair/SKILL.md`. Copy the skill folders into `~/.claude/skills/` for Claude Code or `~/.agents/skills/` for Codex, or load the repository as a local Claude Code plugin with `claude --plugin-dir .`. Details: [docs/agent_skills.md](docs/agent_skills.md).
+`skills/` holds Agent Skills that let an AI coding agent run the `pairzyme` workflow; the entry point is `skills/pairzyme/SKILL.md`. Copy the skill folders into `~/.claude/skills/` for Claude Code or `~/.agents/skills/` for Codex, or load the repository as a local Claude Code plugin with `claude --plugin-dir .`. Details: [docs/agent_skills.md](docs/agent_skills.md).
 
 ## Next Step: MD
 

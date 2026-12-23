@@ -28,11 +28,11 @@ AF3 / Boltz, gnina, Open Babel, model parameters, and databases are supplied sep
 `preflight` checks the installation without running prediction or docking:
 
 ```bash
-enzyrxpair preflight --mode existing                    # rdkit, numpy, gemmi
-enzyrxpair preflight --mode docking                     # + Meeko, gnina, obabel
-enzyrxpair preflight --mode af3 --run-config af3.yaml   # + AF3 runner, models, databases, HMMER binaries
+pairzyme preflight --mode existing                    # rdkit, numpy, gemmi
+pairzyme preflight --mode docking                     # + Meeko, gnina, obabel
+pairzyme preflight --mode af3 --run-config af3.yaml   # + AF3 runner, models, databases, HMMER binaries
 ```
 
 It prints a JSON report and exits with code 1 when any check fails. The checks cover dependencies and paths only; AF3 GPU use, weights, database completeness and docking quality are not tested.
 
-See the `enzy-rx-pair` skill ([`skills/enzy-rx-pair/SKILL.md`](../skills/enzy-rx-pair/SKILL.md)) for prerequisites and limits.
+See the `pairzyme` skill ([`skills/pairzyme/SKILL.md`](../skills/pairzyme/SKILL.md)) for prerequisites and limits.

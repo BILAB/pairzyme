@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from enzyrxpair.aam.mapping import atom_map_to_idx, bridge_smiles_to_sdf
+from pairzyme.aam.mapping import atom_map_to_idx, bridge_smiles_to_sdf
 
 
 def _smiles_mol_with_3d(smi: str):

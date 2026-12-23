@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "enzy-rx-pair",
+  "name": "pairzyme",
   "version": "0.0.1-dev.0",
-  "description": "Prepare and validate enzyme complex candidates with enzyrxpair and hand reviewed structures to md-flow."
+  "description": "Prepare and validate enzyme complex candidates with pairzyme and hand reviewed structures to md-flow."
 }

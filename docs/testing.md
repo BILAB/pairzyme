@@ -3,7 +3,7 @@
 ```bash
 pip install -e ".[dev]"
 pytest -q tests/unit            # fast, no external binaries
-ENZYRXPAIR_QMMM_DIR=/<path>/QMMM \
+PAIRZYME_QMMM_DIR=/<path>/QMMM \
     pytest -q tests/integration -m integration   # gated on gnina + obabel + a curated dataset
 ruff check src tests
 ```

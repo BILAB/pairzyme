@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.validation.qmmm_oracle import (
+from pairzyme.validation.qmmm_oracle import (
     infer_reaction_center,
     parse_pdb,
     select_reactive_block,

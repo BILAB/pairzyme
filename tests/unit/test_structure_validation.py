@@ -7,8 +7,8 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from enzyrxpair.cli import cli
-from enzyrxpair.validation.structure_check import validate_complex
+from pairzyme.cli import cli
+from pairzyme.validation.structure_check import validate_complex
 
 
 def complex_pdb(tmp_path, *, elements=("C", "C", "O"),
@@ -138,7 +138,7 @@ def test_cli_handoff_rejected_and_preserves_source(tmp_path):
 
 
 def test_handoff_positive_hashes(tmp_path):
-    from enzyrxpair.handoff import prepare_handoff
+    from pairzyme.handoff import prepare_handoff
 
     out = tmp_path / "bundle"
     result = prepare_handoff(complex_pdb(tmp_path), "CCO", out)

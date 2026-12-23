@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.docking.gnina import parse_gnina_pdbqt
-from enzyrxpair.docking.receptor_prep import estimate_box_from_ligand, strip_to_protein
+from pairzyme.docking.gnina import parse_gnina_pdbqt
+from pairzyme.docking.receptor_prep import estimate_box_from_ligand, strip_to_protein
 
 
 PDB_WITH_LIGAND = """\
@@ -90,7 +90,7 @@ class _FakeProc:
 
 def test_run_gnina_passes_minimize_and_iters(monkeypatch, tmp_path: Path) -> None:
     """run_gnina(minimize=True, minimize_iters=20) appends both flags to argv."""
-    from enzyrxpair.docking import gnina
+    from pairzyme.docking import gnina
 
     captured: dict[str, list[str]] = {}
 
@@ -122,7 +122,7 @@ def test_run_gnina_passes_minimize_and_iters(monkeypatch, tmp_path: Path) -> Non
 
 def test_run_gnina_score_only_takes_precedence_over_minimize(monkeypatch, tmp_path: Path) -> None:
     """When both score_only and minimize are True, --score_only wins (no --minimize)."""
-    from enzyrxpair.docking import gnina
+    from pairzyme.docking import gnina
 
     captured: dict[str, list[str]] = {}
 
@@ -150,11 +150,11 @@ def test_run_gnina_score_only_takes_precedence_over_minimize(monkeypatch, tmp_pa
 
 def test_write_mol_pdbqt_file_matches_string(tmp_path: Path) -> None:
     """write_mol_pdbqt(mol, path) writes exactly mol_to_pdbqt_string(mol) content."""
-    pytest.importorskip("meeko", reason="install enzyrxpair[docking] for PDBQT writer test")
+    pytest.importorskip("meeko", reason="install pairzyme[docking] for PDBQT writer test")
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
-    from enzyrxpair.docking.meeko_prep import mol_to_pdbqt_string, write_mol_pdbqt
+    from pairzyme.docking.meeko_prep import mol_to_pdbqt_string, write_mol_pdbqt
 
     mol = Chem.MolFromSmiles("CCO")
     mol = Chem.AddHs(mol)
@@ -166,10 +166,10 @@ def test_write_mol_pdbqt_file_matches_string(tmp_path: Path) -> None:
 
 
 def test_mol_to_pdbqt_string_rejects_multi_fragment() -> None:
-    """meeko's multi-fragment ValueError is mirrored at the EnzyRxPair boundary."""
+    """meeko's multi-fragment ValueError is mirrored at the PairZyme boundary."""
     from rdkit import Chem
 
-    from enzyrxpair.docking.meeko_prep import mol_to_pdbqt_string
+    from pairzyme.docking.meeko_prep import mol_to_pdbqt_string
 
     mol = Chem.MolFromSmiles("CCC.O")
     mol = Chem.AddHs(mol)
@@ -178,10 +178,10 @@ def test_mol_to_pdbqt_string_rejects_multi_fragment() -> None:
 
 
 def test_mol_to_pdbqt_string_rejects_implicit_hs() -> None:
-    """meeko's implicit-H ValueError is mirrored at the EnzyRxPair boundary."""
+    """meeko's implicit-H ValueError is mirrored at the PairZyme boundary."""
     from rdkit import Chem
 
-    from enzyrxpair.docking.meeko_prep import mol_to_pdbqt_string
+    from pairzyme.docking.meeko_prep import mol_to_pdbqt_string
 
     mol = Chem.MolFromSmiles("CCO")  # no AddHs → implicit Hs only
     with pytest.raises(ValueError, match="explicit Hs"):
@@ -190,7 +190,7 @@ def test_mol_to_pdbqt_string_rejects_implicit_hs() -> None:
 
 def test_receptor_pdb_to_pdbqt_strip_default(tmp_path: Path, monkeypatch) -> None:
     """receptor_pdb_to_pdbqt(strip=True) routes through strip_to_protein before obabel."""
-    from enzyrxpair.docking import receptor_prep
+    from pairzyme.docking import receptor_prep
 
     src = tmp_path / "raw.pdb"
     src.write_text(PDB_WITH_LIGAND)
@@ -219,7 +219,7 @@ def test_receptor_pdb_to_pdbqt_strip_default(tmp_path: Path, monkeypatch) -> Non
 
 def test_receptor_pdb_to_pdbqt_no_strip_passes_through(tmp_path: Path, monkeypatch) -> None:
     """receptor_pdb_to_pdbqt(strip=False) forwards the input PDB directly to obabel."""
-    from enzyrxpair.docking import receptor_prep
+    from pairzyme.docking import receptor_prep
 
     src = tmp_path / "raw.pdb"
     src.write_text(PDB_WITH_LIGAND)
@@ -240,7 +240,7 @@ def test_receptor_pdb_to_pdbqt_no_strip_passes_through(tmp_path: Path, monkeypat
 
 def test_empty_gnina_output_reports_the_message_of_gnina(tmp_path, monkeypatch):
     """gnina exits 0 without writing a pose if Open Babel does not find its plugins."""
-    from enzyrxpair.docking import gnina
+    from pairzyme.docking import gnina
 
     tool = tmp_path / "gnina"
     tool.write_text('#!/bin/sh\nfor a; do case "$p" in -o) : > "$a";; esac; p="$a"; done\n'

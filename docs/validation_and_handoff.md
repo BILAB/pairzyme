@@ -3,7 +3,7 @@
 ## `validate`
 
 ```bash
-enzyrxpair validate --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --out validation.json
+pairzyme validate --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --out validation.json
 ```
 
 `validate` checks one docked complex against the reference SMILES of its own state. Exit code 0 means every check passed; 1 means a structural defect was found.
@@ -18,10 +18,10 @@ enzyrxpair validate --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --
 
 It also writes a SMILES↔complex atom-mapping table (`--atom-mapping-out`). The ligand needs explicit CONECT bond orders; missing bonds are not inferred from proximity. If the chain holds several molecules, select one with `--ligand-resseq`.
 
-`enzyrxpair add-ligand-conect` writes the CONECT records and formal charges of named residues from their SMILES, for every residue of that name:
+`pairzyme add-ligand-conect` writes the CONECT records and formal charges of named residues from their SMILES, for every residue of that name:
 
 ```bash
-enzyrxpair add-ligand-conect --pdb-in complex.pdb --pdb-out complex_conect.pdb \
+pairzyme add-ligand-conect --pdb-in complex.pdb --pdb-out complex_conect.pdb \
     --residue 'DMA:CC(C)=CCOP(=O)([O-])OP(=O)([O-])[O-]' --residue 'MG:[Mg+2]'
 ```
 
@@ -30,7 +30,7 @@ It stops if a SMILES does not match its residue. `--distance-bonds` writes singl
 ## `handoff`
 
 ```bash
-enzyrxpair handoff --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --source mapping.json --out candidate_bundle
+pairzyme handoff --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --source mapping.json --out candidate_bundle
 ```
 
 `handoff` validates one existing complex and packages coordinates, atom mapping, hashes, and sources for review before md-flow. It emits `candidate.pdb`, `validation.json`, `atom_mapping.json`, `handoff.json`, copied source files, and `REPORT.md`.
@@ -42,7 +42,7 @@ enzyrxpair handoff --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --s
 For a build with several molecules, give the component table instead of a SMILES. Every molecule is checked, and `handoff.json` lists them under `mdflow_components` in the form that an `mdflow-input` spec takes:
 
 ```bash
-enzyrxpair handoff --complex-pdb out/final_candidate_R_complex.pdb \
+pairzyme handoff --complex-pdb out/final_candidate_R_complex.pdb \
     --components out/components.json --state R --out candidate_R
 ```
 
@@ -50,4 +50,4 @@ Validation requires explicit ligand CONECT bond orders and compares the full hea
 
 ## Report templates
 
-The bundled [`skills/enzy-rx-pair/assets/report-template.html`](../skills/enzy-rx-pair/assets/report-template.html) is a standalone report template with the shared report layout, typography, tables, and light/dark colors. Its adjacent [`report-template.md`](../skills/enzy-rx-pair/assets/report-template.md) is the editable outline for candidate comparison, validation, interpretation, and the selected handoff.
+The bundled [`skills/pairzyme/assets/report-template.html`](../skills/pairzyme/assets/report-template.html) is a standalone report template with the shared report layout, typography, tables, and light/dark colors. Its adjacent [`report-template.md`](../skills/pairzyme/assets/report-template.md) is the editable outline for candidate comparison, validation, interpretation, and the selected handoff.

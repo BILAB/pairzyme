@@ -8,7 +8,7 @@ never emit -> an H-aware default would orphan them as permanently
 `uncovered` and reject correct structures. H-aware therefore stays an
 opt-in characterisation knob, not the gate basis.
 
-Gated on ENZYRXPAIR_QMMM_DIR (no personal path).
+Gated on PAIRZYME_QMMM_DIR (no personal path).
 """
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.integration
-_Q = os.environ.get("ENZYRXPAIR_QMMM_DIR")
+_Q = os.environ.get("PAIRZYME_QMMM_DIR")
 
 
 def _forming(R, P, **kw):
-    from enzyrxpair.validation.qmmm_oracle import (
+    from pairzyme.validation.qmmm_oracle import (
         infer_reaction_center,
         select_reactive_block,
     )
@@ -35,8 +35,8 @@ def _forming(R, P, **kw):
 
 def test_haware_orphans_proton_bonds_so_heavy_stays_default():
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.validation.qmmm_oracle import parse_pdb
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.validation.qmmm_oracle import parse_pdb
 
     base = Path(_Q)
     # VIM1: hydrolase with a proton-transfer step (leaving-N protonation).
@@ -83,8 +83,8 @@ def test_oracle_selfcompare_rmsd_zero(sysn, Rf, Pf):
     substrate/glycopeptide ones (SHMT/GCPII) that the bare 2-tuple key
     silently first-wins-collapsed (SHMT 17 A, GCPII 32 A pre-fix)."""
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.validation.reaction_success import evaluate_level1
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.validation.reaction_success import evaluate_level1
     base = Path(_Q) / sysn / "model"
     R, P = base / Rf, base / Pf
     if not (R.exists() and P.exists()):
@@ -113,8 +113,8 @@ def test_level1_status_typed_enum(sysn, Rf, Pf, expected_status):
     success/threshold drift); GCPII gets the typed dataset flag instead
     of being indistinguishable-from-failure on a free-text note."""
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.validation.reaction_success import evaluate_level1
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.validation.reaction_success import evaluate_level1
     base = Path(_Q) / sysn / "model"
     R, P = base / Rf, base / Pf
     if not (R.exists() and P.exists()):
@@ -135,11 +135,11 @@ def test_oracle_direct_forming_err_near_zero(sysn, Rf, Pf, tmp_path):
     radius ideal. Before A-P3: bezA 0.0149 A, COMT 0.0454 A; after:
     both ~3e-4 A."""
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.docking.aam_projection import (
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.docking.aam_projection import (
         moves_from_oracle, project_state,
     )
-    from enzyrxpair.validation.reaction_success import evaluate_level1
+    from pairzyme.validation.reaction_success import evaluate_level1
     base = Path(_Q) / sysn / "model"
     R, P = base / Rf, base / Pf
     if not (R.exists() and P.exists()):
@@ -165,8 +165,8 @@ def test_level1_distinct_pass_fields_conjunction(tmp_path):
     currently expressible only in prose. Locked: byte-identical
     `success` value on every system."""
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.validation.reaction_success import evaluate_level1
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.validation.reaction_success import evaluate_level1
     base = Path(_Q)
     # Self-compare each anchor: rxn-centre + rmsd both pass -> success.
     for sysn, Rf, Pf in [("bezA", "1.R.pdb", "5.P.pdb"),

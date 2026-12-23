@@ -11,7 +11,7 @@ def test_build_bridged_mol_handles_sp2_substrate():
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
-    from enzyrxpair.docking.bridge_smiles import build_bridged_mol
+    from pairzyme.docking.bridge_smiles import build_bridged_mol
 
     # Substrate = propene CH2=CH-CH3; cofactor = methane.
     sub = Chem.MolFromSmiles("C=CC")
@@ -42,7 +42,7 @@ def test_enumerate_stereoisomers_returns_at_least_one():
     """Stereo enumerator never returns an empty list (= falls back to input)."""
     from rdkit import Chem
 
-    from enzyrxpair.docking.bridge_smiles import enumerate_bridge_stereoisomers
+    from pairzyme.docking.bridge_smiles import enumerate_bridge_stereoisomers
 
     # A Mol with no stereocenters at all.
     mol = Chem.MolFromSmiles("CCCC")
@@ -56,7 +56,7 @@ def test_enumerate_stereoisomers_finds_new_centers():
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
-    from enzyrxpair.docking.bridge_smiles import (
+    from pairzyme.docking.bridge_smiles import (
         build_bridged_mol,
         enumerate_bridge_stereoisomers,
     )
@@ -80,7 +80,7 @@ def test_embed_bridged_mol_produces_3d_conformer():
     """Embed produces a single 3D conformer."""
     from rdkit import Chem
 
-    from enzyrxpair.docking.bridge_smiles import embed_bridged_mol
+    from pairzyme.docking.bridge_smiles import embed_bridged_mol
 
     mol = Chem.MolFromSmiles("CCCCO")
     embedded = embed_bridged_mol(mol, seed=42, mmff_steps=50)
@@ -99,7 +99,7 @@ def test_to_heavy_idx_skips_hs():
     """``_to_heavy_idx`` counts only heavy atoms before the input idx."""
     from rdkit import Chem
 
-    from enzyrxpair.docking.bridge_smiles import _to_heavy_idx
+    from pairzyme.docking.bridge_smiles import _to_heavy_idx
 
     # SAM-like atom order: C, C, H, H, C, ...; atom 4 is the 3rd heavy.
     mol = Chem.MolFromSmiles("CCC")
@@ -112,7 +112,7 @@ def test_to_heavy_idx_skips_hs():
 
 def test_resolve_bridge_dock_yaml_minimum_keys(tmp_path):
     """Resolver builds a BridgeSpec from minimum yaml keys."""
-    from enzyrxpair.docking.bridge_smiles import resolve_bridge_dock_yaml
+    from pairzyme.docking.bridge_smiles import resolve_bridge_dock_yaml
 
     fake_sdf = tmp_path / "fake.sdf"
     fake_sdf.write_text("dummy")
@@ -146,7 +146,7 @@ def test_resolve_bridge_dock_yaml_minimum_keys(tmp_path):
 
 def test_resolve_bridge_dock_yaml_missing_keys_raises(tmp_path):
     """Missing required keys raise ``ValueError``."""
-    from enzyrxpair.docking.bridge_smiles import resolve_bridge_dock_yaml
+    from pairzyme.docking.bridge_smiles import resolve_bridge_dock_yaml
 
     with pytest.raises(ValueError, match="cofactor_sdf"):
         resolve_bridge_dock_yaml(

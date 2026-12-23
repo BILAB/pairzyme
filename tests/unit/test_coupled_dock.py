@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.docking.coupled import (
+from pairzyme.docking.coupled import (
     aam_map_to_atom_pairs,
     constrained_embed,
     count_clashes,
@@ -241,7 +241,7 @@ def _make_minimal_run_spec(tmp_path: Path):
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
-    from enzyrxpair.docking.coupled import CoupledRunSpec
+    from pairzyme.docking.coupled import CoupledRunSpec
 
     def _emit_sdf(smi: str, name: str) -> Path:
         mol = Chem.MolFromSmiles(smi)
@@ -288,8 +288,8 @@ def test_run_coupled_full_pipeline_with_mocked_gnina(tmp_path: Path, monkeypatch
 
     The source-aware writer uses Meeko atom identities and the native graph.
     """
-    pytest.importorskip("meeko", reason="install enzyrxpair[docking] for full coupled writer test")
-    from enzyrxpair.docking import coupled, receptor_prep
+    pytest.importorskip("meeko", reason="install pairzyme[docking] for full coupled writer test")
+    from pairzyme.docking import coupled, receptor_prep
 
     spec = _make_minimal_run_spec(tmp_path)
 
@@ -339,7 +339,7 @@ def test_receptor_align_implemented(tmp_path: Path) -> None:
 
     Implemented 2026-05-12 for state-specific receptor pool (user proposal).
     """
-    from enzyrxpair.docking import receptor_align
+    from pairzyme.docking import receptor_align
 
     # Build two tiny PDBs with 30 CA atoms each, one rotated by a known angle.
     import numpy as np

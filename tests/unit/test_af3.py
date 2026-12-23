@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.af3.json_builder import (
+from pairzyme.af3.json_builder import (
     build_af3_job,
     read_fasta_first_sequence,
     write_jobs,
 )
-from enzyrxpair.receptor.curator import curate_receptor
+from pairzyme.receptor.curator import curate_receptor
 
 
 def curate_af3_receptor(*args, **kwargs):
@@ -182,7 +182,7 @@ af3:
 
 
 def test_af3_config_from_yaml_roundtrip(tmp_path: Path) -> None:
-    from enzyrxpair.af3.config import AF3RunConfig
+    from pairzyme.af3.config import AF3RunConfig
 
     cfg_path = tmp_path / "af3.yaml"
     cfg_path.write_text(EXAMPLE_AF3_CONFIG)
@@ -193,7 +193,7 @@ def test_af3_config_from_yaml_roundtrip(tmp_path: Path) -> None:
 
 
 def test_af3_config_validate_rejects_missing_required(tmp_path: Path) -> None:
-    from enzyrxpair.af3.config import AF3RunConfig
+    from pairzyme.af3.config import AF3RunConfig
 
     cfg_path = tmp_path / "af3.yaml"
     cfg_path.write_text("af3:\n  python: python3.11\n")
@@ -203,7 +203,7 @@ def test_af3_config_validate_rejects_missing_required(tmp_path: Path) -> None:
 
 
 def test_af3_config_build_command_assembles_required_flags(tmp_path: Path) -> None:
-    from enzyrxpair.af3.config import AF3RunConfig
+    from pairzyme.af3.config import AF3RunConfig
 
     cfg_path = tmp_path / "af3.yaml"
     cfg_path.write_text(EXAMPLE_AF3_CONFIG)
@@ -224,7 +224,7 @@ def test_af3_config_build_command_assembles_required_flags(tmp_path: Path) -> No
 
 
 def test_af3_config_external_weights_directory(tmp_path: Path) -> None:
-    from enzyrxpair.af3.config import AF3RunConfig
+    from pairzyme.af3.config import AF3RunConfig
 
     config = AF3RunConfig.from_dict({"af3_dir": "/opt/af3/code", "model_dir": "/weights/af3",
                                     "db_dir": "/databases", "hmmer_bindir": "/hmmer/bin"})
@@ -234,8 +234,8 @@ def test_af3_config_external_weights_directory(tmp_path: Path) -> None:
 
 
 def test_af3_launcher_is_executable_and_has_preflight(tmp_path: Path) -> None:
-    from enzyrxpair.af3.config import AF3RunConfig
-    from enzyrxpair.af3.local_runner import write_launcher
+    from pairzyme.af3.config import AF3RunConfig
+    from pairzyme.af3.local_runner import write_launcher
 
     cfg_path = tmp_path / "af3.yaml"
     cfg_path.write_text(EXAMPLE_AF3_CONFIG)
@@ -251,8 +251,8 @@ def test_af3_launcher_is_executable_and_has_preflight(tmp_path: Path) -> None:
 
 
 def test_af3_launcher_requires_validated_config(tmp_path: Path) -> None:
-    from enzyrxpair.af3.config import AF3RunConfig
-    from enzyrxpair.af3.local_runner import write_launcher
+    from pairzyme.af3.config import AF3RunConfig
+    from pairzyme.af3.local_runner import write_launcher
 
     cfg_path = tmp_path / "af3.yaml"
     cfg_path.write_text("af3:\n  python: python3.11\n")

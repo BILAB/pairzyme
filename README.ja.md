@@ -1,15 +1,15 @@
-# EnzyRxPair：反応 SMILES から作る酵素の反応物・生成物複合体
+# PairZyme：反応 SMILES から作る酵素の反応物・生成物複合体
 
 [ドキュメント](docs/index.ja.md) | [English](README.md)
 
-<img src="docs/figures/enzyrxpair-overview.svg" alt="EnzyRxPair のワークフロー：原子の対応付け、受容体とポケット、R のドッキングと R からの P の配置、検証、md-flow への受け渡し" width="100%">
+<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme のワークフロー：原子の対応付け、受容体とポケット、R のドッキングと R からの P の配置、検証、md-flow への受け渡し" width="100%">
 
-`enzyrxpair` は、**反応 SMILES** とタンパク質の構造（予測構造または既存の構造）から、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を md-flow の MD に渡す Python の CLI です。
+`pairzyme` は、**反応 SMILES** とタンパク質の構造（予測構造または既存の構造）から、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を md-flow の MD に渡す Python の CLI です。
 
 R/P の組は**1 つのコマンド**で作成・検証できます。
 
 ```bash
-enzyrxpair run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
+pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
     --build-yaml build.yaml --out out_dir/
 ```
 
@@ -17,7 +17,7 @@ enzyrxpair run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
 
 **原子の対応付け → ポケットへの R のドッキング → R からの P の配置 → 検証**
 
-結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`SESSION_LOG.md`、`REPORT.md`）に出力されます。続いて `enzyrxpair handoff` が、検証を通過した複合体を確認用にまとめます。MD は md-flow で実行します。
+結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`SESSION_LOG.md`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は md-flow で実行します。
 
 ## 機能
 
@@ -38,7 +38,7 @@ conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
 conda activate <env_name>
 pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping
-enzyrxpair preflight --mode docking    # checks Meeko, gnina and Open Babel
+pairzyme preflight --mode docking    # checks Meeko, gnina and Open Babel
 ```
 
 extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/installation.md) にあります。
@@ -60,7 +60,7 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 | `build-rp` / `project-curated` | 反応座標に沿った R → P の射影 | [pair diagnostics](docs/pair_diagnostics.md) |
 | `validate-oracle` | QM/MM の参照構造との反応中心の比較 | [pair diagnostics](docs/pair_diagnostics.md) |
 
-すべてのオプションは `enzyrxpair <subcommand> --help` で表示されます。
+すべてのオプションは `pairzyme <subcommand> --help` で表示されます。
 
 ## ドキュメント
 
@@ -68,7 +68,7 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 
 ## Agent Skills
 
-`skills/` には、AI のコーディングエージェントが `enzyrxpair` のワークフローを実行するための Agent Skills があり、入口は `skills/enzy-rx-pair/SKILL.md` です。skill のフォルダを、Claude Code では `~/.claude/skills/` に、Codex では `~/.agents/skills/` にコピーします。`claude --plugin-dir .` で、リポジトリをローカルの Claude Code plugin として読み込むこともできます。詳細は [docs/agent_skills.md](docs/agent_skills.md) にあります。
+`skills/` には、AI のコーディングエージェントが `pairzyme` のワークフローを実行するための Agent Skills があり、入口は `skills/pairzyme/SKILL.md` です。skill のフォルダを、Claude Code では `~/.claude/skills/` に、Codex では `~/.agents/skills/` にコピーします。`claude --plugin-dir .` で、リポジトリをローカルの Claude Code plugin として読み込むこともできます。詳細は [docs/agent_skills.md](docs/agent_skills.md) にあります。
 
 ## 次の段階：MD
 

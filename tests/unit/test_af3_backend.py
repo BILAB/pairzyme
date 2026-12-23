@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 
-from enzyrxpair.backends.af3 import AF3Backend, _split_entities
-from enzyrxpair.common.run_inputs import LigandEntity, RunInputs, TemplateSpec
+from pairzyme.backends.af3 import AF3Backend, _split_entities
+from pairzyme.common.run_inputs import LigandEntity, RunInputs, TemplateSpec
 
 
 def _make_sdf(tmp_path: Path, name: str, smiles: str) -> Path:

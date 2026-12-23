@@ -7,8 +7,8 @@ from click.testing import CliRunner
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from enzyrxpair.cli import cli
-from enzyrxpair.pose_select import BondAssignError, choose, conect_lines, smiles_bonds
+from pairzyme.cli import cli
+from pairzyme.pose_select import BondAssignError, choose, conect_lines, smiles_bonds
 
 GPP = "CC(C)=CCC/C(C)=C/COP(=O)(O)OP(=O)(O)O"
 
@@ -88,7 +88,7 @@ def test_add_ligand_conect_uses_smiles_orders(tmp_path):
 
 
 def test_multipass_reactive_atom_can_be_a_protein_atom(tmp_path):
-    from enzyrxpair.docking.multipass_seed import (
+    from pairzyme.docking.multipass_seed import (
         cofactor_atom_xyz_in_residue,
         cofactor_reactive_xyz,
         resolve_multipass_yaml,
@@ -108,14 +108,14 @@ def test_multipass_reactive_atom_can_be_a_protein_atom(tmp_path):
 
 
 def test_multipass_acceptor_smarts_is_read():
-    from enzyrxpair.docking.multipass_seed import resolve_multipass_yaml
+    from pairzyme.docking.multipass_seed import resolve_multipass_yaml
     spec = resolve_multipass_yaml({"enabled": True, "acceptor_smarts": "[CH2](Cl)[CH2]Cl"})
     assert spec.acceptor_smarts == "[CH2](Cl)[CH2]Cl"
     assert resolve_multipass_yaml({"enabled": True}).acceptor_smarts is None
 
 
 def test_curate_selects_chain_drops_residues_and_accepts_metal_links(tmp_path):
-    from enzyrxpair.receptor.curator import _is_metal_link, _select_pdb
+    from pairzyme.receptor.curator import _is_metal_link, _select_pdb
     link_mg = "LINK         OD1 ASP A 141                MG    MG A 300     1555   1555  2.10  "
     link_cov = "LINK         SG  CYS A 152                S2  BME A 401     1555   1555  2.03  "
     assert _is_metal_link(link_mg) and not _is_metal_link(link_cov)
@@ -136,7 +136,7 @@ def test_curate_selects_chain_drops_residues_and_accepts_metal_links(tmp_path):
 
 
 def test_write_complex_keeps_formal_charges(tmp_path):
-    from enzyrxpair.pose_select import Pose, write_complex
+    from pairzyme.pose_select import Pose, write_complex
     smi = "OC[C@@H](OP(=O)([O-])[O-])C(=O)[O-]"
     mol = Chem.MolFromSmiles(smi)
     mh = Chem.AddHs(mol)
@@ -161,7 +161,7 @@ def test_write_complex_keeps_formal_charges(tmp_path):
 
 def test_scan_poses_substrate_side_angle(tmp_path):
     """--angle-ligand-index: Asp OD2 ... C-Cl with the vertex on the substrate."""
-    from enzyrxpair.pose_select import scan_poses
+    from pairzyme.pose_select import scan_poses
 
     rec = tmp_path / "rec.pdb"
     rec.write_text("ATOM      1  OD2 ASP A 124       0.000   0.000   0.000  1.00  0.00           O\n")

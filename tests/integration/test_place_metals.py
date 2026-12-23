@@ -1,5 +1,5 @@
 """Integration: post-dock metal placement is substrate-anchored &
-frame-correct (campaign). Gated on ENZYRXPAIR_QMMM_DIR.
+frame-correct (campaign). Gated on PAIRZYME_QMMM_DIR.
 
 Locks the two paid-for failure modes out: NOT cross-structure CA
 transfer (bezA 20 A), NOT global protein-residue identity (bezA 18 A).
@@ -14,18 +14,18 @@ import numpy as np
 import pytest
 
 pytestmark = pytest.mark.integration
-_Q = os.environ.get("ENZYRXPAIR_QMMM_DIR")
+_Q = os.environ.get("PAIRZYME_QMMM_DIR")
 
 
 def _parse(p):
-    from enzyrxpair.docking.aam_projection import _parse_pdb
+    from pairzyme.docking.aam_projection import _parse_pdb
     return _parse_pdb(Path(p))[0]
 
 
 def test_bezA_mg_anchored_on_gpp_diphosphate(tmp_path):
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.docking.aam_projection import place_metals
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.docking.aam_projection import place_metals
 
     src = Path(_Q) / "bezA" / "model" / "1.R.pdb"
     if not src.exists():
@@ -47,8 +47,8 @@ def test_bezA_mg_anchored_on_gpp_diphosphate(tmp_path):
 
 def test_vim1_binuclear_zinc_recovered(tmp_path):
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.docking.aam_projection import place_metals
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.docking.aam_projection import place_metals
 
     src = Path(_Q) / "VIM1" / "model" / "1.R.pdb"
     if not src.exists():
@@ -81,8 +81,8 @@ def test_spec_mode_matches_source_mode(tmp_path):
     """Literature-derived spec (no structure file) places the metal at the
     same docked-substrate-anchored centroid as the metal-bound PDB source."""
     if not _Q:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
-    from enzyrxpair.docking.aam_projection import place_metals
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
+    from pairzyme.docking.aam_projection import place_metals
 
     src = Path(_Q) / "bezA" / "model" / "1.R.pdb"
     if not src.exists():

@@ -7,9 +7,9 @@ import pytest
 from click.testing import CliRunner
 from rdkit import Chem
 
-from enzyrxpair.aam.bond_changes import extract_bond_changes
-from enzyrxpair.aam.minimal_change import map_minimal_change
-from enzyrxpair.cli import cli
+from pairzyme.aam.bond_changes import extract_bond_changes
+from pairzyme.aam.minimal_change import map_minimal_change
+from pairzyme.cli import cli
 
 PP = "OP(=O)([O-])OP(=O)([O-])[O-]"
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.common.yaml_loader import load_config
+from pairzyme.common.yaml_loader import load_config
 
 
 def _base_yaml_dict(case_dir: Path) -> dict:
@@ -94,7 +94,7 @@ def test_unknown_top_level_key_warns(tmp_path: Path, caplog) -> None:
         "coupled": {"bidirectinal": True},  # legitimate `coupled:` is known
         "ranking_score_threshold": 0.5,  # but THIS key is unknown
     }
-    with caplog.at_level(logging.WARNING, logger="enzyrxpair.common.yaml_loader"):
+    with caplog.at_level(logging.WARNING, logger="pairzyme.common.yaml_loader"):
         load_config(_write_yaml(tmp_path, body))
     assert any("unknown top-level key" in r.getMessage() for r in caplog.records)
 

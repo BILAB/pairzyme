@@ -10,9 +10,9 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from enzyrxpair.cli import cli
-from enzyrxpair.receptor.cofactor_state import build_cofactor_state, check_stereo
-from enzyrxpair.validation.qmmm_oracle import parse_pdb
+from pairzyme.cli import cli
+from pairzyme.receptor.cofactor_state import build_cofactor_state, check_stereo
+from pairzyme.validation.qmmm_oracle import parse_pdb
 
 # Natural SAM: sulfonium (S), L-Met, D-ribose (CCD SAM, pdbx_stereo_config of SD = S).
 SAM = "C[S@@+](CC[C@H](N)C(=O)O)C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O"

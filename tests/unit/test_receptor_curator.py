@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.receptor.curator import curate_receptor
+from pairzyme.receptor.curator import curate_receptor
 
 
 PDB_HOLO = """\
@@ -75,7 +75,7 @@ def test_explicit_connections_stop_before_curation(holo, tmp_path, record):
 
 
 def test_merge_preserves_receptor_connection_evidence(tmp_path):
-    from enzyrxpair.docking.merge import merge_receptor_and_top_pose
+    from pairzyme.docking.merge import merge_receptor_and_top_pose
 
     receptor = tmp_path / 'receptor.pdb'
     receptor.write_text('SSBOND   1 CYS A   1    CYS A   2\n' + PDB_APO.replace('END\n', '')

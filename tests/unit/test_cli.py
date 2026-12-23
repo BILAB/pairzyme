@@ -2,14 +2,14 @@
 
 from click.testing import CliRunner
 
-from enzyrxpair.cli import cli
+from pairzyme.cli import cli
 
 
 def test_cli_help() -> None:
     runner = CliRunner()
     result = runner.invoke(cli, ["--help"])
     assert result.exit_code == 0
-    assert "EnzyRxPair" in result.output
+    assert "PairZyme" in result.output
 
 
 def test_cli_version() -> None:

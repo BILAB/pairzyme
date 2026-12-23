@@ -1,13 +1,13 @@
 """Integration: the Level1 oracle gate is usable cross-source (task #5/#7).
 
-Gated on ``ENZYRXPAIR_QMMM_DIR`` only (no personal working-dir paths). The
+Gated on ``PAIRZYME_QMMM_DIR`` only (no personal working-dir paths). The
 "candidate" is synthesised from the bezA QM/MM oracle itself by applying a
 rigid transform and reproducing the exact cross-source mismatches we fixed
 (SAM methyl ``CS1`` -> ``CE``; different resseq/chain). A geometrically
 identical structure in a different frame and naming must now score
 ``success=True`` — the regression that motivated the #7 fix.
 
-    ENZYRXPAIR_QMMM_DIR=/path/to/EnzyRxPair/QMMM \\
+    PAIRZYME_QMMM_DIR=/path/to/PairZyme/QMMM \\
         pytest -q tests/integration -m integration -k oracle_gate
 """
 
@@ -19,9 +19,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from enzyrxpair.validation.reaction_success import evaluate_level1
+from pairzyme.validation.reaction_success import evaluate_level1
 
-_QMMM = os.environ.get("ENZYRXPAIR_QMMM_DIR")
+_QMMM = os.environ.get("PAIRZYME_QMMM_DIR")
 pytestmark = pytest.mark.integration
 
 
@@ -48,7 +48,7 @@ def _rigid_rename_pdb(src: Path, dst: Path, rot: np.ndarray, trans: np.ndarray) 
 @pytest.fixture(scope="module")
 def bezA_oracle() -> tuple[Path, Path]:
     if not _QMMM:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
     base = Path(_QMMM) / "bezA" / "model"
     R, P = base / "1.R.pdb", base / "5.P.pdb"
     if not (R.exists() and P.exists()):

@@ -1,6 +1,6 @@
 # Docking: R in the Pocket, P from R
 
-`enzyrxpair build --config build.yaml --out out/` builds the R/P pair from a coupled-mode build YAML. The YAML names the receptor (one shared receptor, a pool of receptors, or one receptor per state), the pocket, the ligand SDF of each state, and the atom map.
+`pairzyme build --config build.yaml --out out/` builds the R/P pair from a coupled-mode build YAML. The YAML names the receptor (one shared receptor, a pool of receptors, or one receptor per state), the pocket, the ligand SDF of each state, and the atom map.
 
 1. **R is docked.** gnina docks the seed state R in the pocket box.
 2. **P is placed from R.** For each top R pose, a P conformer is rigidly superposed (Kabsch) onto the R pose through the mapped common atoms, and the other atoms are relaxed with UFF while the mapped heavy atoms stay fixed. RDKit constrained embedding is used only when no atom pairs are available.

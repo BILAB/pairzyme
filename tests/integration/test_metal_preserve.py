@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from enzyrxpair.docking.receptor_prep import strip_to_protein
-from enzyrxpair.scoring.state_score import score_state
-from enzyrxpair.validation.qmmm_oracle import parse_pdb
+from pairzyme.docking.receptor_prep import strip_to_protein
+from pairzyme.scoring.state_score import score_state
+from pairzyme.validation.qmmm_oracle import parse_pdb
 
 
-_QMMM = os.environ.get("ENZYRXPAIR_QMMM_DIR")
+_QMMM = os.environ.get("PAIRZYME_QMMM_DIR")
 pytestmark = pytest.mark.integration
 
 
@@ -31,7 +31,7 @@ def test_strip_to_protein_keep_metal(
     tmp_path: Path, system: str, metal_resname: str, ligand_resname: str
 ) -> None:
     if not _QMMM:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
     src = Path(_QMMM) / system / "model" / "1.R.pdb"
     if not src.exists():
         pytest.skip(f"{system} R PDB missing")
@@ -59,7 +59,7 @@ def test_metal_coord_score_picks_up_real_metal(
     system: str, state_pdb: str, ligand_resnames: list[str], metals: list[str]
 ) -> None:
     if not _QMMM:
-        pytest.skip("ENZYRXPAIR_QMMM_DIR not set")
+        pytest.skip("PAIRZYME_QMMM_DIR not set")
     src = Path(_QMMM) / system / "model" / state_pdb
     if not src.exists():
         pytest.skip(f"{system} {state_pdb} missing")

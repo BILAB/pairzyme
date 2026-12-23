@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from enzyrxpair.docking.aam_projection import (
+from pairzyme.docking.aam_projection import (
     AtomMove,
     derive_atom_moves,
     extract_ligand_from_pdb,
@@ -125,8 +125,8 @@ def test_moves_from_oracle_mismatch_guard_returns_3tuple(monkeypatch, tmp_path):
     """Regression: the parser/atom-count mismatch guard must return a
     3-tuple (matches success-path signature) so the caller's
     `mv, m2p, rep = ...` unpack doesn't itself crash with ValueError."""
-    from enzyrxpair.docking import aam_projection as M
-    from enzyrxpair.validation import qmmm_oracle as Q
+    from pairzyme.docking import aam_projection as M
+    from pairzyme.validation import qmmm_oracle as Q
 
     p = tmp_path / "tiny.pdb"
     p.write_text(
@@ -146,7 +146,7 @@ def test_moves_from_oracle_mismatch_guard_returns_3tuple(monkeypatch, tmp_path):
 def test_rxn_too_long_for_rxnmapper_typed_error():
     """D-P2: typed exception carries n_tokens/limit/smiles_len for the
     caller's RC3 diagnostic — was a bare ValueError before."""
-    from enzyrxpair.aam.rxnmapper_wrap import RxnTooLongForRxnmapper
+    from pairzyme.aam.rxnmapper_wrap import RxnTooLongForRxnmapper
     e = RxnTooLongForRxnmapper(813, 512, 1234)
     assert e.n_tokens == 813 and e.limit == 512 and e.smiles_len == 1234
     assert "813" in str(e) and "512" in str(e) and "RC3" in str(e)
@@ -156,8 +156,8 @@ def test_select_reaction_moves_emits_rc3_when_token_cap_hit(monkeypatch):
     """D-P2: when any backend's error mentions the RXNMapper token cap and
     the auto-map is distrusted, diagnostics include the RC3 line so the
     caller knows the proposer fell back to mcs/slap."""
-    from enzyrxpair.aam import auto_mapper as AM
-    from enzyrxpair.docking import aam_projection as P
+    from pairzyme.aam import auto_mapper as AM
+    from pairzyme.docking import aam_projection as P
     from rdkit import Chem
 
     class _FakeR:
@@ -190,7 +190,7 @@ def test_place_metals_spec_rejects_missing_element(tmp_path):
     2-character element field and ``status='unresolved'``. Surface it as
     a loud ``ValueError`` instead — the spec is hand-authored from
     literature so a typo / missing key is realistic."""
-    from enzyrxpair.docking.aam_projection import place_metals
+    from pairzyme.docking.aam_projection import place_metals
 
     pdb = tmp_path / "c.pdb"
     pdb.write_text(
@@ -214,7 +214,7 @@ def test_place_metals_spec_rejects_empty_donor_atoms(tmp_path):
     and falls through silently. Raise ``ValueError`` so the agent / user
     fixes the literature transcription rather than reading a
     ``placed=0`` summary as evidence the metal is "not there"."""
-    from enzyrxpair.docking.aam_projection import place_metals
+    from pairzyme.docking.aam_projection import place_metals
 
     pdb = tmp_path / "c.pdb"
     pdb.write_text("END\n")
@@ -237,7 +237,7 @@ def test_obabel_smiles_repair_empty_input_returns_none():
     status='ok' on an empty string and fed it to RXNMapper. Now returns
     None so the upstream caller short-circuits as the unrecognised-ligand
     path."""
-    from enzyrxpair.docking.aam_projection import _obabel_smiles_to_rdkit_valid
+    from pairzyme.docking.aam_projection import _obabel_smiles_to_rdkit_valid
     assert _obabel_smiles_to_rdkit_valid("") is None
 
 
@@ -247,7 +247,7 @@ def test_obabel_smiles_repair_single_heavy_atom_returns_none():
     short-circuited upstream in extract_ligand_from_pdb. Returning None
     is intentional — caveat: a real 1-heavy-atom-ligand reaction (rare)
     must come through that upstream path, not this repair function."""
-    from enzyrxpair.docking.aam_projection import _obabel_smiles_to_rdkit_valid
+    from pairzyme.docking.aam_projection import _obabel_smiles_to_rdkit_valid
     # "[H][H]" sanitises to a single H frag with 0 heavy atoms -> None.
     assert _obabel_smiles_to_rdkit_valid("[H][H]") is None
     # "[Ar]" — 1 heavy atom, fails the >=2-heavy filter -> None.
@@ -257,7 +257,7 @@ def test_obabel_smiles_repair_single_heavy_atom_returns_none():
 def test_obabel_smiles_repair_valid_input_unchanged():
     """Regression rail: valid multi-heavy-atom SMILES still round-trips
     to a canonical RDKit SMILES (not None)."""
-    from enzyrxpair.docking.aam_projection import _obabel_smiles_to_rdkit_valid
+    from pairzyme.docking.aam_projection import _obabel_smiles_to_rdkit_valid
     out = _obabel_smiles_to_rdkit_valid("CCO")
     assert out is not None and "C" in out and "O" in out
     # Hypervalent N gets the formal-charge repair (zwitterion amine).
@@ -272,7 +272,7 @@ def test_sanity_check_conserved_rxn_passes():
     """Conserved methyl transfer (CH3 from one fragment to another) is
     heavy-atom conserving and has exactly 1 expected move from 2 reactant
     fragments — sanity gate emits no flag."""
-    from enzyrxpair.docking.aam_projection import sanity_check_mapping
+    from pairzyme.docking.aam_projection import sanity_check_mapping
     # [CH3:1][O:2][H].[O:3]=[C:4] >> [O:2]=[CH2:1].[O:3][CH3:4]  -- shape
     # Use a verified-clean methyl transfer: methanol + formaldehyde dummy
     # is hard without an oracle; just hand-write 2-frag conserved SMILES
@@ -289,7 +289,7 @@ def test_sanity_check_conserved_rxn_passes():
 def test_sanity_check_non_conserved_flags():
     """Atom multiset mismatch (mismatched element counts) -> failed
     conservation + message; the reaction SMILES / SDFs are wrong."""
-    from enzyrxpair.docking.aam_projection import sanity_check_mapping
+    from pairzyme.docking.aam_projection import sanity_check_mapping
     # Reactant: CH3-N (C=1, N=1); Product: O-N (no C) -> heavy multiset breaks
     rxn = "[CH3:1][N:2]>>[O:3][N:2]"
     out = sanity_check_mapping(rxn)
@@ -302,7 +302,7 @@ def test_sanity_check_suspicious_extra_moves_flag():
     topology (n_react_frags=2 -> threshold=1, but n_moves=2) trips
     suspicious_extra_moves. This is the fabricated-1,2-shift signature
     documented for the bezA auto-map."""
-    from enzyrxpair.docking.aam_projection import sanity_check_mapping
+    from pairzyme.docking.aam_projection import sanity_check_mapping
     # 2 reactant fragments, both atoms migrate -> n_moves=2 vs threshold 1
     rxn = "[C:1][N:2].[O:3][S:4]>>[N:2][C:1][O:3][S:4]"
     out = sanity_check_mapping(rxn)
@@ -317,7 +317,7 @@ def test_sanity_check_suspicious_extra_moves_flag():
 
 def test_sanity_check_malformed_input_safe():
     """Missing '>>' or unparseable side -> safe return, never raise."""
-    from enzyrxpair.docking.aam_projection import sanity_check_mapping
+    from pairzyme.docking.aam_projection import sanity_check_mapping
     out = sanity_check_mapping("not a reaction")
     assert out["formula_conserved"] is False
     assert any("not a reaction SMILES" in m for m in out["messages"])
@@ -335,7 +335,7 @@ def test_parse_pdb_skips_unparseable_coords(tmp_path):
     `raw` (so the round-trip rewrite never drops it) but excluded from
     `atoms`. Locks the silent-tolerance contract that downstream
     map_to_pdb / project_state depend on."""
-    from enzyrxpair.docking.aam_projection import _parse_pdb
+    from pairzyme.docking.aam_projection import _parse_pdb
     pdb = tmp_path / "mixed.pdb"
     # Strict PDB columns (coords at line[30:38], [38:46], [46:54]).
     good = "ATOM      1  N   ALA A   1       1.000   2.000   3.000  1.00  0.00           N\n"
@@ -355,7 +355,7 @@ def test_project_state_moves_only_reaction_atoms(tmp_path):
     projection" core contract — currently only exercised in env-gated
     integration tests."""
     import numpy as np
-    from enzyrxpair.docking.aam_projection import (
+    from pairzyme.docking.aam_projection import (
         AtomMove, _parse_pdb, project_state,
     )
     # 3-atom synthetic ligand: a centre C plus 2 substituent O's. The
@@ -413,7 +413,7 @@ def test_project_state_unresolved_move_is_skipped_not_raised(tmp_path):
     This is the *intentional* silent-skip contract — the auto-map path
     can produce map ids that the SDF/PDB bridge fails to resolve, and
     the projection must keep going on the resolvable subset."""
-    from enzyrxpair.docking.aam_projection import (
+    from pairzyme.docking.aam_projection import (
         AtomMove, _parse_pdb, project_state,
     )
     pdb = tmp_path / "min.pdb"
@@ -442,8 +442,8 @@ def test_select_reaction_moves_candidates_populated_from_auto_map(monkeypatch):
     Each entry carries `n_moves`, resolved `moves`, source_backend +
     source_mode + per-source metadata so the agent can judge without
     re-running the proposer (SKILL.md Step 4)."""
-    from enzyrxpair.docking import aam_projection as P
-    from enzyrxpair.aam import auto_mapper as AM
+    from pairzyme.docking import aam_projection as P
+    from pairzyme.aam import auto_mapper as AM
 
     # Three distinct mapped_rxn from 2 backends + per-fragment leg.
     rxn_unanimous   = "[CH3:1][N:2].[O:3]>>[N:2].[O:3][CH3:1]"   # the "chosen"
@@ -504,7 +504,7 @@ def test_select_reaction_moves_candidates_empty_when_mapped_rxn_supplied():
     """Caller supplies a mapped_rxn directly -> the auto-mapper is not
     run, candidates is left empty (caller already chose). Locks the
     contract that mapped_rxn-path is byte-equivalent to pre-B-P2."""
-    from enzyrxpair.docking.aam_projection import select_reaction_moves
+    from pairzyme.docking.aam_projection import select_reaction_moves
     rxn = "[CH3:1][N:2].[O:3]>>[N:2].[O:3][CH3:1]"
     sel = select_reaction_moves(mapped_rxn=rxn)
     assert sel.candidates == []
@@ -519,7 +519,7 @@ def test_is_intermolecular_transfer_detects_cross_fragment():
     """Two reactant fragments with different heavy multisets from any
     paired product fragment (e.g. methyl transfer SAM.SUB -> SAH.SUB+CH3)
     is a fragment-crossing event."""
-    from enzyrxpair.docking.aam_projection import _is_intermolecular_transfer
+    from pairzyme.docking.aam_projection import _is_intermolecular_transfer
     # 2 frags both sides; methyl moves from frag-1 to frag-2
     rxn = "[CH3:1][N:2].[O:3]>>[N:2].[O:3][CH3:1]"
     # Reactants: CN(C=1,N=1), O(O=1); Products: N(N=1), CO(C=1,O=1) -- the
@@ -531,7 +531,7 @@ def test_is_intermolecular_transfer_false_on_single_fragment_rxn():
     """A single-fragment intramolecular rxn (no per-frag pairing
     possible at all) -> False (the per-fragment leg short-circuits;
     distrust would be on different grounds than UNDEFINED-by-topology)."""
-    from enzyrxpair.docking.aam_projection import _is_intermolecular_transfer
+    from pairzyme.docking.aam_projection import _is_intermolecular_transfer
     intramol = "[CH3:1][CH2:2][CH2:3][CH2:4]>>[CH3:1][CH2:2][CH2:3][CH2:4]"
     assert _is_intermolecular_transfer(intramol) is False
     # Two-frag rxn where each pair keeps formula (no cross-frag transfer)
@@ -542,7 +542,7 @@ def test_is_intermolecular_transfer_false_on_single_fragment_rxn():
 def test_is_intermolecular_transfer_safe_on_malformed():
     """Malformed inputs (no '>>', unparseable, fewer than 2 frags) ->
     False (conservative; falls back to the existing diagnostic)."""
-    from enzyrxpair.docking.aam_projection import _is_intermolecular_transfer
+    from pairzyme.docking.aam_projection import _is_intermolecular_transfer
     assert _is_intermolecular_transfer("not a reaction") is False
     assert _is_intermolecular_transfer("xxx>>yyy") is False
     assert _is_intermolecular_transfer("[C:1]>>[C:1]") is False  # 1 frag
@@ -555,8 +555,8 @@ def test_distrust_diagnostic_includes_undefined_marker_for_transfer(monkeypatch)
     of an applicable check, not a positive verdict that backends
     disagreed. n_backends_consistent (numeric trust signal) is byte-
     identical so build-rp's >=2 gate behaves the same."""
-    from enzyrxpair.docking import aam_projection as P
-    from enzyrxpair.aam import auto_mapper as AM
+    from pairzyme.docking import aam_projection as P
+    from pairzyme.aam import auto_mapper as AM
     from rdkit import Chem
 
     class _FakeR:
@@ -599,7 +599,7 @@ def test_place_atom_anti_overshoot_guard_picks_safer_candidate():
     breaker, which is much less than 3 A = approach-to-breaker distance.
     Guard must reject the unsafe candidate."""
     import numpy as np
-    from enzyrxpair.docking.aam_projection import place_atom
+    from pairzyme.docking.aam_projection import place_atom
 
     center = np.array([0.0, 0.0, 0.0])
     nb = [np.array([0.0, -1.5, 0.0])]    # vacant cone -> +y
@@ -638,7 +638,7 @@ def test_place_atom_anti_overshoot_noop_when_safe():
     proj separations > R separations by measurement), which is why
     A-P2 cannot regress the anchors."""
     import numpy as np
-    from enzyrxpair.docking.aam_projection import place_atom
+    from pairzyme.docking.aam_projection import place_atom
 
     center = np.zeros(3)
     nb = [np.array([1.5, 0.0, 0.0])]
@@ -657,7 +657,7 @@ def test_centre_subrxn_two_frag_methyl_transfer():
     """A 2-frag methyl transfer with a spectator chain should shrink:
     the spectator atoms drop, but the donor + acceptor + migrating C
     stay in ONE coupled string ('.' boundary preserved)."""
-    from enzyrxpair.aam.centre_subrxn import reaction_centre_subrxn
+    from pairzyme.aam.centre_subrxn import reaction_centre_subrxn
     # Donor (Cys side chain stub) loses a methyl; acceptor (long chain)
     # gains it. The terminal CH3-CH2-CH2- on each side is a spectator.
     rxn = "CCCSC.OCC>>CCCS.OCCC"
@@ -676,7 +676,7 @@ def test_centre_subrxn_token_reduction_on_long_cofactor():
     """A reaction with a large spectator cofactor must shrink to a
     substantially shorter SMILES (the win RC3 / 512-token-cap was made
     for big-cofactor cases)."""
-    from enzyrxpair.aam.centre_subrxn import reaction_centre_subrxn
+    from pairzyme.aam.centre_subrxn import reaction_centre_subrxn
     # Long aliphatic donor + small acceptor; only the SC-CH3 / O-CH3
     # neighbourhood is reactive. radius=3 should drop the long chain.
     rxn = (
@@ -691,7 +691,7 @@ def test_centre_subrxn_token_reduction_on_long_cofactor():
 def test_centre_subrxn_malformed_returns_none():
     """Malformed inputs (no '>>', unparseable, single-fragment with no
     spectator to drop) return None safely."""
-    from enzyrxpair.aam.centre_subrxn import reaction_centre_subrxn
+    from pairzyme.aam.centre_subrxn import reaction_centre_subrxn
     assert reaction_centre_subrxn("not a reaction") is None
     assert reaction_centre_subrxn("xxx>>yyy") is None
 
@@ -700,7 +700,7 @@ def test_centre_subrxn_mass_balance_refusal():
     """If the kept neighbourhood's heavy-atom multisets don't balance
     (the compacted view would lie about atom conservation), refuse with
     None rather than emit a misleading mini-reaction."""
-    from enzyrxpair.aam.centre_subrxn import reaction_centre_subrxn
+    from pairzyme.aam.centre_subrxn import reaction_centre_subrxn
     # Reactant has extra C the product doesn't (deliberate non-balanced).
     rxn = "CCCCSC.O>>CCCS.OC"  # R loses 2 C's product gains 1 -> non-balanced
     out = reaction_centre_subrxn(rxn)
@@ -727,7 +727,7 @@ def test_propose_group_transfer_methyl_clean_transfer():
     """A clean 2-frag methyl transfer (donor loses connected {CH3},
     acceptor gains connected {CH3}, identical formula) must yield a
     deterministic mapping with the migrating C paired across sides."""
-    from enzyrxpair.aam.mcs_mapper import propose_group_transfer
+    from pairzyme.aam.mcs_mapper import propose_group_transfer
     rxn = "CCSC.OCC>>CCS.OCCC"
     out = propose_group_transfer(rxn)
     assert out is not None, "single-group transfer must propose"
@@ -745,7 +745,7 @@ def test_propose_group_transfer_refuses_intramolecular_cyclisation():
     """A 1-fragment intramolecular ring-closing reaction is NOT a
     single-group transfer -> must return None (no over-claim). This
     is the CqsB2-class invariant: it has no donor/acceptor frag pair."""
-    from enzyrxpair.aam.mcs_mapper import propose_group_transfer
+    from pairzyme.aam.mcs_mapper import propose_group_transfer
     # Linear hexane -> cyclohexane (toy intramolecular C-C closure)
     rxn = "CCCCCC>>C1CCCCC1"
     out = propose_group_transfer(rxn)
@@ -756,7 +756,7 @@ def test_propose_group_transfer_refuses_unequal_group_formula():
     """If the leaving group's heavy multiset != arriving group's, the
     invariant is violated -> return None. Guards against pairing two
     unrelated changes as one transfer."""
-    from enzyrxpair.aam.mcs_mapper import propose_group_transfer
+    from pairzyme.aam.mcs_mapper import propose_group_transfer
     # Donor loses ethyl, acceptor gains methyl -> formula mismatch.
     rxn = "CCCSC.O>>CCS.OC"
     out = propose_group_transfer(rxn)
@@ -767,7 +767,7 @@ def test_propose_group_transfer_refuses_mixed_donor_acceptor_frag():
     """If a single frag pair has BOTH unmapped-on-R AND unmapped-on-P
     atoms (= the same frag plays both donor and acceptor), this is a
     multi-centre rearrangement, not a single-group transfer -> None."""
-    from enzyrxpair.aam.mcs_mapper import propose_group_transfer
+    from pairzyme.aam.mcs_mapper import propose_group_transfer
     # A non-transfer rearrangement contained in a single fragment.
     rxn = "CCCCO>>CCC=O.C"  # C-C bond breaks + alcohol oxidises -> mixed
     out = propose_group_transfer(rxn)
@@ -776,7 +776,7 @@ def test_propose_group_transfer_refuses_mixed_donor_acceptor_frag():
 
 
 def test_propose_group_transfer_malformed_returns_none():
-    from enzyrxpair.aam.mcs_mapper import propose_group_transfer
+    from pairzyme.aam.mcs_mapper import propose_group_transfer
     assert propose_group_transfer("not a reaction") is None
     assert propose_group_transfer("xxx>>yyy") is None
 
@@ -788,7 +788,7 @@ def test_centre_subrxn_aromatic_ring_closure_keeps_smiles_parseable():
     SMILES from a benzene-containing reaction must be RDKit-parseable
     (round-trip check is now part of the function contract)."""
     from rdkit import Chem
-    from enzyrxpair.aam.centre_subrxn import reaction_centre_subrxn
+    from pairzyme.aam.centre_subrxn import reaction_centre_subrxn
     # Benzene attached to a thiomethyl that transfers to an alkoxide.
     rxn = "CSc1ccccc1.OCC>>Sc1ccccc1.OCCC"
     for r in [1, 2, 3]:
@@ -808,7 +808,7 @@ def test_project_curated_form_bond_rigid_translate(tmp_path):
     atom1 lands at distance `length` from atom2. Internal geometry of
     resname1 is preserved (minimum-perturbation Friedel-Crafts /
     Claisen coupling)."""
-    from enzyrxpair.docking.aam_projection import project_curated
+    from pairzyme.docking.aam_projection import project_curated
     pdb = tmp_path / "ref.pdb"
     pdb.write_text(
         "HETATM    1  C1  DNR X   1      10.000  10.000  10.000  1.00  0.00           C\n"
@@ -845,7 +845,7 @@ def test_project_curated_drop_byproduct_atoms(tmp_path):
     """drop_atoms removes HETATM lines for byproduct atoms (CO2 / thiol /
     H2O / PPi that leave the complex). The output PDB simply omits those
     lines -- no stranded floating atoms at non-bonded geometry."""
-    from enzyrxpair.docking.aam_projection import project_curated
+    from pairzyme.docking.aam_projection import project_curated
     pdb = tmp_path / "ref.pdb"
     pdb.write_text(
         "HETATM    1  C1  LIG X   1       0.000   0.000   0.000  1.00  0.00           C\n"
@@ -870,7 +870,7 @@ def test_project_curated_rename_atoms(tmp_path):
     """rename_atoms rewrites resname / atom_name fields for the listed
     atoms -- use to relabel a donor minus leaving group as the product
     residue (e.g. DMA atoms remaining after prenyl transfer -> PPI)."""
-    from enzyrxpair.docking.aam_projection import project_curated
+    from pairzyme.docking.aam_projection import project_curated
     pdb = tmp_path / "ref.pdb"
     pdb.write_text(
         "HETATM    1  C1  DMA X   1       0.000   0.000   0.000  1.00  0.00           C\n"
@@ -896,7 +896,7 @@ def test_project_curated_warn_missing_atom_does_not_raise(tmp_path):
     """A spec referencing a nonexistent atom warns + skips, doesn't
     raise -- the agent can iterate on a spec without losing the
     already-applied operations."""
-    from enzyrxpair.docking.aam_projection import project_curated
+    from pairzyme.docking.aam_projection import project_curated
     pdb = tmp_path / "ref.pdb"
     pdb.write_text(
         "HETATM    1  C1  LIG X   1       0.000   0.000   0.000  1.00  0.00           C\n"
@@ -921,7 +921,7 @@ def test_add_ligand_conect_cli_intra_residue(tmp_path):
     contract that proximity-only graph match is used (so docking-pose
     clashes don't make graph-isomorphism fail). Single-ligand test."""
     from click.testing import CliRunner
-    from enzyrxpair.cli import cli
+    from pairzyme.cli import cli
 
     pdb = tmp_path / "in.pdb"
     # Ethanol-shaped LIG: C-C-O. Distances within covalent.
@@ -953,7 +953,7 @@ def test_add_ligand_conect_cli_cross_bond(tmp_path):
     canonical use is "new bond from curated mechanism" (e.g.
     project-curated form_bonds output)."""
     from click.testing import CliRunner
-    from enzyrxpair.cli import cli
+    from pairzyme.cli import cli
 
     pdb = tmp_path / "in.pdb"
     # Two non-bonded "ligands" 5 A apart -- proximity heuristic gives 0
@@ -984,7 +984,7 @@ def test_add_ligand_conect_drops_existing_conect(tmp_path):
     not the input's previous state. Important for re-runs after
     project-curated edits the PDB."""
     from click.testing import CliRunner
-    from enzyrxpair.cli import cli
+    from pairzyme.cli import cli
 
     pdb = tmp_path / "in.pdb"
     pdb.write_text(

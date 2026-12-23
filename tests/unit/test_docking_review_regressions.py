@@ -7,8 +7,8 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from enzyrxpair.docking import bridge_smiles, coupled, meeko_prep, receptor_prep
-from enzyrxpair.docking.multipass_seed import MultipassSpec, run_multipass_seed_dock
+from pairzyme.docking import bridge_smiles, coupled, meeko_prep, receptor_prep
+from pairzyme.docking.multipass_seed import MultipassSpec, run_multipass_seed_dock
 
 
 @pytest.fixture
@@ -206,8 +206,8 @@ def test_split_keeps_native_double_bond_charge_and_stereochemistry(tmp_path, mon
         assert restored is not None
         Chem.AssignStereochemistryFrom3D(restored)
         assert Chem.MolToSmiles(restored) == Chem.MolToSmiles(Chem.RemoveHs(native))
-        from enzyrxpair.docking.merge import merge_receptor_and_top_pose
-        from enzyrxpair.handoff import prepare_handoff
+        from pairzyme.docking.merge import merge_receptor_and_top_pose
+        from pairzyme.handoff import prepare_handoff
         complex_pdb = path.with_suffix(".complex.pdb")
         merge_receptor_and_top_pose(receptor(tmp_path / "receptor.pdb"), path, complex_pdb, "LIG")
         handoff = prepare_handoff(complex_pdb, Chem.MolToSmiles(Chem.RemoveHs(native)),
@@ -357,7 +357,7 @@ def test_coupled_final_candidate_keeps_multipass_order(tmp_path, monkeypatch, mu
     MODEL 1; without multipass the default (clash, MCS, affinity) key picks
     MODEL 2, as before.
     """
-    from enzyrxpair.docking import multipass_seed
+    from pairzyme.docking import multipass_seed
 
     mock_receptor(monkeypatch)
     from dataclasses import replace

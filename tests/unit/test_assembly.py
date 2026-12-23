@@ -10,9 +10,9 @@ from click.testing import CliRunner
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from enzyrxpair.cli import cli
-from enzyrxpair.docking import assembly as asm
-from enzyrxpair.docking.assembly import AssemblySpec, parse_entry, run_assembly
+from pairzyme.cli import cli
+from pairzyme.docking import assembly as asm
+from pairzyme.docking.assembly import AssemblySpec, parse_entry, run_assembly
 
 # methyl transfer: trimethylsulfonium + phenolate -> dimethyl sulfide + anisole
 R = "[CH3:1][S+:2]([CH3:3])[CH3:4].[O-:5][c:6]1[cH:7][cH:8][cH:9][cH:10][cH:11]1"

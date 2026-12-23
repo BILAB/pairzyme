@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1250 450" width="1250" height="450" role="img" aria-label="PairZyme workflow: a reaction SMILES is atom-mapped to find the bonds that break and form; a receptor and pocket come from AF3 or Boltz or from an existing structure; the reactant R is docked into the pocket and the product P is placed from R through the mapped atoms; validation passes the R and P complexes as candidates for review, which md-flow takes for MD, or rejects them." font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#B2B2B2"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#70AD47"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#C03936"/>
+    </marker>
+  </defs>
+
+  <!-- background (explicit so the figure reads on GitHub dark mode) -->
+  <rect x="0" y="0" width="1250" height="450" rx="18" fill="#FFFFFF"/>
+
+  <!-- inputs -->
+  <rect x="20" y="50" width="180" height="76" rx="10" fill="#FFFFFF" stroke="#B2B2B2" stroke-width="1.5"/>
+  <text x="110" y="78" text-anchor="middle" font-size="15" font-weight="700" fill="#4D4D4D">Reaction SMILES</text>
+  <text x="110" y="102" text-anchor="middle" font-size="13" fill="#4D4D4D" font-family="Menlo, Consolas, monospace">CCO&gt;&gt;CC=O</text>
+
+  <rect x="20" y="262" width="180" height="116" rx="10" fill="#FFFFFF" stroke="#B2B2B2" stroke-width="1.5"/>
+  <text x="110" y="290" text-anchor="middle" font-size="15" font-weight="700" fill="#4D4D4D">Structure source</text>
+  <text x="110" y="314" text-anchor="middle" font-size="12" fill="#4D4D4D">protein sequence,</text>
+  <text x="110" y="332" text-anchor="middle" font-size="12" fill="#4D4D4D">crystal, homologue,</text>
+  <text x="110" y="350" text-anchor="middle" font-size="12" fill="#4D4D4D">or product-bound PDB</text>
+
+  <line x1="200" y1="88" x2="258" y2="88" stroke="#B2B2B2" stroke-width="2" marker-end="url(#arrow-gray)"/>
+  <line x1="200" y1="320" x2="258" y2="320" stroke="#B2B2B2" stroke-width="2" marker-end="url(#arrow-gray)"/>
+
+  <!-- 1 atom map -->
+  <rect x="260" y="36" width="220" height="112" rx="10" fill="#FFFFFF" stroke="#2E5B96" stroke-width="2"/>
+  <text x="276" y="63" font-size="15" font-weight="700" fill="#2E5B96">1  Atom map</text>
+  <text x="276" y="85" font-size="12" fill="#4D4D4D">which bonds break or form</text>
+  <rect x="276" y="96" width="78" height="22" rx="11" fill="#4747C1"/>
+  <text x="315" y="111" text-anchor="middle" font-size="12" font-weight="600" fill="#FFFFFF">rxnmapper</text>
+  <text x="362" y="111" font-size="12" fill="#4D4D4D">or SLAP, MCS, auto</text>
+  <text x="276" y="136" font-size="12" fill="#4D4D4D">example: C–O becomes C=O</text>
+
+  <!-- 2 receptor -->
+  <rect x="260" y="250" width="220" height="140" rx="10" fill="#FFFFFF" stroke="#2E5B96" stroke-width="2"/>
+  <text x="276" y="277" font-size="15" font-weight="700" fill="#2E5B96">2  Receptor + pocket</text>
+  <text x="276" y="303" font-size="12" fill="#4D4D4D">predict with</text>
+  <rect x="352" y="288" width="92" height="22" rx="11" fill="#4747C1"/>
+  <text x="398" y="303" text-anchor="middle" font-size="12" font-weight="600" fill="#FFFFFF">AF3 / Boltz</text>
+  <text x="276" y="331" font-size="12" fill="#4D4D4D">or curate an existing PDB</text>
+  <text x="276" y="353" font-size="12" fill="#4D4D4D">modes: af3, apo, analogue,</text>
+  <text x="276" y="371" font-size="12" fill="#4D4D4D">homologue, product</text>
+
+  <!-- arrows into the pair panel -->
+  <line x1="480" y1="92" x2="578" y2="92" stroke="#B2B2B2" stroke-width="2" marker-end="url(#arrow-gray)"/>
+  <text x="529" y="82" text-anchor="middle" font-size="12" fill="#4D4D4D">bond changes</text>
+  <line x1="480" y1="320" x2="578" y2="320" stroke="#B2B2B2" stroke-width="2" marker-end="url(#arrow-gray)"/>
+  <text x="529" y="310" text-anchor="middle" font-size="12" fill="#4D4D4D">pocket</text>
+
+  <!-- 3 R/P pair panel -->
+  <rect x="580" y="28" width="380" height="330" rx="12" fill="#F3F6FB" stroke="#2E5B96" stroke-width="2"/>
+  <text x="770" y="56" text-anchor="middle" font-size="15" font-weight="700" fill="#2E5B96">3  Build the R/P pair</text>
+  <text x="770" y="76" text-anchor="middle" font-size="12" fill="#4D4D4D">same pocket, same atom numbering</text>
+
+  <!-- R sub-panel -->
+  <rect x="594" y="90" width="150" height="210" rx="10" fill="#FFFFFF" stroke="#B2B2B2" stroke-width="1.2"/>
+  <text x="669" y="114" text-anchor="middle" font-size="14" font-weight="700" fill="#4D4D4D">R docked</text>
+  <text x="669" y="132" text-anchor="middle" font-size="12" fill="#4D4D4D">gnina, multi-seed</text>
+  <path d="M 614 160 L 614 250 Q 614 282 646 282 L 692 282 Q 724 282 724 250 L 724 160" fill="none" stroke="#2E5B96" stroke-width="4" stroke-linecap="round"/>
+  <!-- ethanol: C1 - C2 - O3 -->
+  <line x1="642" y1="236" x2="669" y2="214" stroke="#4D4D4D" stroke-width="2.5"/>
+  <line x1="669" y1="214" x2="696" y2="236" stroke="#2E5B96" stroke-width="2.5"/>
+  <circle cx="642" cy="236" r="12" fill="#FFFFFF" stroke="#4D4D4D" stroke-width="1.5"/>
+  <circle cx="669" cy="214" r="12" fill="#FFFFFF" stroke="#4D4D4D" stroke-width="1.5"/>
+  <circle cx="696" cy="236" r="12" fill="#FFFFFF" stroke="#2E5B96" stroke-width="2"/>
+  <text x="642" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="#4D4D4D">C</text>
+  <text x="669" y="218" text-anchor="middle" font-size="12" font-weight="700" fill="#4D4D4D">C</text>
+  <text x="696" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="#2E5B96">O</text>
+  <text x="642" y="266" text-anchor="middle" font-size="12" fill="#4747C1">1</text>
+  <text x="669" y="196" text-anchor="middle" font-size="12" fill="#4747C1">2</text>
+  <text x="696" y="266" text-anchor="middle" font-size="12" fill="#4747C1">3</text>
+
+  <!-- mapped-atom arrow R -> P -->
+  <text x="770" y="186" text-anchor="middle" font-size="12" fill="#4D4D4D">mapped</text>
+  <text x="770" y="200" text-anchor="middle" font-size="12" fill="#4D4D4D">atoms</text>
+  <line x1="746" y1="214" x2="792" y2="214" stroke="#B2B2B2" stroke-width="2" marker-end="url(#arrow-gray)"/>
+
+  <!-- P sub-panel -->
+  <rect x="796" y="90" width="150" height="210" rx="10" fill="#FFFFFF" stroke="#B2B2B2" stroke-width="1.2"/>
+  <text x="871" y="114" text-anchor="middle" font-size="14" font-weight="700" fill="#4D4D4D">P placed from R</text>
+  <text x="871" y="132" text-anchor="middle" font-size="12" fill="#4D4D4D">rigid fit on mapped atoms</text>
+  <path d="M 816 160 L 816 250 Q 816 282 848 282 L 894 282 Q 926 282 926 250 L 926 160" fill="none" stroke="#2E5B96" stroke-width="4" stroke-linecap="round"/>
+  <!-- acetaldehyde: C1 - C2 = O3 -->
+  <line x1="844" y1="236" x2="871" y2="214" stroke="#4D4D4D" stroke-width="2.5"/>
+  <line x1="871" y1="214" x2="898" y2="236" stroke="#2E5B96" stroke-width="2.5" transform="translate(-3,3)"/>
+  <line x1="871" y1="214" x2="898" y2="236" stroke="#2E5B96" stroke-width="2.5" transform="translate(3,-3)"/>
+  <circle cx="844" cy="236" r="12" fill="#FFFFFF" stroke="#4D4D4D" stroke-width="1.5"/>
+  <circle cx="871" cy="214" r="12" fill="#FFFFFF" stroke="#4D4D4D" stroke-width="1.5"/>
+  <circle cx="898" cy="236" r="12" fill="#FFFFFF" stroke="#2E5B96" stroke-width="2"/>
+  <text x="844" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="#4D4D4D">C</text>
+  <text x="871" y="218" text-anchor="middle" font-size="12" font-weight="700" fill="#4D4D4D">C</text>
+  <text x="898" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="#2E5B96">O</text>
+  <text x="844" y="266" text-anchor="middle" font-size="12" fill="#4747C1">1</text>
+  <text x="871" y="196" text-anchor="middle" font-size="12" fill="#4747C1">2</text>
+  <text x="898" y="266" text-anchor="middle" font-size="12" fill="#4747C1">3</text>
+
+  <text x="770" y="328" text-anchor="middle" font-size="12" fill="#4D4D4D">P is scored with gnina --score_only, not re-docked</text>
+
+  <!-- pair -> validation -->
+  <line x1="960" y1="100" x2="1028" y2="100" stroke="#B2B2B2" stroke-width="2" marker-end="url(#arrow-gray)"/>
+  <text x="994" y="90" text-anchor="middle" font-size="12" fill="#4D4D4D">R, P</text>
+
+  <!-- 4 validate -->
+  <rect x="1030" y="36" width="200" height="124" rx="10" fill="#FFFFFF" stroke="#2E5B96" stroke-width="2"/>
+  <text x="1046" y="63" font-size="15" font-weight="700" fill="#2E5B96">4  Validate</text>
+  <text x="1046" y="86" font-size="12" fill="#4D4D4D">ligand vs SMILES</text>
+  <text x="1046" y="104" font-size="12" fill="#4D4D4D">(CONECT bond orders)</text>
+  <text x="1046" y="124" font-size="12" fill="#4D4D4D">clashes ≤ 2.0 Å</text>
+  <text x="1046" y="144" font-size="12" fill="#4D4D4D">NAC distance: reported only</text>
+
+  <!-- pass -->
+  <line x1="1130" y1="160" x2="1130" y2="206" stroke="#70AD47" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+  <text x="1140" y="188" font-size="12" font-weight="600" fill="#70AD47">pass</text>
+
+  <!-- 5 handoff -->
+  <rect x="1030" y="208" width="200" height="96" rx="10" fill="#F1F8EC" stroke="#70AD47" stroke-width="2"/>
+  <text x="1046" y="234" font-size="15" font-weight="700" fill="#4D4D4D">5  Handoff</text>
+  <text x="1046" y="255" font-size="12" fill="#4D4D4D">reviewed R/P complex</text>
+  <text x="1046" y="274" font-size="12" font-weight="700" fill="#4E8A2C">candidate_for_review</text>
+  <text x="1046" y="293" font-size="12" fill="#4D4D4D">candidate.pdb, handoff.json</text>
+
+  <!-- handoff -> md-flow -->
+  <line x1="1130" y1="304" x2="1130" y2="356" stroke="#B2B2B2" stroke-width="2" marker-end="url(#arrow-gray)"/>
+  <text x="1140" y="334" font-size="12" fill="#4D4D4D">next step</text>
+
+  <!-- md-flow -->
+  <rect x="1030" y="358" width="200" height="66" rx="10" fill="#FFFFFF" stroke="#B2B2B2" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1130" y="385" text-anchor="middle" font-size="15" font-weight="700" fill="#4D4D4D">md-flow</text>
+  <text x="1130" y="406" text-anchor="middle" font-size="12" fill="#4D4D4D">runs MD (separate tool)</text>
+
+  <!-- fail path -->
+  <polyline points="1030,140 996,140 996,392 962,392" fill="none" stroke="#C03936" stroke-width="2.5" marker-end="url(#arrow-red)"/>
+  <text x="990" y="270" text-anchor="end" font-size="12" font-weight="600" fill="#C03936">fail</text>
+
+  <!-- rejected -->
+  <rect x="760" y="368" width="200" height="56" rx="10" fill="#FBEDED" stroke="#C03936" stroke-width="2"/>
+  <text x="860" y="391" text-anchor="middle" font-size="14" font-weight="700" fill="#C03936">rejected</text>
+  <text x="860" y="410" text-anchor="middle" font-size="12" fill="#4D4D4D">kept with reasons, exit code 1</text>
+</svg>

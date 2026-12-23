@@ -1,6 +1,6 @@
 # Receptor Source Modes
 
-`enzyrxpair curate` turns any receptor PDB into `receptor.pdb` and `pocket.json`. Every mode gives the same output, so the later stages do not depend on the starting point.
+`pairzyme curate` turns any receptor PDB into `receptor.pdb` and `pocket.json`. Every mode gives the same output, so the later stages do not depend on the starting point.
 
 | Mode | Input | Ligand action | Pocket source |
 |---|---|---|---|
@@ -20,7 +20,7 @@ Curation keeps the protein, the residues on the keep list and, with `--keep-wate
 
 ```bash
 # Curate + verify atom order in one shot
-enzyrxpair curate \
+pairzyme curate \
     --pdb existing_complex.pdb --mode product --ligand GPP \
     --verify-smiles 'CC(C)=CCCC(C)=CCOP(=O)(O)OP(=O)(O)O' \
     --out receptors/my_complex/

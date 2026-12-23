@@ -6,11 +6,11 @@ ensemble mapper (even unanimous, conf 0.957) additionally fabricates a
 C-methyl 1,2-shift because GPP is poly-methyl. ``reconcile_moves_with_oracle``
 must keep only the true move and drop the artefact.
 
-Gated on ``ENZYRXPAIR_QMMM_DIR`` and the per-state SDFs (``ENZYRXPAIR_LIG_DIR``)
+Gated on ``PAIRZYME_QMMM_DIR`` and the per-state SDFs (``PAIRZYME_LIG_DIR``)
 so no personal working-dir path is baked into the repo.
 
-    ENZYRXPAIR_QMMM_DIR=/.../EnzyRxPair/QMMM \\
-    ENZYRXPAIR_LIG_DIR=/path/to/ligands \\
+    PAIRZYME_QMMM_DIR=/.../PairZyme/QMMM \\
+    PAIRZYME_LIG_DIR=/path/to/ligands \\
         pytest -q tests/integration -m integration -k reconcile
 """
 
@@ -23,14 +23,14 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-_QMMM = os.environ.get("ENZYRXPAIR_QMMM_DIR")
-_LIG = os.environ.get("ENZYRXPAIR_LIG_DIR")
+_QMMM = os.environ.get("PAIRZYME_QMMM_DIR")
+_LIG = os.environ.get("PAIRZYME_LIG_DIR")
 
 
 @pytest.fixture(scope="module")
 def bezA_inputs():
     if not (_QMMM and _LIG):
-        pytest.skip("ENZYRXPAIR_QMMM_DIR / ENZYRXPAIR_LIG_DIR not set")
+        pytest.skip("PAIRZYME_QMMM_DIR / PAIRZYME_LIG_DIR not set")
     from rdkit import Chem
 
     lig = Path(_LIG)
@@ -46,8 +46,8 @@ def bezA_inputs():
 
 
 def test_reconcile_drops_mapper_artefact(bezA_inputs):
-    from enzyrxpair.aam.auto_mapper import map_reaction_auto
-    from enzyrxpair.docking.aam_projection import (
+    from pairzyme.aam.auto_mapper import map_reaction_auto
+    from pairzyme.docking.aam_projection import (
         derive_atom_moves,
         full_reaction_smiles_from_sdfs,
         reconcile_moves_with_oracle,

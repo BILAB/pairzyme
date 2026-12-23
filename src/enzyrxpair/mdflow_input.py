@@ -12,6 +12,9 @@ coordinating waters) copied from a cited structure. It writes:
   restraints.request.json restraint atoms with their coordinates in complex_md.pdb
   mdflow_input.json       charges, stereo check, placement report, hashes, next steps
 
+Every residue of the complex must be a component or listed under ``omit``;
+disulfides are carried over as SSBOND records.
+
 md-flow numbers residues of its tleap topology sequentially and places ions
 before solvent, so a water's residue number is known only after ``mdflow run
 --to prepare``. ``resolve_restraints`` therefore matches every requested atom
@@ -81,9 +84,9 @@ def _resseq(field: str) -> int:
         return -1  # hybrid-36 or other non-decimal numbering; residues are then told apart by reskey
 
 
-def read_pdb(path: Path) -> list[Atom]:
+def read_pdb(path: Path, *, text: str | None = None) -> list[Atom]:
     atoms: list[Atom] = []
-    for line in Path(path).read_text().splitlines():
+    for line in (Path(path).read_text() if text is None else text).splitlines():
         if not line.startswith(("ATOM", "HETATM")):
             continue
         atoms.append(Atom(
@@ -169,7 +172,7 @@ def _build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, r
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
-    heavy = [a for a in atoms if not a.is_h and a.altloc in ("", "A")]
+    heavy = [a for a in atoms if not a.is_h]
     if not heavy:
         raise ValueError(f"component {resname}: no heavy atoms selected")
     names = [a.name for a in heavy]
@@ -426,6 +429,83 @@ def _fix_prepi_charge(prep: Path, charge: int) -> float:
     return residual
 
 
+# --------------------------------------------------------------------------- inventory
+
+
+def _sel_text(atom: Atom) -> str:
+    return f"{atom.resname} {atom.chain or '-'}:{atom.resseq}{atom.icode}"
+
+
+def _disulfides(text: str, protein: list[Atom]) -> list[tuple[Atom, Atom]]:
+    """Cys pairs to bond: SSBOND records of the complex whose residues are both kept.
+
+    Two sulfurs at bonding distance without a record would reach tleap as two
+    reduced cysteines, so they stop the build.
+    """
+    from .receptor.curator import _ssbond_residues
+
+    sulfur = {(a.chain, f"{a.resseq}{a.icode}"): a for a in protein
+              if a.name == "SG" and a.resname in {"CYS", "CYX"}}
+    pairs = []
+    for line in text.splitlines():
+        if line.startswith("SSBOND"):
+            ends = _ssbond_residues(line)
+            if ends is None:
+                raise ValueError(f"SSBOND record does not join two Cys: {line.strip()}")
+            found = [sulfur.get((c.strip(), r)) for c, r in ends]
+            if all(found):
+                pairs.append((found[0], found[1]))
+            elif any(found):
+                raise ValueError(f"only one Cys of a disulfide is in protein.chains: {line.strip()}")
+    declared = {frozenset(id(a) for a in p) for p in pairs}
+    atoms = list(sulfur.values())
+    for i, a in enumerate(atoms):
+        for b in atoms[i + 1:]:
+            if frozenset((id(a), id(b))) not in declared and np.linalg.norm(a.xyz - b.xyz) < 2.5:
+                raise ValueError(f"{_sel_text(a)} and {_sel_text(b)} SG are at bonding distance without "
+                                 "an SSBOND record; add the record or separate them")
+    return pairs
+
+
+def _ssbond_line(k: int, a: Atom, b: Atom) -> str:
+    return (f"SSBOND {k:3d} CYS {a.chain or ' '} {a.resseq:4d}{a.icode or ' '}   "
+            f"CYS {b.chain or ' '} {b.resseq:4d}{b.icode or ' '}\n")
+
+
+def _check_inventory(atoms: list[Atom], chains: list[str], used: set, spec: dict) -> dict:
+    """Every residue of the complex is a component, listed under ``omit``, or an omitted chain."""
+    from .validation.qmmm_oracle import STANDARD_AMINO_ACIDS
+
+    omit = [dict(s) for s in spec.get("omit") or []]
+    omitted: set[str] = set()
+    left: dict = {}
+    other_chains: set[str] = set()
+    hits = [0] * len(omit)
+    for a in atoms:
+        key = (a.chain, a.resseq, a.icode, a.resname)
+        if key in used:
+            continue
+        if a.record == "ATOM" and a.resname in STANDARD_AMINO_ACIDS and a.chain not in chains:
+            other_chains.add(a.chain)
+            continue
+        matched = [i for i, sel in enumerate(omit) if _select([a], sel)]
+        for i in matched:
+            hits[i] += 1
+        if matched:
+            omitted.add(_sel_text(a))
+        else:
+            left[key] = a
+    if left:
+        names = sorted({_sel_text(a) for a in left.values()})
+        shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+        raise ValueError(f"residues of the complex are neither in components nor in omit: {shown}. "
+                         "List each one, so that nothing is lost without notice")
+    unused = [omit[i] for i, n in enumerate(hits) if not n]
+    if unused:
+        raise ValueError(f"omit entries match nothing: {unused}")
+    return {"omitted_residues": sorted(omitted), "omitted_protein_chains": sorted(other_chains)}
+
+
 # --------------------------------------------------------------------------- main build
 
 
@@ -465,22 +545,28 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     spec = yaml.safe_load(spec_path.read_text())
     base = spec_path.parent
     complex_path = (base / spec["complex"]).resolve()
-    atoms = read_pdb(complex_path)
+    from .receptor.curator import _resolve_altlocs
+
+    text, altlocs = _resolve_altlocs(complex_path.read_text())
+    atoms = read_pdb(complex_path, text=text)
     chains = [str(c) for c in spec.get("protein", {}).get("chains", [])]
     if not chains:
         raise ValueError("protein.chains is required")
     protein = [a for a in atoms if a.record == "ATOM" and a.chain in chains
-               and not a.is_h and a.altloc in ("", "A")]
+               and not a.is_h]
     if not protein:
         raise ValueError(f"no protein atoms in chains {chains}")
+    disulfides = _disulfides(text, protein)
     protonation = apply_protonation(protein, spec.get("protein", {}).get("protonation") or {})
-    out_dir.mkdir(parents=True)
+    used = {(a.chain, a.resseq, a.icode, a.resname) for a in protein}
+    out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "components").mkdir()
     out_atoms: list[Atom] = list(protein)
     blocks: list[list[Atom]] = [list(protein)]
     comps = []
     comp_mols: dict = {}
-    for entry in spec.get("components", []):
+    by_resname: dict[str, dict] = {}
+    for entry in spec.get("components") or []:
         sel = entry["from"]
         res_atoms = [a for a in _select(atoms, sel) if a.record in ("ATOM", "HETATM")]
         keys = {(a.chain, a.resseq, a.resname) for a in res_atoms}
@@ -492,15 +578,35 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         chain = str(entry.get("chain") or res_atoms[0].chain)
         resseq = int(entry.get("resseq", res_atoms[0].resseq))
         c_atoms, bonds, charge, stereo, molh = _build_component(res_atoms, entry["smiles"], resname, chain, resseq)
+        source = {(a.chain, a.resseq, a.icode, a.resname) for a in res_atoms}
+        if source & used:
+            raise ValueError(f"component selection {sel} repeats a residue that is already in use")
+        used |= source
+        if (chain, resseq) in comp_mols:
+            raise ValueError(f"two components are written as {chain}:{resseq}; give one another chain or resseq")
         comp_mols[(chain, resseq)] = (molh, c_atoms)
         if "charge" in entry and int(entry["charge"]) != charge:
             raise ValueError(f"component {resname}: SMILES charge {charge}, spec charge {entry['charge']}")
-        comp_pdb = out_dir / "components" / f"{resname}.pdb"
+        # one residue name is one residue template in tleap: copies must be the same molecule
+        same = by_resname.get(resname)
+        signature = (charge, sorted((a.name, a.element.upper()) for a in c_atoms),
+                     sorted(tuple(sorted((c_atoms[i].name, c_atoms[j].name))) for i, j in bonds))
+        if same is not None and same["signature"] != signature:
+            raise ValueError(f"components {same['chain']}:{same['resseq']} and {chain}:{resseq} share the "
+                             f"residue name {resname} but differ in charge, atoms or bonds; rename one")
+        stem = resname if same is None else f"{resname}_{chain}{resseq}"
+        comp_pdb = out_dir / "components" / f"{stem}.pdb"
         write_component_pdb(comp_pdb, c_atoms, bonds)
         rec = {"resname": resname, "chain": chain, "resseq": resseq, "from": sel, "smiles": entry["smiles"],
                "net_charge": charge, "n_atoms": len(c_atoms), "n_h_added": sum(a.is_h for a in c_atoms),
                "stereo": stereo, "stereo_ok": all(s["ok"] for s in stereo), "pdb": f"components/{comp_pdb.name}"}
-        if parameterize_components:
+        if same is not None:
+            if same["record"].get("parameters"):
+                rec["parameters"] = {**same["record"]["parameters"], "shared_with": same["record"]["pdb"]}
+        elif len(c_atoms) == 1:
+            # monatomic ion: the residue and its parameters come with the md-flow force field
+            rec["parameters"] = {"force_field_ion": True}
+        elif parameterize_components:
             rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin,
                                              str(entry.get("charge_method", "abcg2")))
         elif entry.get("prep") and entry.get("frcmod"):
@@ -509,9 +615,12 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                 shutil.copyfile(src, out_dir / "components" / src.name)
             rec["parameters"] = {"prep": Path(entry["prep"]).name, "frcmod": Path(entry["frcmod"]).name,
                                  "supplied": True}
+        by_resname.setdefault(resname, {"signature": signature, "chain": chain, "resseq": resseq,
+                                        "record": rec})
         comps.append(rec)
         out_atoms += c_atoms
         blocks.append(c_atoms)
+    inventory = _check_inventory(atoms, chains, used, spec)
     placement = None
     if spec.get("placed"):
         placed, placement = place_atoms(spec["placed"], base, atoms, out_atoms)
@@ -525,7 +634,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             serial += 1
             lines.append(pdb_line(serial, a))
         lines.append("TER\n")
-    (out_dir / "complex_md.pdb").write_text("".join(lines) + "END\n")
+    ssbond = "".join(_ssbond_line(k, a, b) for k, (a, b) in enumerate(disulfides, start=1))
+    (out_dir / "complex_md.pdb").write_text(ssbond + "".join(lines) + "END\n")
     stereo_bad = [c["resname"] for c in comps if not c["stereo_ok"]]
     # restraints request
     restraints = spec.get("restraints") or []
@@ -548,8 +658,9 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     (out_dir / "restraints.request.json").write_text(json.dumps(req, indent=2) + "\n")
     # system.yaml skeleton
     cfg: dict = {"replicas": 1, "input": {"pdb": "complex_md.pdb"}}
-    preps = [f"components/{c['parameters']['prep']}" for c in comps if c.get("parameters")]
-    frcmods = [f"components/{c['parameters']['frcmod']}" for c in comps if c.get("parameters")]
+    own = [c["parameters"] for c in comps if "prep" in (c.get("parameters") or {})]
+    preps = list(dict.fromkeys(f"components/{p['prep']}" for p in own))
+    frcmods = list(dict.fromkeys(f"components/{p['frcmod']}" for p in own))
     if preps:
         cfg["forcefield"] = {"custom_prep": preps, "custom_frcmod": frcmods}
     if req and not spec.get("restrained_production", False):
@@ -561,7 +672,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
               + ("# Restraints are added by `enzyrxpair mdflow-restraints` after `mdflow run --to prepare`.\n"
                  if req else ""))
     (out_dir / "system.yaml").write_text(header + yaml.safe_dump(cfg, sort_keys=False))
-    missing_params = [c["resname"] for c in comps if not c.get("parameters")]
+    missing_params = sorted({c["resname"] for c in comps if not c.get("parameters")})
     steps = []
     if missing_params:
         steps.append(f"supply prep/frcmod for {missing_params} (or rerun with --parameterize) and list them "
@@ -575,7 +686,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     manifest = {
         "schema_version": 1, "spec": str(spec_path.resolve()), "complex": str(complex_path),
         "complex_sha256": _sha(complex_path), "protein_chains": chains,
-        "protein_heavy_atoms": len(protein), "protonation": protonation, "components": comps, "placement": placement,
+        "protein_heavy_atoms": len(protein), "protonation": protonation,
+        "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],
+        "altloc_residues_resolved": altlocs, **inventory,
+        "components": comps, "placement": placement,
         "restraints": len(req), "net_charge_ligands": sum(c["net_charge"] for c in comps),
         "status": "stereo_mismatch" if stereo_bad else "ready_for_mdflow_prepare",
         "review": ["chemical state of each component", "placed atoms against their citation",

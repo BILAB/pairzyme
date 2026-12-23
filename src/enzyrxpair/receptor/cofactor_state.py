@@ -309,6 +309,8 @@ def _place_new_atoms(m: ResidueMapping, n_confs: int, seed: int):
     Chem, rdBase, AllChem, _, _, rdMolAlign = _rdkit()
     from rdkit.Geometry import Point3D
 
+    if len(m.pairs) == m.target.GetNumAtoms():
+        return 0.0, {}, []  # every heavy atom keeps its crystal position
     molh = Chem.AddHs(m.target)
     cmap = {t: Point3D(*map(float, m.atoms[c].coord)) for c, t in m.pairs.items()}
     # Plain distance geometry: ETKDG torsion terms fight a large coordinate map
@@ -346,7 +348,10 @@ def _place_new_atoms(m: ResidueMapping, n_confs: int, seed: int):
     else:
         for t in cmap:
             ff.AddFixedPoint(t)
-        ff.Minimize(maxIts=2000)
+        try:
+            ff.Minimize(maxIts=2000)
+        except RuntimeError as exc:  # RDKit line-search failure
+            warn.append(f"added atoms not relaxed: {str(exc).strip().splitlines()[0]}")
     new = {t: np.array(conf.GetAtomPosition(t)) for t in range(m.target.GetNumAtoms())
            if t not in cmap}
     return float(rmsd), new, warn

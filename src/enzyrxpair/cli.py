@@ -21,6 +21,7 @@ Current surface (6 verbs, fully flat — no sub-sub-cmds):
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import click
@@ -1361,6 +1362,13 @@ def curate(
         "ligand_resname": res.ligand_resname,
         "source_mode": res.source_mode,
     }
+    pocket = json.loads((Path(out_dir) / "pocket.json").read_text())
+    for key in ("other_residues_removed", "altloc_residues_resolved"):
+        payload[key] = pocket[key]
+    if pocket["other_residues_removed"]:
+        click.echo("curate: removed residues not on the keep list: "
+                   + ", ".join(f"{k} ({v} atoms)" for k, v in pocket["other_residues_removed"].items())
+                   + "; pass --keep-resname to keep one", err=True)
     if verify_smiles:
         from .aam.atom_order import verify_ligand_atom_order
 
@@ -1743,7 +1751,7 @@ def run(
         rewritten_yaml.write_text(_yaml.safe_dump(d, sort_keys=False))
 
         cmd = [
-            "enzyrxpair", "build",
+            sys.executable, "-m", "enzyrxpair.cli", "build",
             "--config", str(rewritten_yaml),
             "--out", str(build_dir),
             "--reactive-dock", reactive_dock,
@@ -2628,201 +2636,49 @@ def project_curated_cli(r_pdb: Path, spec: Path, out_pdb: Path,
 
 @cli.command("add-ligand-conect")
 @click.option("--pdb-in", "pdb_in", type=click.Path(exists=True, path_type=Path),
-              required=True, help="input PDB (any existing CONECT records are dropped)")
+              required=True, help="input PDB; CONECT records of other residues are kept")
 @click.option("--pdb-out", "pdb_out", type=click.Path(path_type=Path),
-              required=True, help="output PDB with injected CONECT records")
+              required=True, help="output PDB with the CONECT records and formal charges")
 @click.option("--residue", "residues", multiple=True,
-              help='ligand residue spec, "RESNAME:SMILES". Bonds and bond '
-                   'orders come from the SMILES graph matched onto the PDB '
-                   'atoms, so close non-bonded pairs (e.g. P-P in a '
-                   'diphosphate) are not bonded. If the SMILES cannot be '
-                   'matched, a NOTE is printed and bonds fall back to the '
-                   'covalent-radius heuristic (single bonds). Pass multiple '
-                   'times for multi-ligand systems.')
+              help='ligand residue, "RESNAME:SMILES". Every residue of that name gets the '
+                   'bonds, bond orders and formal charges of the SMILES, matched onto its '
+                   'atoms, so close non-bonded pairs (e.g. P-P in a diphosphate) are not '
+                   'bonded. Repeat for several ligands.')
 @click.option("--cross-bond", "cross_bonds", multiple=True,
-              help='additional cross-residue CONECT pair, '
-                   '"RES1:ATOM1-RES2:ATOM2". Use for new bonds formed by a '
-                   'curated mechanism (e.g. donor-acceptor C-C bond in a '
-                   'group transfer). Pass multiple times.')
-@click.option("--bond-multiplier", type=float, default=1.30,
-              help="distance cutoff = (cov_radius_i + cov_radius_j) * this. "
-                   "Default 1.30 is generous enough to catch stretched bonds "
-                   "from imperfect docking pose but rejects clash artifacts.")
+              help='bond between residues, "RES1:ATOM1-RES2:ATOM2" or, when a residue name '
+                   'occurs more than once, "CHAIN:RESSEQ:ATOM1-CHAIN:RESSEQ:ATOM2". '
+                   'Repeat for several.')
+@click.option("--bond-multiplier", type=float, default=1.30, show_default=True,
+              help="distance cutoff = (cov_radius_i + cov_radius_j) * this, for candidate bonds")
+@click.option("--distance-bonds", is_flag=True,
+              help="if a SMILES does not match, write single bonds from distances instead of "
+                   "stopping (for display only: orders and charges are missing, and close "
+                   "contacts may be bonded)")
 def add_ligand_conect_cli(
     pdb_in: Path, pdb_out: Path,
     residues: tuple[str, ...], cross_bonds: tuple[str, ...],
-    bond_multiplier: float,
-):
-    """Inject CONECT records into a PDB for named ligand residues so PyMOL
-    / Chimera / VMD render bonds based on chemistry, not the proximity
-    guess.
+    bond_multiplier: float, distance_bonds: bool,
+) -> None:
+    """Write CONECT records and formal charges of ligand residues from their SMILES.
 
-    Strategy: intra-residue heavy-atom covalent-radius heuristic.
-    Docking poses with cross-residue clashes (gnina binding-pose
-    output) break SMILES-template graph isomorphism on the whole-mol
-    coords; the ligand's OWN internal geometry is still preserved
-    (gnina only optimises the binding pose, not internal bonds), so
-    intra-residue pairs within ``(r_i + r_j) * bond_multiplier`` are
-    accepted as real bonds. Cross-residue bonds are emitted ONLY for
-    explicit ``--cross-bond`` entries.
-
-    Without CONECT, PyMOL falls back to proximity-only inference and
-    draws spurious bonds at clash sites (e.g. Mg-prenyl-C 1.66 A
-    inside docking artifact, or PRN.C5-AO6.CAB 1.64 A after rigid-
-    translation projection).
+    Bonds between residues are written only for ``--cross-bond``. A SMILES that
+    does not match its residue stops the command.
 
     Example::
 
-        enzyrxpair add-ligand-conect \\
-          --pdb-in cqsB4_R.pdb --pdb-out cqsB4_R_conect.pdb \\
-          --residue 'AO6:CC1=C(C(=O)C(=O)c2c1[nH]c3ccccc23)CC(O)C' \\
-          --residue 'DMA:CC(=CCOP(=O)(O)OP(=O)(O)O)C' \\
-          --cross-bond 'PRN:C1-AO6:CAB'
-
-    See `enzyrxpair-reaction-mapping` skill Step 8b for context.
+        enzyrxpair add-ligand-conect --pdb-in complex.pdb --pdb-out out.pdb
+          --residue 'DMA:CC(C)=CCOP(=O)([O-])OP(=O)([O-])[O-]' --residue 'MG:[Mg+2]'
     """
-    # Cordero 2008 single-bond covalent radii (Angstrom), rounded.
-    cov_r = {
-        "H": 0.31, "C": 0.76, "N": 0.71, "O": 0.66, "S": 1.05,
-        "P": 1.07, "F": 0.57, "MG": 1.41, "CL": 1.02, "BR": 1.20,
-    }
-    import numpy as np
-    from rdkit import Chem
+    from .ligand_conect import add_ligand_conect
 
-    raw = pdb_in.read_text().splitlines()
-    raw_no_conect = [ln for ln in raw if not ln.startswith("CONECT")]
-
-    # Index atoms by residue.
-    by_resname: dict[str, list[dict]] = {}
-    with_h: dict[str, list[dict]] = {}
-    name_to_serial: dict[tuple[str, str], int] = {}
-    for ln in raw_no_conect:
-        if not ln.startswith(("ATOM", "HETATM")):
-            continue
-        try:
-            serial = int(ln[6:11])
-        except ValueError:
-            continue
-        name = ln[12:16].strip()
-        res = ln[17:20].strip()
-        elem = (ln[76:78].strip() or name[:1]).upper()
-        try:
-            xyz = np.array([
-                float(ln[30:38]), float(ln[38:46]), float(ln[46:54])
-            ])
-        except ValueError:
-            continue
-        with_h.setdefault(res, []).append({
-            "serial": serial, "name": name, "elem": elem, "xyz": xyz,
-        })
-        if elem == "H":
-            continue
-        by_resname.setdefault(res, []).append({
-            "serial": serial, "name": name, "elem": elem, "xyz": xyz,
-        })
-        name_to_serial[(res, name)] = serial
-
-    all_bonds: list[tuple[int, int]] = []
-    for spec in residues:
-        if ":" not in spec:
-            raise click.UsageError(
-                f"--residue must be 'RESNAME:SMILES', got {spec!r}"
-            )
-        resname, smi = spec.split(":", 1)
-        resname = resname.strip()
-        smi = smi.strip()
-        atoms = by_resname.get(resname, [])
-        if not atoms:
-            click.echo(f"  WARN: no atoms for residue {resname!r}", err=True)
-            continue
-        from .pose_select import BondAssignError, smiles_bonds
-        allat = with_h[resname]
-        try:
-            sb = smiles_bonds([a["elem"] for a in allat],
-                              np.array([a["xyz"] for a in allat]), smi,
-                              multiplier=bond_multiplier)
-        except BondAssignError as exc:
-            click.echo(f"  NOTE: {resname}: SMILES not matched ({exc}); "
-                       "using the covalent-radius heuristic.", err=True)
-        else:
-            for i, j, order in sb:
-                s1, s2 = allat[i]["serial"], allat[j]["serial"]
-                all_bonds.extend([(min(s1, s2), max(s1, s2))] * order)
-            click.echo(f"  {resname}: {len(sb)} bonds from SMILES")
-            continue
-        # SMILES heavy-count vs PDB heavy-count (best-effort NOTE).
-        smi_mol = Chem.MolFromSmiles(smi)
-        if smi_mol is not None:
-            n_smi = sum(
-                1 for a in smi_mol.GetAtoms() if a.GetSymbol() != "H"
-            )
-            if n_smi != len(atoms):
-                click.echo(
-                    f"  NOTE: {resname} SMILES heavy-atom count ({n_smi}) "
-                    f"!= PDB heavy-atom count ({len(atoms)}); "
-                    "continuing with covalent-radius heuristic.",
-                    err=True,
-                )
-        n_bonds = 0
-        for i in range(len(atoms)):
-            for j in range(i + 1, len(atoms)):
-                ri = cov_r.get(atoms[i]["elem"].upper())
-                rj = cov_r.get(atoms[j]["elem"].upper())
-                if ri is None or rj is None:
-                    continue
-                cutoff = (ri + rj) * bond_multiplier
-                d = float(np.linalg.norm(atoms[i]["xyz"] - atoms[j]["xyz"]))
-                if 0.4 < d < cutoff:
-                    s1 = atoms[i]["serial"]; s2 = atoms[j]["serial"]
-                    all_bonds.append((min(s1, s2), max(s1, s2)))
-                    n_bonds += 1
-        click.echo(f"  {resname}: {n_bonds} intra-residue CONECT")
-
-    n_cross = 0
-    for cb in cross_bonds:
-        # Format: "RES1:ATOM1-RES2:ATOM2"
-        try:
-            left, right = cb.split("-", 1)
-            r1, a1 = left.split(":", 1)
-            r2, a2 = right.split(":", 1)
-        except ValueError:
-            raise click.UsageError(
-                f"--cross-bond must be 'RES1:ATOM1-RES2:ATOM2', got {cb!r}"
-            )
-        s1 = name_to_serial.get((r1.strip(), a1.strip()))
-        s2 = name_to_serial.get((r2.strip(), a2.strip()))
-        if s1 is None or s2 is None:
-            click.echo(
-                f"  WARN: cross-bond {cb} atom missing in PDB", err=True,
-            )
-            continue
-        if (min(s1, s2), max(s1, s2)) not in all_bonds:
-            all_bonds.append((min(s1, s2), max(s1, s2)))
-        n_cross += 1
-    if n_cross:
-        click.echo(f"  cross-residue CONECT: {n_cross}")
-
-    # Bond order k is written as k repeated partners: SMILES bonds are listed
-    # k times, heuristic and cross bonds once (a cross bond that repeats a
-    # SMILES bond is not added again).
-    counts: dict[tuple[int, int], int] = {}
-    for b in all_bonds:
-        counts[b] = counts.get(b, 0) + 1
-    conect_lines = []
-    for (i, j) in sorted(counts):
-        conect_lines.append(f"CONECT{i:>5}" + f"{j:>5}" * counts[(i, j)])
-    all_bonds = sorted(counts)
-
-    # Insert CONECTs before the trailing END (or at EOF if no END).
-    end_idx = next(
-        (i for i, ln in enumerate(raw_no_conect) if ln.strip() == "END"),
-        len(raw_no_conect),
-    )
-    final = raw_no_conect[:end_idx] + conect_lines + raw_no_conect[end_idx:]
-    pdb_out.write_text("\n".join(final) + "\n")
-    click.echo(
-        f"add-ligand-conect: wrote {pdb_out} ({len(all_bonds)} CONECT)"
-    )
+    try:
+        report = add_ligand_conect(pdb_in, pdb_out, residues, cross_bonds,
+                                   bond_multiplier=bond_multiplier, distance_bonds=distance_bonds)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    for line in report["messages"]:
+        click.echo("  " + line)
+    click.echo(f"add-ligand-conect: wrote {pdb_out} ({report['n_bonds']} CONECT)")
 
 
 @cli.command("cofactor-state")
@@ -2942,8 +2798,6 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
           --receptor-atom SAM:CE --angle-atom SAM:SD \\
           --ligand-smarts '[CH1]=[CX3]([CH3])[CH3]' --resname GPP --out select
     """
-    import sys
-
     from .pose_select import choose, default_pose_files, keep, scan_poses, write_complex
 
     files = default_pose_files(docked)

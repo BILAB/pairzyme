@@ -72,33 +72,10 @@ def _auto_detect_ligand(structure, keep_static: list[str]) -> str | None:
     return max(bucket, key=bucket.get) if bucket else None
 
 
-def _connection_records(text: str) -> list[tuple[int, ...]]:
-    residues = {int(line[6:11]): line[17:27] for line in text.splitlines()
-                if line.startswith(('ATOM  ', 'HETATM'))}
-    records = []
-    for line in text.splitlines():
-        if not line.startswith('CONECT'):
-            continue
-        serials = tuple(int(line[i:i + 5]) for i in range(6, len(line), 5)
-                        if line[i:i + 5].strip())
-        if len(serials) < 2 or any(serial not in residues for serial in serials):
-            raise ValueError('Invalid CONECT atom references; resolve the source structure first')
-        if any(residues[serial] != residues[serials[0]] for serial in serials[1:]):
-            raise ValueError('Curation cannot preserve explicit inter-residue bonds; '
-                             'provide an independently prepared and bond-validated receptor. '
-                             'Do not delete connection records to bypass this check.')
-        records.append(serials)
-    return records
-
-
-def _with_connections(lines: list[str], records: list[tuple[int, ...]]) -> str:
-    serials = {int(line[6:11]) for line in lines}
-    connections = ['CONECT' + ''.join(f'{serial:5d}' for serial in record) + '\n'
-                   for record in records if all(serial in serials for serial in record)]
-    return ''.join(lines + connections) + 'END\n'
-
-
 _METAL_RES = {"MG", "ZN", "MN", "FE", "FE2", "CA", "CO", "CU", "NI", "K", "NA", "CD"}
+_BOND_ERROR = ('Curation cannot preserve explicit inter-residue bonds; '
+               'provide an independently prepared and bond-validated receptor. '
+               'Do not delete connection records to bypass this check.')
 
 
 def _is_metal_link(line: str) -> bool:
@@ -106,15 +83,138 @@ def _is_metal_link(line: str) -> bool:
     return line[17:20].strip().upper() in _METAL_RES or line[47:50].strip().upper() in _METAL_RES
 
 
+def _is_metal_atom(line: str) -> bool:
+    return line[17:20].strip().upper() in _METAL_RES or line[76:78].strip().upper() in _METAL_RES
+
+
+def _is_cys_sulfur(line: str) -> bool:
+    return line[17:20].strip() in {"CYS", "CYX"} and line[12:16].strip() == "SG"
+
+
+def _ssbond_residues(line: str) -> tuple[tuple[str, str], tuple[str, str]] | None:
+    """(chain, resseq+icode) of both cysteines, or None if the record is not Cys-Cys."""
+    if line[11:14].strip() not in {"CYS", "CYX"} or line[25:28].strip() not in {"CYS", "CYX"}:
+        return None
+    return (line[15:16], line[17:22].strip()), (line[29:30], line[31:36].strip())
+
+
+def _link_residues(line: str) -> tuple[tuple[str, str], tuple[str, str]]:
+    return (line[21:22], line[22:27].strip()), (line[51:52], line[52:57].strip())
+
+
+def _conect_serials(line: str) -> tuple[int, ...]:
+    line = line.rstrip()
+    return tuple(int(line[i:i + 5]) for i in range(6, len(line), 5) if line[i:i + 5].strip())
+
+
+def _connection_records(text: str) -> list[tuple[int, ...]]:
+    """CONECT records that curation can carry over.
+
+    Bonds inside a residue and Cys-Cys disulfides are kept. Metal coordination
+    is not a bond and is left to the LINK records. Any other bond between
+    residues stops the curation.
+    """
+    atoms = {int(line[6:11]): line for line in text.splitlines()
+             if line.startswith(('ATOM  ', 'HETATM'))}
+    records = []
+    for line in text.splitlines():
+        if not line.startswith('CONECT'):
+            continue
+        serials = _conect_serials(line)
+        if len(serials) < 2 or any(serial not in atoms for serial in serials):
+            raise ValueError('Invalid CONECT atom references; resolve the source structure first')
+        first = atoms[serials[0]]
+        partners = []
+        for serial in serials[1:]:
+            other = atoms[serial]
+            if other[17:27] == first[17:27] or (_is_cys_sulfur(first) and _is_cys_sulfur(other)):
+                partners.append(serial)
+            elif not (_is_metal_atom(first) or _is_metal_atom(other)):
+                raise ValueError(_BOND_ERROR)
+        if partners:
+            records.append((serials[0], *partners))
+    return records
+
+
+def _with_connections(lines: list[str], records: list[tuple[int, ...]],
+                      header: list[str] = ()) -> str:
+    """Atom lines plus the connection records whose atoms are all present."""
+    serials = {int(line[6:11]) for line in lines}
+    residues = {(line[21:22], line[22:27].strip()) for line in lines}
+    kept_header = []
+    for line in header:
+        ends = _ssbond_residues(line) if line.startswith('SSBOND') else _link_residues(line)
+        if ends and all(end in residues for end in ends):
+            kept_header.append(line.rstrip() + '\n')
+    connections = []
+    for record in records:
+        partners = [serial for serial in record[1:] if serial in serials]
+        if record[0] in serials and partners:
+            connections.append('CONECT' + ''.join(f'{s:5d}' for s in (record[0], *partners)) + '\n')
+    return ''.join(kept_header + lines + connections) + 'END\n'
+
+
+def _resolve_altlocs(text: str) -> tuple[str, list[str]]:
+    """Keep one alternate location per residue: the highest summed occupancy, first on ties.
+
+    Returns the text with the altLoc column cleared and the residues resolved.
+    """
+    occ: dict[str, dict[str, float]] = {}
+    for line in text.splitlines():
+        if line.startswith(('ATOM  ', 'HETATM')) and line[16:17].strip():
+            value = float(line[54:60]) if line[54:60].strip() else 0.0
+            by_alt = occ.setdefault(line[17:27], {})
+            by_alt[line[16]] = by_alt.get(line[16], 0.0) + value
+    if not occ:
+        return text, []
+    # microheterogeneity: two residue names at one position are alternatives too
+    best: dict[str, tuple[str, str]] = {}
+    for reskey, by_alt in occ.items():
+        for alt, value in by_alt.items():
+            old = best.get(reskey[3:])
+            if old is None or (-value, alt) < (-occ[old[0]][old[1]], old[1]):
+                best[reskey[3:]] = (reskey, alt)
+    out, dropped = [], set()
+    for line in text.splitlines():
+        if line.startswith(('ATOM  ', 'HETATM', 'ANISOU')) and line[16:17].strip():
+            if best.get(line[20:27]) != (line[17:27], line[16]):
+                if not line.startswith('ANISOU'):
+                    dropped.add(int(line[6:11]))
+                continue
+            line = line[:16] + ' ' + line[17:]
+        out.append(line)
+    final = []
+    for line in out:
+        if line.startswith('CONECT'):
+            serials = _conect_serials(line)
+            partners = [s for s in serials[1:] if s not in dropped]
+            if serials[0] in dropped or not partners:
+                continue
+            line = 'CONECT' + ''.join(f'{s:5d}' for s in (serials[0], *partners))
+        final.append(line)
+    return '\n'.join(final) + '\n', sorted(f"{k[0].strip()} ({k[1]})" for k in best.values())
+
+
 def _select_pdb(src: Path, dst: Path, chain: str | None, drop: set[str]) -> Path:
     """Write ``src`` restricted to ``chain`` and without residues in ``drop``.
 
-    A LINK record is kept only when both of its residues are kept.
+    Connection records (SSBOND, LINK, CONECT) are kept when the atoms they
+    join are kept.
     """
     kept: set[tuple[str, str, str]] = set()
+    serials: set[int] = set()
+    known: set[int] = set()
     out = []
     lines = src.read_text().splitlines()
+    present = {ln[17:20].strip().upper() for ln in lines if ln.startswith(("ATOM", "HETATM"))}
+    if chain and not any(ln.startswith(("ATOM", "HETATM")) and ln[21:22] == chain for ln in lines):
+        raise ValueError(f"no atoms on chain {chain!r} in {src}")
+    missing = sorted(drop - present)
+    if missing:
+        raise ValueError(f"residues to drop are not in {src}: {', '.join(missing)}")
     for ln in lines:
+        if ln.startswith(("ATOM", "HETATM")):
+            known.add(int(ln[6:11]))
         if ln.startswith(("ATOM", "HETATM", "ANISOU", "TER")):
             if ln.startswith("TER") and len(ln) < 22:
                 continue
@@ -124,9 +224,8 @@ def _select_pdb(src: Path, dst: Path, chain: str | None, drop: set[str]) -> Path
                 continue
             if ln.startswith(("ATOM", "HETATM")):
                 kept.add((ln[17:20].strip(), ln[21], ln[22:27].strip()))
-        elif ln.startswith("LINK"):
-            continue
-        elif ln.startswith(("SSBOND", "CONECT", "MODEL", "ENDMDL", "MASTER")):
+                serials.add(int(ln[6:11]))
+        elif ln.startswith(("LINK", "SSBOND", "CONECT", "MODEL", "ENDMDL", "MASTER", "END")):
             continue
         out.append(ln)
     links = [ln for ln in lines if ln.startswith("LINK")
@@ -134,7 +233,16 @@ def _select_pdb(src: Path, dst: Path, chain: str | None, drop: set[str]) -> Path
              and (ln[47:50].strip(), ln[51], ln[52:57].strip()) in kept]
     ssbonds = [ln for ln in lines if ln.startswith("SSBOND")
                and (not chain or (ln[15] == chain and ln[29] == chain))]
-    dst.write_text("\n".join(ssbonds + links + out) + "\n")
+    conect = []
+    for ln in lines:
+        if ln.startswith("CONECT"):
+            record = _conect_serials(ln)
+            if any(s not in known for s in record):
+                raise ValueError('Invalid CONECT atom references; resolve the source structure first')
+            partners = [s for s in record[1:] if s in serials]
+            if record[0] in serials and partners:
+                conect.append("CONECT" + "".join(f"{s:5d}" for s in (record[0], *partners)))
+    dst.write_text("\n".join(ssbonds + links + out + conect + ["END"]) + "\n")
     return dst
 
 
@@ -163,7 +271,11 @@ def curate_receptor(
     `chain` keeps only that chain; `drop_resnames` removes residues (e.g.
     crystallization additives) before anything else, together with their
     LINK records. LINK records to metal ions are coordination, not bonds, and
-    are accepted, as `metalc` is for mmCIF.
+    are accepted, as `metalc` is for mmCIF. Disulfides are kept; any other bond
+    between residues stops the curation. One alternate location is kept per
+    residue (highest occupancy). Residues that are neither protein, water,
+    ligand nor on the keep list are removed and counted in `pocket.json`
+    (`other_residues_removed`); a modified amino acid stops the curation.
     """
     in_pdb = Path(in_pdb)
     out_dir = Path(out_dir)
@@ -178,15 +290,13 @@ def curate_receptor(
 
         block = gemmi.cif.read_file(str(in_pdb)).sole_block()
         unsupported = [value for value in block.find_values('_struct_conn.conn_type_id')
-                       if value.lower() in {'disulf', 'covale'}]
+                       if value.lower() == 'covale']
     else:
         unsupported = [line[:6].strip() for line in in_pdb.read_text().splitlines()
-                       if line.startswith('SSBOND')
+                       if (line.startswith('SSBOND') and _ssbond_residues(line) is None)
                        or (line.startswith('LINK') and not _is_metal_link(line))]
     if unsupported:
-        raise ValueError('Curation cannot preserve explicit inter-residue bonds; '
-                         'provide an independently prepared and bond-validated receptor. '
-                         'Do not delete connection records to bypass this check.')
+        raise ValueError(_BOND_ERROR)
     out_dir.mkdir(parents=True, exist_ok=True)
     keep_static = list(keep_static or DEFAULT_KEEP_STATIC_ENTITIES)
 
@@ -217,8 +327,14 @@ def curate_receptor(
     # `validation.structure_io.read_as_pdb_text` helper.
     from ..validation.structure_io import read_as_pdb_text
 
-    text = read_as_pdb_text(in_pdb)
+    text, altlocs = _resolve_altlocs(read_as_pdb_text(in_pdb))
     connections = _connection_records(text)
+    header = [ln for ln in text.splitlines() if ln.startswith(("SSBOND", "LINK"))]
+    backbone: dict[str, set[str]] = {}
+    for line in text.splitlines():
+        if line.startswith(("ATOM", "HETATM")):
+            backbone.setdefault(line[17:27], set()).add(line[12:16].strip())
+    removed: dict[str, int] = {}
     for raw_line in text.splitlines():
         line = raw_line + "\n"
         if not (line.startswith("ATOM") or line.startswith("HETATM")):
@@ -250,11 +366,16 @@ def curate_receptor(
             if _is_static_entity(resname, keep_static):
                 static_kept.add(resname)
             continue
+        if {"N", "CA", "C"} <= backbone[line[17:27]]:
+            raise ValueError(
+                f"residue {line[17:27].strip()} is a modified amino acid that curation would "
+                "remove from the chain; pass --keep-resname to keep it or --drop-resname to remove it")
+        removed[resname] = removed.get(resname, 0) + 1
     if not kept_lines:
         raise ValueError(f"no atoms kept from {in_pdb}")
 
     receptor_pdb = out_dir / "receptor.pdb"
-    receptor_pdb.write_text(_with_connections(kept_lines, connections))
+    receptor_pdb.write_text(_with_connections(kept_lines, connections, header))
     stripped_pdb = out_dir / "stripped.pdb"
     if keep_ligand_in_receptor:
         # For `product` mode, also emit a ligand-stripped copy so caller can
@@ -262,7 +383,7 @@ def curate_receptor(
         stripped_lines = [
             ln for ln in kept_lines if ln[17:20].strip() not in ligand_resnames
         ]
-        stripped_pdb.write_text(_with_connections(stripped_lines, connections))
+        stripped_pdb.write_text(_with_connections(stripped_lines, connections, header))
     else:
         stripped_pdb.write_text(receptor_pdb.read_text())
 
@@ -299,6 +420,8 @@ def curate_receptor(
         "water_atoms_kept": water_atoms_kept,
         "water_atoms_dropped": water_atoms_dropped,
         "keep_waters": keep_waters,
+        "other_residues_removed": dict(sorted(removed.items())),
+        "altloc_residues_resolved": altlocs,
     }
     if ranking_score is not None:
         pocket_dict["ranking_score"] = float(ranking_score)

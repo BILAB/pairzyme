@@ -15,7 +15,7 @@ User-facing yaml schema (proposed):
 At run_coupled time, for each state, this helper:
 1. Reads co-crystal protein CA atoms + cofactor HETATM
 2. Reads the per-state receptor protein CA atoms
-3. Computes Kabsch alignment co-crystal→receptor on CA backbone
+3. Superposes the co-crystal on the receptor (CA atoms paired by sequence)
 4. Applies transform to cofactor atoms
 5. Writes a per-state SDF (or PDB) in the receptor frame
 6. Returns the SDF path so it can be merged into byproducts
@@ -34,20 +34,6 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 
-def _read_ca(pdb_path: Path) -> list[tuple[float, float, float]]:
-    out = []
-    for ln in Path(pdb_path).read_text().splitlines():
-        if not ln.startswith("ATOM"):
-            continue
-        if ln[12:16].strip() != "CA":
-            continue
-        try:
-            out.append((float(ln[30:38]), float(ln[38:46]), float(ln[46:54])))
-        except ValueError:
-            continue
-    return out
-
-
 def _read_hetatm_lines(pdb_path: Path, resname: str) -> list[str]:
     out = []
     for ln in Path(pdb_path).read_text().splitlines():
@@ -57,19 +43,6 @@ def _read_hetatm_lines(pdb_path: Path, resname: str) -> list[str]:
             continue
         out.append(ln)
     return out
-
-
-def _kabsch(P: np.ndarray, Q: np.ndarray):
-    """Compute rigid transform mapping P -> Q (atom-by-atom pair)."""
-    n = min(len(P), len(Q))
-    P = np.asarray(P[:n]); Q = np.asarray(Q[:n])
-    p_c = P.mean(0); q_c = Q.mean(0)
-    h = (P - p_c).T @ (Q - q_c)
-    u, _, vt = np.linalg.svd(h)
-    d = float(np.sign(np.linalg.det(vt.T @ u.T)))
-    rot = vt.T @ np.diag([1.0, 1.0, d]) @ u.T
-    trans = q_c - rot @ p_c
-    return rot, trans
 
 
 def extract_cofactor_to_sdf(
@@ -87,20 +60,23 @@ def extract_cofactor_to_sdf(
     """
     from rdkit import Chem
 
-    cocrystal_ca = _read_ca(cocrystal_pdb)
-    receptor_ca = _read_ca(receptor_pdb)
-    if len(cocrystal_ca) < 30 or len(receptor_ca) < 30:
-        raise ValueError(
-            f"extract_cofactor_to_sdf: too few CA atoms (co-crystal "
-            f"{len(cocrystal_ca)}, receptor {len(receptor_ca)})"
-        )
-    rot, trans = _kabsch(np.asarray(cocrystal_ca), np.asarray(receptor_ca))
+    from .receptor_align import align_protein_backbone
 
     cof_lines = _read_hetatm_lines(cocrystal_pdb, cofactor_resname)
     if not cof_lines:
         raise ValueError(
             f"extract_cofactor_to_sdf: no HETATM {cofactor_resname} in {cocrystal_pdb}"
         )
+    residues = {ln[21:27] for ln in cof_lines}
+    if len(residues) > 1:
+        # one copy per chain is common; take the first, with the protein chain it sits on
+        first = cof_lines[0][21:27]
+        log.warning("extract_cofactor_to_sdf: %d copies of %s in %s; using residue %s",
+                    len(residues), cofactor_resname, cocrystal_pdb, first.strip())
+        cof_lines = [ln for ln in cof_lines if ln[21:27] == first]
+    centre = np.mean([[float(ln[i:i + 8]) for i in (30, 38, 46)] for ln in cof_lines], axis=0)
+    rot, trans, rmsd = align_protein_backbone(cocrystal_pdb, receptor_pdb, near=centre)
+    log.info("extract_cofactor_to_sdf: CA RMSD of the fit %.2f A", rmsd)
 
     # Apply transform and write a mini PDB block
     out_lines = []
@@ -158,11 +134,7 @@ def resolve_cofactor_yaml(
         pdb = Path(entry["pdb"])
         resname = entry["resname"]
         sdf_path = out_dir / f"cofactor_{state}_{resname}.sdf"
-        try:
-            extract_cofactor_to_sdf(pdb, resname, receptor, sdf_path)
-            out[state] = [sdf_path]
-        except Exception as exc:
-            log.warning(
-                "resolve_cofactor_yaml: cofactor extract failed for state %s: %s", state, exc
-            )
+        # a state without its cofactor would be another reaction: do not go on without it
+        extract_cofactor_to_sdf(pdb, resname, receptor, sdf_path)
+        out[state] = [sdf_path]
     return out

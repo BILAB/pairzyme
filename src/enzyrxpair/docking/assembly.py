@@ -166,14 +166,24 @@ def _residue_key(line: str) -> str:
     return f"{line[21:22].strip()}:{line[22:26].strip()}"
 
 
+_PLACE = "REMARK place of residue "
+
+
 def _without_residues(text: str, residues: set[str]) -> str:
-    """Receptor text without the named residues and the records that point to them."""
+    """Receptor text without the named residues and the records that point to them.
+
+    A ``REMARK`` keeps the place of each residue, so that ``write_state`` can put
+    a residue of the protein chain back between its neighbours.
+    """
     from ..receptor.curator import _conect_serials, _link_residues, _ssbond_residues
 
     gone = {int(ln[6:11]) for ln in _atom_lines(text) if _residue_key(ln) in residues}
-    out = []
+    out: list[str] = []
     for line in text.splitlines():
         if line.startswith(("ATOM  ", "HETATM", "ANISOU")) and _residue_key(line) in residues:
+            mark = _PLACE + _residue_key(line)
+            if mark not in out:
+                out.append(mark)
             continue
         if line.startswith(("LINK", "SSBOND")):
             ends = _link_residues(line) if line.startswith("LINK") else _ssbond_residues(line)
@@ -204,7 +214,9 @@ def component_records(comp: Component, xyz: np.ndarray, first: int) -> tuple[lis
     from rdkit import Chem
 
     from ..pose_select import conect_lines
+    from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS
 
+    record = "ATOM  " if comp.linked and comp.resname in STANDARD_AMINO_ACIDS else "HETATM"
     kek = Chem.Mol(comp.mol)
     Chem.Kekulize(kek, clearAromaticFlags=True)
     rows = comp.heavy if comp.linked else list(range(comp.mol.GetNumAtoms()))
@@ -216,7 +228,7 @@ def component_records(comp: Component, xyz: np.ndarray, first: int) -> tuple[lis
         atom = kek.GetAtomWithIdx(row)
         el, q, p = atom.GetSymbol().upper(), atom.GetFormalCharge(), xyz[row]
         charge = f"{abs(q)}{'+' if q > 0 else '-'}" if q else ""
-        atoms.append(f"HETATM{serial[row]:5d} {_pdb_name(comp.names[row], el)} {comp.resname:>3s} "
+        atoms.append(f"{record}{serial[row]:5d} {_pdb_name(comp.names[row], el)} {comp.resname:>3s} "
                      f"{comp.chain or ' '}{comp.resseq:4d}    {p[0]:8.3f}{p[1]:8.3f}{p[2]:8.3f}"
                      f"  1.00  0.00          {el:>2s}{charge}")
     bonds = sorted((serial[b.GetBeginAtomIdx()], serial[b.GetEndAtomIdx()], int(b.GetBondTypeAsDouble()))
@@ -228,18 +240,34 @@ def component_records(comp: Component, xyz: np.ndarray, first: int) -> tuple[lis
 
 
 def write_state(base_text: str, parts: list[tuple[Component, np.ndarray]], out: Path) -> Path:
-    """Receptor text plus the given components, with all connection records at the end."""
-    lines = [ln for ln in base_text.splitlines() if not ln.startswith(("CONECT", "END"))]
-    conect = [ln for ln in base_text.splitlines() if ln.startswith("CONECT")]
+    """Receptor text plus the given components, with all connection records at the end.
+
+    A residue of the protein chain goes back to its place in the sequence; the
+    other molecules follow the receptor, each after a TER.
+    """
     serial = max((int(ln[6:11]) for ln in _atom_lines(base_text)), default=0) + 1
+    conect = [ln for ln in base_text.splitlines() if ln.startswith("CONECT")]
+    in_chain: dict[str, list[str]] = {}
+    after: list[str] = []
     for comp, xyz in parts:
-        if lines and not lines[-1].startswith("TER"):
-            lines.append("TER")
         atoms, bonds = component_records(comp, xyz, serial)
-        lines += atoms
-        conect += bonds
         serial += len(atoms)
-    out.write_text("\n".join([*lines, "TER", *conect, "END"]) + "\n")
+        conect += bonds
+        if comp.linked:
+            in_chain[f"{comp.chain}:{comp.resseq}"] = atoms
+        else:
+            after += [*atoms, "TER"]
+    lines: list[str] = []
+    for line in base_text.splitlines():
+        if line.startswith(_PLACE):
+            lines += in_chain.pop(line[len(_PLACE):], [])
+        elif not line.startswith(("CONECT", "END")):
+            lines.append(line)
+    if in_chain:
+        raise ValueError(f"no place in the receptor for residue(s) {sorted(in_chain)}")
+    if lines and not lines[-1].startswith("TER"):
+        lines.append("TER")
+    out.write_text("\n".join([*lines, *after, *conect, "END"]) + "\n")
     return out
 
 

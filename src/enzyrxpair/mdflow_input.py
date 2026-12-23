@@ -37,6 +37,8 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+METALS = {"LI", "NA", "K", "MG", "CA", "MN", "FE", "CO", "NI", "CU", "ZN", "CD"}
+COORDINATION_A = 2.6  # as the default of `within` for atoms near a metal
 WATER_NAMES = {"WAT", "HOH", "H2O", "TIP3", "SOL"}
 # AMBER residue names for protonation states that tleap builds from heavy atoms
 PROTONATION_STATES = {
@@ -331,6 +333,15 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
         adj = entry.get("adjust")
         fitted = atom.xyz.copy()
         if adj:
+            # `min_other` would push a metal away from a donor that is not listed
+            listed = set(adj["donors"])
+            forgotten = [f"{b.chain}:{b.resseq}@{b.name} ({np.linalg.norm(b.xyz - fitted):.2f} A)" for b in out_atoms
+                         if atom.element.upper() in METALS and b.element.upper() in {"O", "N", "S"}
+                         and f"{b.chain}:{b.resseq}@{b.name}" not in listed
+                         and np.linalg.norm(b.xyz - fitted) <= COORDINATION_A]
+            if forgotten:
+                raise ValueError(f"placed atom {entry['select']}: {', '.join(forgotten)} also coordinates the metal "
+                                 "in the fitted position; add it to adjust.donors")
             donors = [by_sel[d].xyz for d in adj["donors"] if d in by_sel]
             missing = [d for d in adj["donors"] if d not in by_sel]
             if missing:

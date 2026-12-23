@@ -25,29 +25,40 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 
-def _heavy_atom_xyz_by_chain(
-    pdb_path: Path,
-    ligand_chain: str = "X",
-) -> list[tuple[float, float, float]]:
-    """Heavy-atom xyz list for ATOM/HETATM records on ``ligand_chain``, in file order."""
-    out: list[tuple[float, float, float]] = []
-    for line in pdb_path.read_text().splitlines():
-        if not (line.startswith("ATOM") or line.startswith("HETATM")):
-            continue
-        if line[21:22] != ligand_chain:
-            continue
-        el = line[76:78].strip().upper() or line[12:16].strip()[0:1].upper()
-        if el == "H":
+
+def _positions_by_atom(pdb_path: Path, mol, ligand_chain: str) -> dict[int, np.ndarray]:
+    """{atom index in ``mol``: position} for the docked ligand on ``ligand_chain``.
+
+    The ligand is matched to the molecules of the mapped SMILES by its
+    structure: the atom order of the PDB is that of the SDF, which need not be
+    the order of the SMILES.
+    """
+    from rdkit import Chem
+
+    from ..pose_select import BondAssignError, match_smiles
+    from ..validation.qmmm_oracle import _guess_element
+
+    elements, xyz = [], []
+    for line in Path(pdb_path).read_text().splitlines():
+        if line.startswith(("ATOM", "HETATM")) and line[21:22] == ligand_chain:
+            elements.append((line[76:78].strip() or _guess_element(line[12:16])).upper())
+            xyz.append([float(line[i:i + 8]) for i in (30, 38, 46)])
+    if not elements:
+        return {}
+    xyz = np.array(xyz)
+    heavy = [i for i, e in enumerate(elements) if e != "H"]
+    indices = Chem.GetMolFrags(mol)
+    for idx, frag in zip(indices, Chem.GetMolFrags(mol, asMols=True)):
+        if frag.GetNumAtoms() != len(heavy):
             continue
         try:
-            x = float(line[30:38])
-            y = float(line[38:46])
-            z = float(line[46:54])
-        except ValueError:
+            _, match = match_smiles([elements[i] for i in heavy], xyz[heavy], frag)
+        except BondAssignError:
             continue
-        out.append((x, y, z))
-    return out
+        return {idx[k]: xyz[heavy[i]] for k, i in enumerate(match)}
+    return {}
 
 
 def compute_reactive_distance(
@@ -159,19 +170,9 @@ def compute_reactive_distance(
         return {"n_pairs": 0, "mean": float("nan"), "min": float("nan"),
                 "max": float("nan"), "sum": float("nan"), "per_pair": []}
 
-    heavy_xyz = _heavy_atom_xyz_by_chain(complex_pdb, ligand_chain=ligand_chain)
-    # mapped_smiles atom_idx (heavy-only, RDKit removes Hs implicit) ≡ heavy
-    # atom order in the docked PDB ligand chain, because the pipeline writes
-    # ligand atoms in RDKit Mol order (see meeko_prep + merge.merge_receptor_and_top_pose).
-    n_lig = len(heavy_xyz)
-    per_pair: list[float] = []
-    for ia, ib in pairs:
-        if ia >= n_lig or ib >= n_lig:
-            continue
-        x1, y1, z1 = heavy_xyz[ia]
-        x2, y2, z2 = heavy_xyz[ib]
-        d = math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2 + (z1 - z2) ** 2)
-        per_pair.append(d)
+    position = _positions_by_atom(complex_pdb, mol, ligand_chain)
+    per_pair = [float(np.linalg.norm(position[ia] - position[ib])) for ia, ib in pairs
+                if ia in position and ib in position]
 
     if not per_pair:
         return {"n_pairs": 0, "mean": float("nan"), "min": float("nan"),

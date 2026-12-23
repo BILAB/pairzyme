@@ -164,6 +164,20 @@ def test_placed_atom_adjusted_to_donor(tmp_path):
     assert abs(d["A:12@O"] - 2.1) < 0.05
 
 
+def test_unlisted_donor_of_a_placed_metal_is_reported(tmp_path):
+    ion = np.array([8.4 + 2.6, 2.0, 0.8])                   # 2.1-3 A from the backbone oxygens around residue 12
+    prot = _protein()
+    near = [f"A:{a.resseq}@{a.name}" for a in prot if a.element in "NO" and np.linalg.norm(a.xyz - ion) <= 2.6]
+    assert near
+    _source_with_ion(tmp_path, ion)
+    placed = {"source": "model.pdb", "citation": "test model", "resseq_offset": 16, "fit_radius": 30.0,
+              "atoms": [{"select": {"resname": "MG"}, "chain": "M", "adjust": {"donors": ["A:10@O"]}}]}
+    lig = _ligand_atoms("CCO", "ETH", "X", 1, shift=(30.0, 30.0, 0.0))
+    spec = _spec(tmp_path, prot + lig, [{"from": {"chain": "X"}, "smiles": "CCO"}], placed=placed)
+    with pytest.raises(ValueError, match="also coordinates the metal"):
+        build_mdflow_input(spec, tmp_path / "out")
+
+
 def test_placement_needs_citation(tmp_path):
     _source_with_ion(tmp_path, np.array([9.0, 4.0, 1.0]))
     placed = {"source": "model.pdb", "resseq_offset": 16, "atoms": [{"select": {"resname": "MG"}}]}

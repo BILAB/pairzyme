@@ -207,7 +207,13 @@ def test_protein_residue_attacks_with_either_oxygen(tmp_path, monkeypatch):
         atoms = {a["map"]: a["name"] for a in best["components_by_state"]["R"][1]["atoms"]}
         assert atoms[10] == name
         assert best["other_geometry"]["distances"][0]["distance_A"] < 1.6
-        # the backbone stays in the chain
+        # the residue stays between its neighbours, in both states
+        for state, resname in (("R", "ASP"), ("P", "DCX")):
+            order = []
+            for ln in open(best["complex_pdb_by_state"][state]):
+                if ln.startswith(("ATOM", "HETATM")) and ln[21] == "A" and (ln[17:20], int(ln[22:26])) not in order:
+                    order.append((ln[17:20], int(ln[22:26])))
+            assert order == [("GLY", 1), (resname, 2), ("GLY", 3)]
         end = {ln[12:16].strip(): asm._line_xyz(ln) for ln in open(best["complex_pdb_by_state"]["P"])
                if ln[17:20] == "DCX"}
         assert np.linalg.norm(end["N"]) < 0.05 and np.linalg.norm(end["CA"] - [1.45, 0, 0]) < 0.05

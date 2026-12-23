@@ -114,6 +114,7 @@ restraints:                    # optional; min/eq only unless restrained_product
   - {atoms: ["M:1@MG", "X:1@smarts:[O-]P(=O)(OC)OP"], r2: 1.9, r3: 2.3, r4: 4.0, k: 20.0}
 mdflow:                        # merged into system.yaml
   forcefield: {protein: ff19SB, water: opc, general: gaff2}
+  mmpbsa: {ligand_mask: ":GPP"}   # the substrate; everything else is the receptor
 ```
 
 ```bash

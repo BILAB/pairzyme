@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -438,9 +439,9 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
             if entry.sdf is not None:
                 given_mol = _read_sdf(entry.sdf)
                 same = [i for i in left if _same_molecule(given_mol, fragments[i])]
+                # map numbers in the SDF, on all atoms or only some, tell copies apart
                 numbers = {a.GetAtomMapNum() for a in given_mol.GetAtoms()} - {0}
-                same.sort(key=lambda i: bool(numbers) and numbers != {
-                    a.GetAtomMapNum() for a in fragments[i].GetAtoms()} - {0})
+                same.sort(key=lambda i: bool(numbers - {a.GetAtomMapNum() for a in fragments[i].GetAtoms()}))
                 i = same[0] if same else None
                 if i is None:
                     raise ValueError(f"state {state}: {entry.sdf.name} ({_canonical(given_mol)}) is not a molecule of the "
@@ -457,6 +458,9 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
             before = {m for c in seed or [] if c.residue == entry.residue for m in c.maps}
             shared = {i: len(before & {a.GetAtomMapNum() for a in fragments[i].GetAtoms()}) for i in left}
             best = [i for i in left if shared[i] == max(shared.values())]
+            if len(best) > 1:
+                # a residue under another number than in the seed state: by its atoms
+                best = [i for i in best if _readable(by_residue.get(entry.residue, []), fragments[i], entry.label)]
             if len(best) != 1:
                 raise ValueError(f"state {state}: give an SDF for {entry.label}, so that it can be told "
                                  "apart from the other molecules")
@@ -473,6 +477,13 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
     if seed_state:
         _refuse_duplicates(state, out, entries, {k: v for k, v in by_residue.items() if k not in in_chain})
     return out
+
+
+def _readable(lines: list[str], fragment, label: str) -> bool:
+    try:
+        return bool(lines) and bool(_residue_coordinates(lines, fragment, label))
+    except ValueError:
+        return False
 
 
 def _state_change(lines: list[str], fragment) -> dict | None:
@@ -679,7 +690,8 @@ def build_seed(components: list[Component], changes: BondChanges, base_text: str
     if relief:
         log.warning("a molecule of the receptor overlapped with it and was moved: %s", relief)
     beams, report = [Assembly(start)], []
-    reactive = {m for pair in [*changes.forming, *changes.breaking, *spec.contacts] for m in pair}
+    reactive = {m for group in [*changes.forming, *changes.breaking, *spec.contacts,
+                                *(a[:3] for a in spec.angles)] for m in group}
     for k in start:
         beams = [Assembly({**b.xyz, k: xyz}, names={**b.names, k: names})
                  for b in beams for xyz, names in _roles(components[k], start[k], reactive)]
@@ -1094,23 +1106,51 @@ def _component_table(components: list[Component]) -> list[dict]:
             for c in components]
 
 
-def _require_same_frame(seed: Path, other: Path, seed_text: str, other_text: str) -> None:
+def _require_same_frame(seed: Path, other: Path) -> None:
     """Two receptors must already be superposed: positions are carried from one to the other."""
-    from .receptor_align import align_protein_backbone
+    from .receptor_align import frame_shift
 
-    def alpha(text):
-        return {_residue_key(ln): _line_xyz(ln) for ln in _atom_lines(text) if ln[12:16].strip() == "CA"}
-    a, b = alpha(seed_text), alpha(other_text)
-    try:
-        rot, trans, _ = align_protein_backbone(other, seed)
-        xyz = np.array(list(b.values()))
-        shift = float(np.median(np.linalg.norm(xyz @ rot.T + trans - xyz, axis=1)))
-    except ValueError:              # too short to superpose: compare residues of the same number
-        shared = [np.linalg.norm(a[k] - b[k]) for k in set(a) & set(b)]
-        shift = float(np.median(shared)) if shared else 0.0
-    if shift > DEFAULT_ASSEMBLY_FRAME_SHIFT_A:
+    shift = frame_shift(seed, other)
+    if shift is None:
+        log.warning("%s and %s have no protein residues to compare; they are taken to be superposed",
+                    seed.name, other.name)
+    elif shift > DEFAULT_ASSEMBLY_FRAME_SHIFT_A:
         raise ValueError(f"the receptors {seed.name} and {other.name} are not superposed (median CA shift "
                          f"{shift:.1f} A); superpose them first, because positions are carried from one to the other")
+
+
+def _elements(lines: list[str]) -> Counter:
+    return Counter(e for e in map(_line_element, lines) if e not in {"H", "D"})
+
+
+def _taken_out(state: str, components: list[Component], seed: list[Component], entries: list[Entry],
+               text: str, one_file: bool) -> set[str]:
+    """Residues of the receptor of the other state that its molecules replace.
+
+    These are the molecules of the seed state and residues that already are the
+    molecule of this state. Anything else in the place of a molecule stops the
+    build, so that an ion with the same number does not disappear.
+    """
+    there: dict[str, list[str]] = {}
+    for line in _atom_lines(text):
+        there.setdefault(_residue_key(line), []).append(line)
+
+    def size(c: Component) -> Counter:
+        return Counter(c.mol.GetAtomWithIdx(i).GetSymbol().upper() for i in c.heavy)
+
+    def name(residue: str) -> str:
+        return there[residue][0][17:20].strip()
+    before = {c.residue: c for c in seed if c.in_receptor}
+    out = {r for r, c in before.items() if one_file or (r in there and (
+        name(r) == c.resname or _elements(there[r]) == size(c)))}
+    for c, entry in zip(components, entries, strict=True):
+        if c.residue not in there or c.residue in out:
+            continue
+        if one_file or not (entry.resname == name(c.residue) or _elements(there[c.residue]) == size(c)):
+            raise ValueError(f"state {state}: {c.residue} is {name(c.residue)} in the receptor, not "
+                             f"{_canonical(c.mol)}; give {c.label} another chain or residue number")
+        out.add(c.residue)
+    return out
 
 
 def run_assembly(spec: AssemblySpec, *, run_gnina_fn=None) -> dict:
@@ -1133,8 +1173,7 @@ def run_assembly(spec: AssemblySpec, *, run_gnina_fn=None) -> dict:
         require_single_model(texts[s], str(spec.receptors[s]))
     one_file = Path(spec.receptors[seed_name]).resolve() == Path(spec.receptors[other_name]).resolve()
     if not one_file:
-        _require_same_frame(Path(spec.receptors[seed_name]), Path(spec.receptors[other_name]),
-                            texts[seed_name], texts[other_name])
+        _require_same_frame(Path(spec.receptors[seed_name]), Path(spec.receptors[other_name]))
     changed: list[dict] = []
     entries = {s: [parse_entry(e) for e in spec.states[s]] for s in spec.states}
     seed_parts = load_components(seed_name, entries[seed_name], spec.mapped_smiles[seed_name], texts[seed_name],
@@ -1150,13 +1189,7 @@ def run_assembly(spec: AssemblySpec, *, run_gnina_fn=None) -> dict:
     if any(m not in known for group in [*spec.contacts, *(a[:3] for a in spec.angles)] for m in group):
         raise ValueError(f"contacts or angles name a map number that state {seed_name} does not have")
     gone = {c.residue for c in seed_parts if c.in_receptor}
-    gone_other = gone
-    if not one_file:
-        # the receptor of the other state has its own residues: take out those that the state lists,
-        # and a seed molecule only where it is that molecule and not something else with the same number
-        there = {_residue_key(ln): ln[17:20].strip() for ln in _atom_lines(texts[other_name])}
-        gone_other = {e.residue for e in entries[other_name] if e.residue in there} | {
-            c.residue for c in seed_parts if c.in_receptor and there.get(c.residue) == c.resname}
+    gone_other = _taken_out(other_name, other_parts, seed_parts, entries[other_name], texts[other_name], one_file)
     base = {seed_name: _without_residues(texts[seed_name], gone),
             other_name: _without_residues(texts[other_name], gone_other)}
     beams, report = build_seed(seed_parts, changes, base[seed_name], spec, run_gnina_fn)

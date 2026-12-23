@@ -55,6 +55,41 @@ def _fit(p, q):
     return rot, q_c - rot @ p_c
 
 
+def _sequence_aligner():
+    """A function that pairs the residues of two sequences: [(index in the first, index in the second)]."""
+    from Bio.Align import PairwiseAligner, substitution_matrices
+
+    aligner = PairwiseAligner(mode="global", open_gap_score=-10, extend_gap_score=-0.5)
+    aligner.substitution_matrix = substitution_matrices.load("BLOSUM62")
+    aligner.end_gap_score = 0.0
+
+    def align(first: str, second: str) -> list[tuple[int, int]]:
+        blocks = aligner.align(first, second)[0].aligned
+        return [(i, j) for (a, b), (c, d) in zip(*blocks) for i, j in zip(range(a, b), range(c, d))]
+    return align
+
+
+def frame_shift(pdb_a: Path, pdb_b: Path) -> float | None:
+    """Median CA distance between two structures as they are, without superposing them.
+
+    Chains are compared by sequence, not by name, and the closest pair of chains
+    counts, so a symmetric oligomer whose chains are named in another order is in
+    the same frame. None if the structures have no protein residues to compare.
+    """
+    import numpy as np
+
+    align = _sequence_aligner()
+    found = []
+    for seq_a, xyz_a in _chains(Path(pdb_a)).values():
+        for seq_b, xyz_b in _chains(Path(pdb_b)).values():
+            pairs = align(seq_a, seq_b)
+            if pairs:
+                p, q = np.array([xyz_a[i] for i, _ in pairs]), np.array([xyz_b[j] for _, j in pairs])
+                found.append((len(pairs), float(np.median(np.linalg.norm(p - q, axis=1)))))
+    longest = max((n for n, _ in found), default=0)
+    return min((shift for n, shift in found if 2 * n >= longest), default=None)
+
+
 def align_protein_backbone(mobile_pdb: Path, anchor_pdb: Path, *, near=None):
     """Rigid fit of ``mobile_pdb``'s CA atoms onto ``anchor_pdb``'s.
 
@@ -69,11 +104,8 @@ def align_protein_backbone(mobile_pdb: Path, anchor_pdb: Path, *, near=None):
     the same chain ID.
     """
     import numpy as np
-    from Bio.Align import PairwiseAligner, substitution_matrices
 
-    aligner = PairwiseAligner(mode="global", open_gap_score=-10, extend_gap_score=-0.5)
-    aligner.substitution_matrix = substitution_matrices.load("BLOSUM62")
-    aligner.end_gap_score = 0.0
+    align = _sequence_aligner()
     mobile, anchor = _chains(Path(mobile_pdb)), _chains(Path(anchor_pdb))
     every_m = np.array([p for _, xyz in mobile.values() for p in xyz]).reshape(-1, 3)
     every_a = np.array([p for _, xyz in anchor.values() for p in xyz]).reshape(-1, 3)
@@ -83,8 +115,7 @@ def align_protein_backbone(mobile_pdb: Path, anchor_pdb: Path, *, near=None):
     best, longest = None, 0
     for name_m, (seq_m, xyz_m) in mobile.items():
         for name_a, (seq_a, xyz_a) in anchor.items():
-            alignment = aligner.align(seq_m, seq_a)[0]
-            pairs = [(i, j) for (a, b), (c, d) in zip(*alignment.aligned) for i, j in zip(range(a, b), range(c, d))]
+            pairs = align(seq_m, seq_a)
             longest = max(longest, len(pairs))
             if len(pairs) < 30:
                 continue

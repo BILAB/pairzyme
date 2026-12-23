@@ -43,15 +43,21 @@ def read_as_pdb_text(path: Path | str) -> str:
     For PDB inputs this is a verbatim re-read. For CIF inputs we hand the
     file to gemmi and ask it to write a PDB block.
     """
+    return read_with_chain_names(path)[0]
+
+
+def read_with_chain_names(path: Path | str) -> tuple[str, dict[str, str]]:
+    """`read_as_pdb_text`, and the chains that got another name: {name in the file: name in the text}."""
     fmt = detect_format(path)
     p = Path(path)
     if fmt == "pdb":
-        return p.read_text()
+        return p.read_text(), {}
 
     import gemmi
 
     structure = gemmi.read_structure(str(p))
     structure.setup_entities()
+    renamed: dict[str, str] = {}
     before = [[chain.name for chain in model] for model in structure]
     if any(len(name) > 1 for names in before for name in names):
         # the PDB format has one column for the chain
@@ -60,7 +66,7 @@ def read_as_pdb_text(path: Path | str) -> str:
         if any(len(chain.name) > 1 for model in structure for chain in model):
             raise ValueError(f"{p} has more chains than the PDB format can name; select chains first")
         log.warning("%s: chains renamed for the PDB format: %s", p.name, renamed)
-    return structure.make_pdb_string()
+    return structure.make_pdb_string(), renamed
 
 
 def require_single_model(text: str, name: str) -> None:

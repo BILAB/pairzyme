@@ -146,7 +146,8 @@ def _pair_records(text: str) -> tuple[list[str], list[str]]:
         if ln.startswith("SSBOND") and _ssbond_residues(ln):
             said.add(frozenset(_ssbond_residues(ln)))
         elif ln.startswith("LINK"):
-            said.add(frozenset(_link_residues(ln)))
+            # a residue can hold a metal by several atoms
+            said.add(frozenset((ln[k:k + 4].strip(), *end) for k, end in zip((12, 42), _link_residues(ln))))
     bridges, links = [], []
     for ln in lines:
         if not ln.startswith("CONECT"):
@@ -157,7 +158,8 @@ def _pair_records(text: str) -> tuple[list[str], list[str]]:
             if a is None or b is None or a[17:27] == b[17:27]:
                 continue
             ends = frozenset((x[21:22], x[22:27].strip()) for x in (a, b))
-            if ends in said:
+            contact = frozenset((x[12:16].strip(), x[21:22], x[22:27].strip()) for x in (a, b))
+            if ends in said or contact in said:
                 continue
             d = sum((float(a[i:i + 8]) - float(b[i:i + 8])) ** 2 for i in (30, 38, 46)) ** 0.5
             if _is_cys_sulfur(a) and _is_cys_sulfur(b):
@@ -165,7 +167,7 @@ def _pair_records(text: str) -> tuple[list[str], list[str]]:
                 bridges.append(f"SSBOND {len(bridges) + 1:3d} CYS {a[21]} {a[22:27]}   CYS {b[21]} {b[22:27]}"
                                f"{'':23s}{'1555':>6s} {'1555':>6s} {d:5.2f}")
             elif _is_metal_atom(a) or _is_metal_atom(b):
-                said.add(ends)
+                said.add(contact)
                 links.append(f"LINK        {a[12:16]} {a[17:20]} {a[21]}{a[22:27]}{'':15s}{b[12:16]} {b[17:20]} "
                              f"{b[21]}{b[22:27]}  {'1555':>6s} {'1555':>6s} {d:5.2f}")
     return bridges, links
@@ -190,25 +192,31 @@ def _with_connections(lines: list[str], records: list[tuple[int, ...]],
 
 
 def _resolve_altlocs(text: str) -> tuple[str, list[str]]:
-    """Keep one alternate location per residue: the highest occupancy, first on ties.
+    """Keep one alternate location per residue: of those that name the most heavy
+    atoms, the one with the highest occupancy, first on ties.
 
     Returns the text with the altLoc column cleared and the residues resolved.
     """
     occ: dict[str, dict[str, float]] = {}
+    heavy: dict[tuple[str, str], set[str]] = {}
     for line in text.splitlines():
         if line.startswith(('ATOM  ', 'HETATM')) and line[16:17].strip():
             value = float(line[54:60]) if line[54:60].strip() else 0.0
             by_alt = occ.setdefault(line[17:27], {})
             by_alt[line[16]] = max(by_alt.get(line[16], 0.0), value)
+            names = heavy.setdefault((line[17:27], line[16]), set())
+            if (line[76:78].strip() or line[12:16].strip().lstrip('0123456789')[:1]).upper() not in {'H', 'D'}:
+                names.add(line[12:16])
     if not occ:
         return text, []
-    # microheterogeneity: two residue names at one position are alternatives too
+    # microheterogeneity: two residue names at one position are alternatives too; they differ in
+    # size, so occupancy alone decides between them
     best: dict[str, tuple[str, str]] = {}
     for reskey, by_alt in occ.items():
-        for alt, value in by_alt.items():
-            old = best.get(reskey[3:])
-            if old is None or (-value, alt) < (-occ[old[0]][old[1]], old[1]):
-                best[reskey[3:]] = (reskey, alt)
+        alt = min(by_alt, key=lambda x: (-len(heavy[reskey, x]), -by_alt[x], x))
+        old = best.get(reskey[3:])
+        if old is None or (-by_alt[alt], alt) < (-occ[old[0]][old[1]], old[1]):
+            best[reskey[3:]] = (reskey, alt)
     out, dropped = [], set()
     for line in text.splitlines():
         if line.startswith(('ATOM  ', 'HETATM', 'ANISOU')) and line[16:17].strip():
@@ -311,7 +319,7 @@ def curate_receptor(
     LINK records. LINK records to metal ions are coordination, not bonds, and
     are accepted, as `metalc` is for mmCIF. Disulfides are kept; any other bond
     between residues stops the curation. One alternate location is kept per
-    residue (highest occupancy). Residues that are neither protein, water,
+    residue (the most complete, then the highest occupancy). Residues that are neither protein, water,
     ligand nor on the keep list are removed and counted in `pocket.json`
     (`other_residues_removed`); a modified amino acid stops the curation.
     """
@@ -320,10 +328,13 @@ def curate_receptor(
     if chain or drop_resnames:
         out_dir.mkdir(parents=True, exist_ok=True)
         if in_pdb.suffix.lower() in {".cif", ".mmcif"}:
-            from ..validation.structure_io import write_as_pdb
+            from ..validation.structure_io import read_with_chain_names
 
             # covalent and coordination records become LINK, which is checked below
-            in_pdb = write_as_pdb(in_pdb, out_dir / "converted_input.pdb")
+            text, renamed = read_with_chain_names(in_pdb)
+            chain = renamed.get(chain, chain)        # the name in the file, or the one written instead
+            in_pdb = out_dir / "converted_input.pdb"
+            in_pdb.write_text(text)
         in_pdb = _select_pdb(in_pdb, out_dir / "selected_input.pdb", chain,
                              {r.upper() for r in (drop_resnames or [])})
     if in_pdb.suffix.lower() in {".cif", ".mmcif"}:

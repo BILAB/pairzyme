@@ -78,7 +78,10 @@ def _cofactor_mol(cof_lines: list[str], moved: list[str], text: str, smiles: str
             if record and record[0] in serials and partners:
                 conect.append("CONECT" + "".join(f"{x:5d}" for x in (record[0], *partners)))
     block = "\n".join([*moved, *conect, "END"]) + "\n"
-    mol = Chem.MolFromPDBBlock(block, sanitize=False, removeHs=False, proximityBonding=not conect)
+    mol = Chem.MolFromPDBBlock(block, sanitize=False, removeHs=False, proximityBonding=False)
+    if mol is not None and len(Chem.GetMolFrags(mol)) > 1:
+        # some or all bonds are not recorded: add those that the distances show, and keep the recorded orders
+        mol = Chem.MolFromPDBBlock(block, sanitize=False, removeHs=False, proximityBonding=True)
     if mol is None:
         raise ValueError(f"cofactor {resname}: RDKit could not read the residue")
     if all(b.GetBondTypeAsDouble() == 1 for b in mol.GetBonds()):

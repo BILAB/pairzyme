@@ -109,10 +109,41 @@ def test_receptors_of_two_states(tmp_path):
     moved = put(tmp_path / "moved.pdb", PROTEIN.replace("  25.000  25.000", " 100.000  25.000") + "END\n")
     with pytest.raises(ValueError, match="not superposed"):
         run_assembly(spec(tmp_path, {"R": seed, "P": moved}, states, out="a"))
+    renamed = put(tmp_path / "renamed.pdb", moved.read_text().replace("ALA A   1", "ALA C 301"))
+    with pytest.raises(ValueError, match="not superposed"):         # whatever its chain and numbers
+        run_assembly(spec(tmp_path, {"R": seed, "P": renamed}, states, out="a"))
     # an ion that has the number of a seed molecule is not that molecule
     ion = put(tmp_path / "ion.pdb", PROTEIN + atom(5, "ZN", "ZN", "Q", 7, (12, 12, 12), "ZN") + "END\n")
     s = run_assembly(spec(tmp_path, {"R": seed, "P": ion}, states, out="b"))
     assert " ZN " in open(s["final_candidate"]["complex_pdb_by_state"]["P"]).read()
+    # and no molecule is written over it
+    states["P"][0]["residue"] = "Q:7"
+    with pytest.raises(ValueError, match="Q:7 is ZN in the receptor"):
+        run_assembly(spec(tmp_path, {"R": seed, "P": ion}, states, out="c"))
+    both = put(tmp_path / "both.pdb", seed.read_text().replace("END\n", "") + atom(12, "ZN", "ZN", "Z", 1, (12, 12, 12), "ZN"))
+    states["P"][0]["residue"] = "Z:1"
+    with pytest.raises(ValueError, match="Z:1 is ZN in the receptor"):
+        run_assembly(spec(tmp_path, both, states, out="d"))
+
+
+def test_residues_of_the_other_receptor_may_have_other_numbers(tmp_path):
+    seed = put(tmp_path / "r.pdb", PROTEIN + methanol() + water() + "END\n")
+    other = put(tmp_path / "p.pdb", PROTEIN + methanol("L", 19) + water("N", 20) + "END\n")
+    s = run_assembly(spec(tmp_path, {"R": seed, "P": other}, {
+        "R": ["receptor:Q:7", "receptor:W:8"], "P": ["receptor:N:20", "receptor:L:19"]}))
+    assert [c["resname"] for c in s["final_candidate"]["components_by_state"]["P"]] == ["HOH", "MOH"]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_equivalent_atoms_are_tried_for_an_angle(tmp_path, swap):
+    """The order of two equal carbons in the receptor does not decide whether an angle is met."""
+    carbons = [("C1", (0, 0, 0)), ("C2", (1.54, 0, 0))]
+    text = PROTEIN + "".join(atom(2 + i, n, "ETH", "Q", 7, p, "C") for i, (n, p) in enumerate(carbons[::-1 if swap else 1]))
+    receptor = put(tmp_path / "r.pdb", text + water(at=(-3, 0, 0)) + "END\n")
+    mapped = {s: "[CH3:1][CH3:2].[OH2:3]" for s in "RP"}
+    entries = ["receptor:Q:7", "receptor:W:8"]
+    s = run_assembly(spec(tmp_path, receptor, {"R": entries, "P": entries}, mapped, angles=((3, 1, 2, 150.0),)))
+    assert s["status"] == "success"
 
 
 def test_other_state_recognises_residues_without_sdf(tmp_path):
@@ -154,6 +185,9 @@ def test_copies_follow_the_map_numbers_of_their_sdf(tmp_path):
     states = [parse_entry({"sdf": a, "resname": "MOA"}), parse_entry({"sdf": b, "resname": "MOB"})]
     got = asm.load_components("R", states, "[CH3:1][OH:2].[CH3:10][OH:11]", PROTEIN, seed_state=True)
     assert [sorted(c.maps) for c in got] == [[10, 11], [1, 2]]
+    sdf(tmp_path / "a.sdf", "[CH3:10]O"), sdf(tmp_path / "b.sdf", "[CH3:1]O")       # numbers on some atoms only
+    got = asm.load_components("R", states, "[CH3:1][OH:2].[CH3:10][OH:11]", PROTEIN, seed_state=True)
+    assert [sorted(c.maps) for c in got] == [[10, 11], [1, 2]]
 
 
 def test_sdf_with_two_records_is_refused(tmp_path):
@@ -182,12 +216,26 @@ def test_metal_and_disulfide_named_only_by_conect(tmp_path):
     assert sorted(c.type.name for c in parsed.connections) == ["Disulf", "MetalC"]
 
 
-def test_occupancy_and_not_the_number_of_atoms_decides_the_alternate_location(tmp_path):
-    text = (PROTEIN + atom(2, "C1", "MOH", "Q", 7, (0, 0, 0), "C", alt="A", occ=0.6)
-            + atom(3, "C1", "MOH", "Q", 7, (2.8, 0, 0), "C", alt="B", occ=0.4)
-            + atom(4, "O1", "MOH", "Q", 7, (1.4, 0, 0), "O", alt="B", occ=0.4) + "END\n")
-    curate_receptor(put(tmp_path / "a.pdb", text), tmp_path / "c", source_mode="product", ligand_resnames=["MOH"])
-    assert json.loads((tmp_path / "c/pocket.json").read_text())["altloc_residues_resolved"] == ["MOH Q   7 (A)"]
+def test_metal_held_by_two_atoms_of_a_residue_keeps_both_contacts(tmp_path):
+    text = (PROTEIN + atom(2, "C1", "GOL", "Q", 7, (0, 0, 0), "C") + atom(3, "O1", "GOL", "Q", 7, (1.4, 0, 0), "O")
+            + atom(4, "O2", "GOL", "Q", 7, (-1.4, 0, 0), "O") + atom(5, "MG", "MG", "M", 1, (0, 1.6, 0), "MG")
+            + "LINK        MG    MG M   1                 O1  GOL Q   7     1555   1555  2.13\n"
+            + "CONECT    2    3    4\nCONECT    5    3    4\nEND\n")
+    res = curate_receptor(put(tmp_path / "a.pdb", text), tmp_path / "c", source_mode="product", ligand_resnames=["GOL"])
+    links = [ln for ln in res.receptor_pdb.read_text().splitlines() if ln.startswith("LINK")]
+    assert sorted(ln[42:46].strip() for ln in links) == ["O1", "O2"]
+
+
+@pytest.mark.parametrize("complete_b, chosen", [(True, "B"), (False, "A")])
+def test_alternate_location_is_complete_first_and_then_the_most_occupied(tmp_path, complete_b, chosen):
+    text = PROTEIN + atom(2, "C1", "MOH", "Q", 7, (0, 0, 0), "C", alt="A", occ=0.6)
+    if not complete_b:
+        text += atom(5, "O1", "MOH", "Q", 7, (-1.4, 0, 0), "O", alt="A", occ=0.6)
+    text += (atom(3, "C1", "MOH", "Q", 7, (2.8, 0, 0), "C", alt="B", occ=0.4)
+             + atom(4, "O1", "MOH", "Q", 7, (1.4, 0, 0), "O", alt="B", occ=0.4) + "END\n")
+    res = curate_receptor(put(tmp_path / "a.pdb", text), tmp_path / "c", source_mode="product", ligand_resnames=["MOH"])
+    assert json.loads((tmp_path / "c/pocket.json").read_text())["altloc_residues_resolved"] == [f"MOH Q   7 ({chosen})"]
+    assert sum(ln[17:20] == "MOH" for ln in res.receptor_pdb.read_text().splitlines()) == 2
 
 
 @pytest.mark.parametrize("chain", [None, "A"])
@@ -206,8 +254,9 @@ def test_mmcif_chains_with_long_names_stay_apart_and_can_be_selected(tmp_path):
     text = curate_receptor(path, tmp_path / "c", source_mode="apo").receptor_pdb.read_text()
     chains = [ln[20:22] for ln in text.splitlines() if ln.startswith("ATOM")]
     assert len(set(chains)) == 2 and all(c[0] == " " for c in chains)
-    one = curate_receptor(path, tmp_path / "d", source_mode="apo", chain=chains[0].strip()).receptor_pdb.read_text()
-    assert sum(ln.startswith("ATOM") for ln in one.splitlines()) == 1
+    for k, (name, x) in enumerate([("AA", 25.0), ("BA", 35.0), (chains[1].strip(), 35.0)]):     # in the file, or written
+        one = curate_receptor(path, tmp_path / f"d{k}", source_mode="apo", chain=name).receptor_pdb.read_text()
+        assert [float(ln[30:38]) for ln in one.splitlines() if ln.startswith("ATOM")] == [x]
 
 
 # ---------------------------------------------------------------- superposition and cofactors
@@ -236,6 +285,32 @@ def test_cofactor_stays_with_its_subunit_and_keeps_bond_orders(tmp_path, dimer, 
     mol = Chem.SDMolSupplier(str(tmp_path / "a.sdf"))[0]
     assert np.linalg.norm(mol.GetConformer().GetPositions()[0] - site) < 0.01
     assert [b.GetBondTypeAsDouble() for b in mol.GetBonds()] == [2.0]
+
+
+def test_cofactor_with_some_recorded_bonds_keeps_the_others(tmp_path, dimer):
+    receptor, _, site = dimer
+    mol = Chem.AddHs(Chem.MolFromSmiles("CO"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    names = ["C1", "O1", "H1", "H2", "H3", "H4"]
+    ligand = "".join(atom(101 + i, names[i], "COF", "B", 90, site + p, a.GetSymbol())
+                     for i, (a, p) in enumerate(zip(mol.GetAtoms(), mol.GetConformer().GetPositions())))
+    holo = put(tmp_path / "part.pdb", receptor.read_text().replace("END\n", "") + ligand + "CONECT  101  102\nEND\n")
+    extract_cofactor_to_sdf(holo, "COF", receptor, tmp_path / "a.sdf")
+    got = Chem.SDMolSupplier(str(tmp_path / "a.sdf"), removeHs=False)[0]
+    assert got.GetNumBonds() == 5 and min(a.GetDegree() for a in got.GetAtoms()) == 1
+
+
+def test_symmetric_dimer_with_its_chains_named_the_other_way_is_in_the_same_frame(tmp_path):
+    from enzyrxpair.docking.receptor_align import frame_shift
+    xyz = np.cumsum(np.random.default_rng(4).normal(0, 2.2, (33, 3)), axis=0) + [20, 0, 0]
+    names = ["ALA", "GLY", "SER", "LEU", "ASP", "LYS", "PHE", "TRP"]
+
+    def write(path, order):
+        text = "".join(atom(1 + i + 40 * k, "CA", names[(i * 5) % 8], c, i + 1, p * ([1, 1, 1], [-1, -1, 1])[k], "C", record="ATOM")
+                       for k, c in enumerate(order) for i, p in enumerate(xyz))
+        return put(tmp_path / path, text + "END\n")
+    assert frame_shift(write("a.pdb", "AB"), write("b.pdb", "BA")) < 0.01
+    assert frame_shift(write("a.pdb", "AB"), put(tmp_path / "none.pdb", water() + "END\n")) is None
 
 
 # ---------------------------------------------------------------- bonds, checks, handoff
@@ -272,6 +347,8 @@ def test_chain_residue_needs_recorded_bonds(tmp_path):
         assert "valence" in validate_component(bare, "NCC=O", "A:6", linked=True)["failed"]
         full = put(tmp_path / "b.pdb", protein + gly + bonds + "END\n")
         assert validate_component(full, "NCC=O", "A:6", linked=True)["ok"]
+        far = put(tmp_path / "c.pdb", protein + gly.replace("   1.700   1.200", "   1.500  20.000") + bonds + "END\n")
+        assert "bond_length" in validate_component(far, "NCC=O", "A:6", linked=True)["failed"]
 
 
 @pytest.mark.parametrize("first, second", [("O1", "O2"), ("O2", "O1")])
@@ -283,6 +360,14 @@ def test_reactive_distance_uses_recorded_charges(tmp_path, first, second):
     put(tmp_path / "m.json", json.dumps({"mapped_smiles": {"R": "[CH3:1][C:2](=[O:3])[O-:4]", "P": "[CH3:1][CH:2]=[O:3].[OH-:4]"},
                                          "bond_changes": [{"map_i": 2, "map_j": 4, "kind": "breaking"}]}))
     assert compute_reactive_distance(pdb, tmp_path / "m.json", "R")["mean"] == pytest.approx(1.34, abs=2e-3)
+
+
+def test_molecule_with_only_a_b_location_is_read(tmp_path):
+    text = (atom(1, "C1", "MOH", "X", 1, (0, 0, 0), "C", alt="B", occ=0.5)
+            + atom(2, "O1", "MOH", "X", 1, (1.4, 0, 0), "O", alt="B", occ=0.5) + "CONECT    1    2\nEND\n")
+    put(tmp_path / "m.json", json.dumps({"mapped_smiles": {"R": "[CH3:1][OH:2]", "P": "[CH4:1].[OH2:2]"},
+                                         "bond_changes": [{"map_i": 1, "map_j": 2, "kind": "breaking"}]}))
+    assert compute_reactive_distance(put(tmp_path / "a.pdb", text), tmp_path / "m.json", "R")["mean"] == pytest.approx(1.4, abs=2e-3)
 
 
 def test_handoff_checks_the_atom_table(tmp_path):
@@ -309,6 +394,19 @@ def _md(tmp_path, text, components, chains=("A",), out="md"):
 def test_part_of_a_residue_cannot_be_a_component(tmp_path):
     with pytest.raises(ValueError, match="takes 1 of the 2 atoms"):
         _md(tmp_path, PROTEIN + methanol() + "END\n", [{"from": {"chain": "Q", "resseq": 7, "name": "O1"}, "smiles": "O"}])
+
+
+def test_insertion_codes_reach_mdflow(tmp_path):
+    """Residues 7 and 7A are two molecules, and both keep their names."""
+    waters = [{"from": {"chain": "Q", "resseq": 7}, "smiles": "O"},
+              {"from": {"chain": "Q", "resseq": 7, "icode": "A"}, "smiles": "O"}]
+    text = PROTEIN + atom(2, "O", "HOH", "Q", 7, (0, 0, 0), "O") + atom(3, "O", "HOH", "Q", 7, (5, 0, 0), "O", icode="A")
+    assert _md(tmp_path, text + "END\n", waters)["status"] == "ready_for_mdflow_prepare"
+    lines = [ln for ln in (tmp_path / "md/complex_md.pdb").read_text().splitlines() if ln[17:20] == "WAT"]
+    assert [(ln[21:27], float(ln[30:38])) for ln in lines] == [("Q   7 ", 0.0), ("Q   7A", 5.0)]
+    only = PROTEIN + atom(3, "O", "HOH", "Q", 7, (5, 0, 0), "O", icode="A") + "END\n"
+    _md(tmp_path, only, waters[:1], out="md2")          # the number alone is enough if there is no other
+    assert "WAT Q   7A" in (tmp_path / "md2/complex_md.pdb").read_text()
 
 
 def test_disulfide_named_only_by_conect_reaches_mdflow(tmp_path):

@@ -31,7 +31,7 @@ import re
 import shutil
 import string
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -126,7 +126,14 @@ def _select(atoms: list[Atom], sel: dict) -> list[Atom]:
         if "name" in sel and a.name != str(sel["name"]):
             continue
         out.append(a)
+    if "resseq" in sel and "icode" not in sel and any(not a.icode for a in out):
+        out = [a for a in out if not a.icode]       # 52 is 52 and not 52A, unless there is only 52A
     return out
+
+
+def _place(a: Atom) -> str:
+    """CHAIN:RESSEQ, with the insertion code: how a residue is named in the selectors."""
+    return f"{a.chain}:{a.resseq}{a.icode}"
 
 
 def parse_selector(sel: str) -> tuple[str, int, str]:
@@ -158,7 +165,7 @@ def _resolve_smarts_selector(sel: str, comp_mols: dict) -> str:
 
     head, smarts = sel.split("@smarts:", 1)
     chain, _, resseq = head.partition(":")
-    key = (chain.strip(), int(resseq))
+    key = f"{chain.strip()}:{resseq.strip()}"
     if key not in comp_mols:
         raise ValueError(f"restraint selector {sel!r}: {head} is not a component")
     patt = Chem.MolFromSmarts(smarts)
@@ -169,7 +176,7 @@ def _resolve_smarts_selector(sel: str, comp_mols: dict) -> str:
     if len(firsts) != 1:
         raise ValueError(f"restraint selector {sel!r}: the SMARTS's first atom matches "
                          f"{len(firsts)} atoms (need 1)")
-    return f"{key[0]}:{key[1]}@{c_atoms[firsts[0]].name}"
+    return f"{key}@{c_atoms[firsts[0]].name}"
 
 
 def _build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, resseq: int):
@@ -329,7 +336,7 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
         placed.append(Atom("HETATM", str(entry.get("name", a.name)), str(entry.get("resname", a.resname)),
                            out_chain, resseq, "", "", tf(a.xyz), element))
     # optional adjustment: target distance to listed donors, clearance from every other heavy atom
-    by_sel = {f"{a.chain}:{a.resseq}@{a.name}": a for a in out_atoms + placed}
+    by_sel = {f"{_place(a)}@{a.name}": a for a in out_atoms + placed}
     moved = []
     for (entry, _), atom in zip(picked, placed):
         adj = entry.get("adjust")
@@ -671,18 +678,22 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             raise ValueError(f"resname {resname!r} longer than 3 characters")
         chain = str(entry.get("chain") or res_atoms[0].chain)
         resseq = int(entry.get("resseq", res_atoms[0].resseq))
+        icode = "" if "resseq" in entry else res_atoms[0].icode
         c_atoms, bonds, charge, stereo, molh = _build_component(res_atoms, entry["smiles"], resname, chain, resseq)
+        for a in c_atoms:
+            a.icode = icode
+        place = f"{chain}:{resseq}{icode}"
         source = {(a.chain, a.resseq, a.icode, a.resname) for a in res_atoms}
         if source & used:
             raise ValueError(f"component selection {sel} repeats a residue that is already in use")
         used |= source
         if water:
             c_atoms, bonds = [a for a in c_atoms if not a.is_h], []
-            aliases[f"{chain}:{resseq}@{c_atoms[0].name}"] = f"{chain}:{resseq}@O"
+            aliases[f"{place}@{c_atoms[0].name}"] = f"{place}@O"
             c_atoms[0].name = "O"
-        if (chain, resseq) in comp_mols:
-            raise ValueError(f"two components are written as {chain}:{resseq}; give one another chain or resseq")
-        comp_mols[(chain, resseq)] = (molh, c_atoms)
+        if place in comp_mols:
+            raise ValueError(f"two components are written as {place}; give one another chain or resseq")
+        comp_mols[place] = (molh, c_atoms)
         if "charge" in entry and int(entry["charge"]) != charge:
             raise ValueError(f"component {resname}: SMILES charge {charge}, spec charge {entry['charge']}")
         # one residue name is one residue template in tleap: copies must be the same molecule
@@ -690,11 +701,11 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         signature = (charge, sorted((a.name, a.element.upper()) for a in c_atoms),
                      sorted(tuple(sorted((c_atoms[i].name, c_atoms[j].name))) for i, j in bonds))
         if same is not None and same["signature"] != signature:
-            raise ValueError(f"components {same['chain']}:{same['resseq']} and {chain}:{resseq} share the "
+            raise ValueError(f"components {same['place']} and {place} share the "
                              f"residue name {resname} but differ in charge, atoms or bonds; rename one")
-        stem = resname if same is None else f"{resname}_{chain}{resseq}"
+        stem = resname if same is None else f"{resname}_{chain}{resseq}{icode}"
         comp_pdb = out_dir / "components" / f"{stem}.pdb"
-        write_component_pdb(comp_pdb, c_atoms, bonds)
+        write_component_pdb(comp_pdb, [replace(a, icode="") for a in c_atoms], bonds)
         rec = {"resname": resname, "chain": chain, "resseq": resseq, "from": sel, "smiles": entry["smiles"],
                "net_charge": charge, "n_atoms": len(c_atoms), "n_h_added": sum(a.is_h for a in c_atoms),
                "stereo": stereo, "stereo_ok": all(s["ok"] for s in stereo), "pdb": f"components/{comp_pdb.name}"}
@@ -713,8 +724,9 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                 shutil.copyfile(src, out_dir / "components" / src.name)
             rec["parameters"] = {"prep": Path(entry["prep"]).name, "frcmod": Path(entry["frcmod"]).name,
                                  "supplied": True}
-        by_resname.setdefault(resname, {"signature": signature, "chain": chain, "resseq": resseq,
-                                        "record": rec})
+        if icode:
+            rec["icode"] = icode
+        by_resname.setdefault(resname, {"signature": signature, "place": place, "record": rec})
         comps.append(rec)
         out_atoms += c_atoms
         blocks.append(c_atoms)
@@ -737,7 +749,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     stereo_bad = [c["resname"] for c in comps if not c["stereo_ok"]]
     # restraints request
     restraints = spec.get("restraints") or []
-    by_sel = {f"{a.chain}:{a.resseq}@{a.name}": a for a in out_atoms}
+    by_sel = {f"{_place(a)}@{a.name}": a for a in out_atoms}
     req = []
     for r in restraints:
         sels = [_resolve_smarts_selector(s_, comp_mols) for s_ in r["atoms"]]

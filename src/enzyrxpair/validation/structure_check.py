@@ -74,8 +74,11 @@ class StructureValidationResult:
 def _load_mol_from_pdb(pdb: Path, *, proximityBonding: bool = True):
     from rdkit import Chem
 
-    mol = Chem.MolFromPDBFile(
-        str(pdb), removeHs=False, sanitize=False,
+    from ..receptor.curator import _resolve_altlocs
+
+    # RDKit reads blank and A alternate locations only: keep one per residue, whatever its letter
+    mol = Chem.MolFromPDBBlock(
+        _resolve_altlocs(Path(pdb).read_text())[0], removeHs=False, sanitize=False,
         proximityBonding=proximityBonding,
     )
     if mol is None:
@@ -494,6 +497,9 @@ def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: 
     if mine is None:
         return {**record, "ok": False, "failed": {"presence": {"error": "no such residue"}}}
     failed = {}
+    lengths = _check_bond_length(mine)
+    if not lengths.ok:
+        failed["bond_length"] = lengths.details
     ref = Chem.MolFromSmiles(smiles)
     try:
         heavy = Chem.RemoveHs(mine, sanitize=False)

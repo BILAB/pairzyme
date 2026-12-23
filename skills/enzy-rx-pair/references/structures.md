@@ -29,6 +29,13 @@ Explicit SSBOND/LINK, inter-residue CONECT, or mmCIF disulfide/covalent connecti
 because this path cannot preserve their full topology. Use an independently
 prepared, bond-validated receptor and keep the original connection evidence.
 
+To turn a crystal cofactor into another state (e.g. SAH into SAM), give the
+target as SMILES with explicit stereo to `enzyrxpair cofactor-state`. Matched
+atoms (MCS, or a `--map` CSV) keep their crystal coordinates; only missing atoms
+are placed, and the written residue is checked with `enzyrxpair check-stereo`
+(rdCIPLabeler; the legacy RDKit `_CIPCode` can invert the SAM sulfonium).
+Review the reported contacts of the added atoms.
+
 For docking, install the separate `[docking]` extra and provide external
 `gnina` and `obabel` executables, then run:
 

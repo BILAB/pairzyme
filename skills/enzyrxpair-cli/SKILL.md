@@ -20,6 +20,8 @@ Top-level commands are flat; run `enzyrxpair --help` for the installed list.
 | `curate` (+ verify) | Curate + RDKit substruct match against canonical SMILES | add `--verify-smiles 'CCO...'` (and `--ligand RES` if not auto-detected) | JSON output also carries `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` |
 | `validate` | Structural check against explicit ligand chemistry and 3D stereo | `enzyrxpair validate --complex-pdb C.pdb --smiles 'CCO' --ligand-chain X --cofactor-resname SAM --cofactor-atom-name CE` | JSON checks + atom_mapping table; exit 1 on any defect; cofactor distances are informational |
 | `run` | Map, then build/validate only with `--build-yaml` | `enzyrxpair run -r 'CCO>>CC=O' --protein-fasta P.fa --build-yaml build.yaml --out out/` | `out/{map/mapping.json, build/, validate/, SESSION_LOG.md, REPORT.md}` |
+| `cofactor-state` | Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM); MCS or `--map crystal_atom,target_index` CSV, matched atoms keep crystal coordinates, missing atoms placed with SMILES stereo | `enzyrxpair cofactor-state --pdb in.pdb --chain A --resseq 402 --resname SAH --smiles 'C[S@@+](CC[C@H](N)C(=O)O)C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O' --out-resname SAM --new-atom-names CE --out sam.pdb` | PDB with the residue renamed; JSON with mapping, added atoms and their closest protein atom (not moved), stereo check; exit 1 on stereo mismatch |
+| `check-stereo` | CIP label (rdCIPLabeler) of every SMILES stereocentre vs the 3D residue | `enzyrxpair check-stereo --pdb receptor.pdb --resname SAM --smiles '<SAM SMILES>'` | JSON per residue and centre; exit 1 on any mismatch or unassigned centre |
 
 ## Common flag conventions
 

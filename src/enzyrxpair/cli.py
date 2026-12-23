@@ -2728,5 +2728,75 @@ def add_ligand_conect_cli(
     )
 
 
+@cli.command("cofactor-state")
+@click.option("--pdb", "pdb_in", type=click.Path(exists=True, path_type=Path), required=True,
+              help="PDB containing the cofactor residue (e.g. a crystal receptor).")
+@click.option("--chain", required=True, help="chain ID of the residue")
+@click.option("--resseq", type=int, required=True, help="residue number of the residue")
+@click.option("--resname", required=True, help="residue name in the PDB (e.g. SAH)")
+@click.option("--smiles", required=True,
+              help="target state as SMILES with explicit stereo (e.g. SAM)")
+@click.option("--out-resname", required=True, help="residue name to write (e.g. SAM)")
+@click.option("--map", "map_csv", type=click.Path(exists=True, path_type=Path), default=None,
+              help="CSV crystal_atom,target_index (0-based SMILES heavy-atom index); "
+                   "replaces the MCS mapping")
+@click.option("--new-atom-names", default=None,
+              help="comma-separated names for the added atoms in SMILES order (e.g. CE)")
+@click.option("--any-element", is_flag=True, help="let the MCS match any element")
+@click.option("--min-mcs-fraction", type=float, default=0.75, show_default=True,
+              help="minimum MCS size as a fraction of the larger heavy-atom count")
+@click.option("--out", "out_pdb", type=click.Path(path_type=Path), required=True,
+              help="output PDB")
+def cofactor_state_cli(pdb_in: Path, chain: str, resseq: int, resname: str, smiles: str,
+                       out_resname: str, map_csv: Path | None, new_atom_names: str | None,
+                       any_element: bool, min_mcs_fraction: float, out_pdb: Path) -> None:
+    """Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM).
+
+    Matched atoms keep their crystal coordinates and names; only the missing
+    atoms are placed (constrained embedding, SMILES stereo enforced). Prints a
+    JSON report (mapping, added atoms with the closest protein heavy atom,
+    stereo check). Added atoms are not moved; review their contacts.
+    Exit status 1 if the stereo check of the written residue fails.
+    """
+    from .receptor.cofactor_state import build_cofactor_state
+
+    names = [n.strip() for n in new_atom_names.split(",")] if new_atom_names else None
+    try:
+        rep = build_cofactor_state(pdb_in, chain, resseq, resname, smiles, out_pdb,
+                                   out_resname, mapping_csv=map_csv, new_atom_names=names,
+                                   any_element=any_element, min_fraction=min_mcs_fraction)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(rep, indent=2))
+    raise SystemExit(0 if rep["stereo"]["ok"] else 1)
+
+
+@cli.command("check-stereo")
+@click.option("--pdb", "pdb_in", type=click.Path(exists=True, path_type=Path), required=True,
+              help="PDB containing the residue")
+@click.option("--resname", required=True, help="residue name to check")
+@click.option("--smiles", required=True, help="reference SMILES with explicit stereo")
+@click.option("--chain", default=None, help="limit to this chain")
+@click.option("--resseq", type=int, default=None, help="limit to this residue number")
+@click.option("--map", "map_csv", type=click.Path(exists=True, path_type=Path), default=None,
+              help="CSV crystal_atom,target_index; replaces the MCS mapping")
+@click.option("--any-element", is_flag=True, help="let the MCS match any element")
+def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
+                     resseq: int | None, map_csv: Path | None, any_element: bool) -> None:
+    """Compare the 3D CIP label (rdCIPLabeler) of every stereocentre with the SMILES.
+
+    Exit status 1 on any mismatch or unassigned centre.
+    """
+    from .receptor.cofactor_state import check_stereo
+
+    try:
+        res = check_stereo(pdb_in, smiles, resname, chain=chain, resseq=resseq,
+                           mapping_csv=map_csv, any_element=any_element)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+    raise SystemExit(0 if all(r["ok"] for r in res) else 1)
+
+
 if __name__ == "__main__":  # pragma: no cover
     cli()

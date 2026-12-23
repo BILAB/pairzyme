@@ -50,7 +50,7 @@ def contact_continuity(states: list[Structure], *, contact_cutoff: float = 4.5) 
     if len(states) < 2:
         return 0.0
 
-    def contacts(structure: Structure) -> set[tuple[str, int]]:
+    def contacts(structure: Structure) -> set[tuple[str, int, str]]:
         block = select_reactive_block(structure)
         if not block:
             return set()
@@ -67,7 +67,7 @@ def contact_continuity(states: list[Structure], *, contact_cutoff: float = 4.5) 
         diff = ligand_coords[:, None, :] - protein_coords[None, :, :]
         dist = np.linalg.norm(diff, axis=-1)
         close = np.where(dist.min(axis=0) < contact_cutoff)[0]
-        return {(protein_atoms[k][1].resname, protein_atoms[k][1].resseq) for k in close}
+        return {protein_atoms[k][1].residue_key for k in close}
 
     contact_sets = [contacts(s) for s in states]
     discontinuity = 0.0

@@ -68,8 +68,9 @@ def _heavy_view_with_orig_idx(sdf_mol: "Mol") -> "Mol":
     """
     from rdkit import Chem
 
-    _tag_orig_idx(sdf_mol)
-    return Chem.RemoveHs(sdf_mol)
+    copy = Chem.Mol(sdf_mol)
+    _tag_orig_idx(copy)
+    return Chem.RemoveHs(copy)
 
 
 def _match_rmsd(smiles_mol: "Mol", sdf_heavy: "Mol", match: tuple[int, ...]) -> float:
@@ -90,6 +91,25 @@ def _match_rmsd(smiles_mol: "Mol", sdf_heavy: "Mol", match: tuple[int, ...]) -> 
         dp = d_conf.GetAtomPosition(sdf_heavy_idx)
         sq += (sp.x - dp.x) ** 2 + (sp.y - dp.y) ** 2 + (sp.z - dp.z) ** 2
     return (sq / n) ** 0.5
+
+
+def _molecular_matches(query: "Mol", target: "Mol", *, max_matches: int = 1000):
+    """Match complete graphs and require any stereochemistry specified by the query."""
+    from rdkit import Chem
+
+    if (query.GetNumAtoms(), query.GetNumBonds()) != (target.GetNumAtoms(), target.GetNumBonds()):
+        return ()
+    props = lambda atom: (atom.GetAtomicNum(), atom.GetIsotope(), atom.GetFormalCharge())
+    expected = [props(a) for a in query.GetAtoms()]
+    params = Chem.SubstructMatchParameters()
+    params.useChirality = True
+    params.useEnhancedStereo = True
+    params.uniquify = False
+    params.maxMatches = max_matches
+    params.setExtraFinalCheck(
+        lambda mol, match: all(props(mol.GetAtomWithIdx(j)) == expected[i] for i, j in enumerate(match))
+    )
+    return target.GetSubstructMatches(query, params)
 
 
 def bridge_smiles_to_sdf(
@@ -126,14 +146,9 @@ def bridge_smiles_to_sdf(
             f"symmetry_strategy must be auto|warn|fail, got {symmetry_strategy!r}"
         )
 
-    from rdkit import Chem
-
-    smiles_heavy = Chem.RemoveHs(smiles_mol)
+    smiles_heavy = _heavy_view_with_orig_idx(smiles_mol)
     sdf_heavy = _heavy_view_with_orig_idx(sdf_mol)
-    # uniquify=False so symmetric atoms surface as multiple candidate matches
-    # (uniquify=True collapses every permutation of the same atom set into one,
-    # which would silently mask the tie-break path this helper exists to drive).
-    matches = sdf_heavy.GetSubstructMatches(smiles_heavy, uniquify=False)
+    matches = _molecular_matches(smiles_heavy, sdf_heavy)
     if not matches:
         raise ValueError(
             "bridge_smiles_to_sdf: no SubstructMatch between SMILES Mol "
@@ -173,5 +188,6 @@ def bridge_smiles_to_sdf(
     out: dict[int, int] = {}
     for smi_heavy_idx, sdf_heavy_idx in enumerate(match):
         sdf_row = sdf_heavy.GetAtomWithIdx(sdf_heavy_idx).GetIntProp("orig_idx")
-        out[smi_heavy_idx] = int(sdf_row)
+        smi_row = smiles_heavy.GetAtomWithIdx(smi_heavy_idx).GetIntProp("orig_idx")
+        out[smi_row] = sdf_row
     return out

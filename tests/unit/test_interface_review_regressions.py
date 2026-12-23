@@ -65,12 +65,6 @@ def test_curated_accepts_complete_element_preserving_mapping():
         "[CH3:1][OH:2]>>[CH2:1]=[O:2]")
 
 
-def test_worked_mapping_example_parses_and_preserves_elements():
-    text = (Path(__file__).parents[2] / "skills/pairzyme-stage3-curated/SKILL.md").read_text()
-    block = text.split("例 (cqsB1", 1)[1].split("```", 2)[1]
-    assert helper("build_curated_rxn.py").mode_validate("".join(block.split()))
-
-
 def test_cif_extraction_multiatom_round_trip(tmp_path):
     mod = helper("extract_lig_from_cif.py")
     atoms = [(el, ["HETATM", str(i+1), el, "?", "?", "LIG_B", "B", "1", "?", "?",
@@ -173,7 +167,9 @@ def test_build_rp_cli_requires_every_move_to_resolve(tmp_path, monkeypatch, comp
     atoms, _ = ap._parse_pdb(path)
     sdf = tmp_path / "s.sdf"
     Chem.MolToMolFile(Chem.MolFromSmiles("C"), str(sdf))
-    mapped = "[CH4:1].[CH4:2].[CH4:3]>>[CH4:1].[CH4:2].[CH4:3]"
+    cofactor = tmp_path / "cofactor.sdf"
+    Chem.MolToMolFile(Chem.MolFromSmiles("CC"), str(cofactor))
+    mapped = "[CH4:1].[CH3:2][CH3:3]>>[CH4:1].[CH3:2][CH3:3]"
     def canonicalize(source, sub, dest, **kw):
         dest.write_text(source.read_text())
         return {"unmapped": 0}
@@ -185,9 +181,10 @@ def test_build_rp_cli_requires_every_move_to_resolve(tmp_path, monkeypatch, comp
     monkeypatch.setattr(ap, "resolve_map_to_pdb", lambda *a: {
         i+1: atom_ for i, atom_ in enumerate(atoms) if complete or i != 2})
     args = ["build-rp", "--r-complex", str(path), "--ref-pdb", str(path),
+            "--substrate-resname", "GPP", "--cofactor-resname", "SAM",
             "--curated-mapped-rxn", mapped, "--out", str(out)]
     for flag in ["--substrate-sdf", "--cofactor-sdf", "--product-substrate-sdf", "--product-cofactor-sdf"]:
-        args.extend([flag, str(sdf)])
+        args.extend([flag, str(cofactor if "cofactor" in flag else sdf)])
     result = CliRunner().invoke(cli, args)
     assert (result.exit_code == 0) == complete, result.output
     assert (out / "P_complex.pdb").exists() == complete

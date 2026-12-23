@@ -1,31 +1,21 @@
-"""Level 1 reaction-center success metric.
-
-Compares an PairZyme candidate (state_a_pdb, state_b_pdb) against the QM/MM
-oracle (oracle_a_pdb, oracle_b_pdb) for one elementary edge. Atom ordering is
-assumed shared *within* each pair (candidate vs oracle may differ); the
-forming / breaking bond pairs are inferred from the oracle and looked up in
-the candidate by atom name + resname + resseq.
-
-This is the first measuring stick: scoring / docking / AF3 modules can plug
-in here to verify that their output reproduces the oracle reaction-center
-geometry.
-"""
+"""Compare candidate structures with QM/MM reference geometries."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from ..defaults import DEFAULT_HEAVY_ATOM_RMSD_THRESH_A, DEFAULT_RXN_CENTER_RMSD_THRESH_A
 from .qmmm_oracle import (
-    STANDARD_AMINO_ACIDS,
-    WATER_RESNAMES,
     BondChange,
     Structure,
     infer_reaction_center,
     parse_pdb,
+    parse_residue_id,
+    reacting_water_residues,
     select_reactive_block,
 )
 
@@ -56,86 +46,81 @@ def _canon_name(name: str) -> str:
     return n
 
 
-def _is_reactive_residue(resname: str) -> bool:
-    return resname not in STANDARD_AMINO_ACIDS and resname not in WATER_RESNAMES
-
-
 @dataclass
 class Level1Result:
     success: bool
-    heavy_atom_rmsd_a: float | None  # candidate-A vs oracle-A, reactive block
+    heavy_atom_rmsd_a: float | None
     heavy_atom_rmsd_b: float | None
-    reaction_center_distance_errors: list[float]  # |candidate - oracle| per BondChange
+    reaction_center_distance_errors: list[float]
     bond_changes_used: list[BondChange]
     notes: list[str]
-    # C-P3 typed status: distinguishes dataset condition (no heavy reaction
-    # at endpoints — e.g. GCPII NLN glyco-Asn) from genuine geometry
-    # failure. Pipelines should classify on this, not parse `notes`.
-    status: str = "scored"  # scored / no_reaction_at_endpoints /
-                            # oracle_no_reactive_block / matching_gap
-    # C-P2 distinct pass fields: `success` is the conjunction of two
-    # orthogonal gates. Exposing them separately lets a consumer tell
-    # "reaction chemistry reproduced but conformer differs (expected by
-    # the cross-method calibration)" from "reaction centre wrong (real
-    # failure)". None == the gate could not be evaluated (no bond
-    # located / no reactive block / unmatched candidate side).
-    reaction_center_pass: bool | None = None  # geom_ok (rxn-centre dist)
-    rmsd_pass: bool | None = None             # rmsd_ok (heavy-block RMSD)
+    status: str = "scored"
+    reaction_center_pass: bool | None = None
+    rmsd_pass: bool | None = None
+    extra_heavy_atoms_a: list[str] = field(default_factory=list)
+    extra_heavy_atoms_b: list[str] = field(default_factory=list)
 
 
-def _block_keys(structure: Structure):
-    """Build idx→key, key→idx for the *reactive block only* (non-protein,
-    non-water). Bare ``(resname, canon-name)`` for unique-in-block atoms;
-    ``(resname, canon-name, occurrence_ordinal)`` for the colliding ones
-    (occurrence = running count within block file-order, identical between
-    oracle and candidate when they share the same generation/order).
+def _match_block(
+    candidate: Structure, oracle: Structure, block: list[int], residue_map: dict, selected_residues: set,
+) -> tuple[dict[int, int], list[str]]:
+    """Match by residue identity, or by name when a residue is unique on both sides."""
+    selected = {oracle.atoms[i].residue_key for i in block}
+    candidate_block = select_reactive_block(
+        candidate, reactive_residues={residue_map.get(key, key) for key in selected_residues},
+    )
 
-    Why hybrid: bare 2-tuple worked for substrate+cofactor blocks where
-    every (resname, atom) is unique (bezA/COMT/VIM1) but silently first-
-    wins-collapsed on multi-copy blocks (SHMT 108 atoms → 54 keys, GCPII
-    239 → 63), so geometrically perfect candidates scored 17–32 A RMSD
-    against themselves. Hybrid keeps the bare key for unique cases
-    (bezA/COMT/VIM1 byte-identical to the previous behaviour) and adds
-    ordinal disambiguation only where bare collides.
-    """
-    from collections import defaultdict
+    def by_residue(structure, indices):
+        groups = defaultdict(list)
+        for i in indices:
+            groups[structure.atoms[i].residue_key].append(i)
+        return groups
 
-    bare = {}
-    order = []
-    counts: dict[tuple[str, str], int] = defaultdict(int)
-    for i, a in enumerate(structure.atoms):
-        if not _is_reactive_residue(a.resname):
+    ref_groups = by_residue(oracle, block)
+    cand_groups = by_residue(candidate, candidate_block)
+    residue_pairs = {}
+    for key in selected:
+        target = residue_map.get(key, key)
+        if target not in cand_groups:
             continue
-        k = (a.resname, _canon_name(a.name))
-        bare[i] = k
-        counts[k] += 1
-        order.append(i)
-    seen: dict[tuple[str, str], int] = defaultdict(int)
-    idx_to_key: dict[int, tuple] = {}
-    n_col = 0
-    for i in order:
-        k = bare[i]
-        if counts[k] == 1:
-            idx_to_key[i] = k
-        else:
-            seen[k] += 1
-            idx_to_key[i] = (k[0], k[1], seen[k])
-            n_col += 1
-    key_to_idx = {v: k for k, v in idx_to_key.items()}
-    return idx_to_key, key_to_idx, n_col
+        ref_name = oracle.atoms[ref_groups[key][0]].resname
+        cand_name = candidate.atoms[cand_groups[target][0]].resname
+        if key in residue_map or (target not in residue_map.values() and ref_name == cand_name):
+            residue_pairs[key] = target
+    remaining_refs = selected - residue_pairs.keys() - residue_map.keys()
+    remaining_cands = cand_groups.keys() - set(residue_pairs.values())
 
+    def by_name(structure, groups, keys):
+        names = defaultdict(list)
+        for key in keys:
+            names[structure.atoms[groups[key][0]].resname].append(key)
+        return names
 
-def _atom_key(atoms, idx: int) -> tuple[str, str]:
-    """Legacy bare key (no block disambiguation). Use ``_block_keys`` for
-    collision-safe lookup; kept for any external caller."""
-    a = atoms[idx]
-    return (a.resname, _canon_name(a.name))
+    left = by_name(oracle, ref_groups, remaining_refs)
+    right = by_name(candidate, cand_groups, remaining_cands)
+    for name in left.keys() & right.keys():
+        if len(left[name]) == len(right[name]) == 1:
+            residue_pairs[left[name][0]] = right[name][0]
 
+    def atom_key(atom):
+        return _canon_name(atom.name), atom.element.upper()
 
-def _index_by_key(structure: Structure) -> dict:
-    """Collision-safe reactive-block lookup (delegates to ``_block_keys``)."""
-    _, key_to_idx, _ = _block_keys(structure)
-    return key_to_idx
+    pairs = {}
+    for ref_key, cand_key in residue_pairs.items():
+        ref_atoms = defaultdict(list)
+        cand_atoms = defaultdict(list)
+        for i in ref_groups[ref_key]:
+            ref_atoms[atom_key(oracle.atoms[i])].append(i)
+        for j in cand_groups[cand_key]:
+            cand_atoms[atom_key(candidate.atoms[j])].append(j)
+        for key in ref_atoms.keys() & cand_atoms.keys():
+            if len(ref_atoms[key]) == len(cand_atoms[key]) == 1:
+                pairs[ref_atoms[key][0]] = cand_atoms[key][0]
+
+    used = set(pairs.values())
+    extra_atoms = (candidate.atoms[j] for j in candidate_block if j not in used)
+    extras = [f"{a.residue_id}/{a.name}" for a in extra_atoms]
+    return pairs, extras
 
 
 def _kabsch_rmsd(p: np.ndarray, q: np.ndarray) -> float:
@@ -150,34 +135,10 @@ def _kabsch_rmsd(p: np.ndarray, q: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
 
 
-def _heavy_block_rmsd(
-    cand: Structure, oracle: Structure, indices_oracle: list[int]
-) -> tuple[float | None, int]:
-    """Kabsch-superposed RMSD over matched reactive-block atoms.
-
-    The candidate and a QM/MM oracle live in unrelated coordinate frames
-    (different MD snapshot / docking origin), so a raw-coordinate RMSD is a
-    ~15 A frame artifact, not a geometry error. We superpose the matched
-    reactive block (substrate + cofactor + metal) and report the intrinsic
-    conformational disagreement. Also returns the unmatched-atom count so a
-    name-mapping gap is not misread as a wrong structure.
-    """
-    oracle_idx_to_key, _, _ = _block_keys(oracle)
-    _, cand_key_to_idx, _ = _block_keys(cand)
-    cand_coords: list[np.ndarray] = []
-    oracle_coords: list[np.ndarray] = []
-    unmatched = 0
-    for i in indices_oracle:
-        key = oracle_idx_to_key.get(i)
-        j = cand_key_to_idx.get(key) if key is not None else None
-        if j is None or cand.atoms[j].element.upper() != oracle.atoms[i].element.upper():
-            unmatched += 1
-            continue
-        cand_coords.append(cand.atoms[j].coord)
-        oracle_coords.append(oracle.atoms[i].coord)
-    if len(cand_coords) < 3:
-        return None, unmatched
-    return _kabsch_rmsd(np.array(cand_coords), np.array(oracle_coords)), unmatched
+def _heavy_block_rmsd(candidate: Structure, oracle: Structure, pairs: dict[int, int]) -> float | None:
+    if not pairs:
+        return None
+    return _kabsch_rmsd(candidate.coords(list(pairs.values())), oracle.coords(list(pairs)))
 
 
 def evaluate_level1(
@@ -188,105 +149,77 @@ def evaluate_level1(
     *,
     rxn_center_thresh_a: float = DEFAULT_RXN_CENTER_RMSD_THRESH_A,
     heavy_atom_thresh_a: float = DEFAULT_HEAVY_ATOM_RMSD_THRESH_A,
+    reactive_residues: tuple[str, ...] = (),
+    residue_map: dict[str, str] | None = None,
 ) -> Level1Result:
-    cand_a = parse_pdb(candidate_a_pdb)
-    cand_b = parse_pdb(candidate_b_pdb)
-    oracle_a = parse_pdb(oracle_a_pdb)
-    oracle_b = parse_pdb(oracle_b_pdb)
+    """Compare both endpoints. Select participating residues by ``CHAIN:RESSEQ``."""
+    selected = {parse_residue_id(v) for v in reactive_residues}
+    mapping = {parse_residue_id(k): parse_residue_id(v) for k, v in (residue_map or {}).items()}
+    if len(mapping) != len(residue_map or {}) or len(mapping) != len(set(mapping.values())):
+        raise ValueError("residue_map must give one distinct candidate residue per reference residue")
 
-    notes: list[str] = []
-    block = select_reactive_block(oracle_a)
-    if not block:
-        notes.append("oracle has no non-protein heavy atoms; cannot infer rxn center")
-        return Level1Result(
-            False, None, None, [], [], notes,
-            status="oracle_no_reactive_block",
-            reaction_center_pass=None, rmsd_pass=None,
-        )
-
-    bonds = infer_reaction_center(oracle_a, oracle_b, indices=block)
-    if not bonds:
-        notes.append("no forming / breaking bond detected in oracle")
-
-    oracle_a_idx_to_key, _, oracle_a_n_col = _block_keys(oracle_a)
-    oracle_b_idx_to_key, _, _ = _block_keys(oracle_b)
-    _, cand_a_lookup, _ = _block_keys(cand_a)
-    _, cand_b_lookup, _ = _block_keys(cand_b)
-    if oracle_a_n_col:
-        notes.append(
-            f"reactive block has {oracle_a_n_col} colliding bare-key atoms "
-            "(multi-copy substrate / glycopeptide); using occurrence-ordinal "
-            "disambiguation — assumes oracle and candidate share block order"
-        )
-    rxn_errors: list[float] = []
-    bonds_used: list[BondChange] = []
-    for bc in bonds:
-        key_i = oracle_a_idx_to_key.get(bc.atom_i)
-        key_j = oracle_a_idx_to_key.get(bc.atom_j)
-        ai = cand_a_lookup.get(key_i)
-        aj = cand_a_lookup.get(key_j)
-        bi = cand_b_lookup.get(oracle_b_idx_to_key.get(bc.atom_i))
-        bj = cand_b_lookup.get(oracle_b_idx_to_key.get(bc.atom_j))
-        if None in (ai, aj, bi, bj):
-            continue
-        if any(candidate.element.upper() != reference.element.upper() for candidate, reference in (
-            (cand_a.atoms[ai], oracle_a.atoms[bc.atom_i]),
-            (cand_a.atoms[aj], oracle_a.atoms[bc.atom_j]),
-            (cand_b.atoms[bi], oracle_b.atoms[bc.atom_i]),
-            (cand_b.atoms[bj], oracle_b.atoms[bc.atom_j]),
-        )):
-            continue
-        cand_da = float(np.linalg.norm(cand_a.atoms[ai].coord - cand_a.atoms[aj].coord))
-        cand_db = float(np.linalg.norm(cand_b.atoms[bi].coord - cand_b.atoms[bj].coord))
-        rxn_errors.append(abs(cand_da - bc.distance_a))
-        rxn_errors.append(abs(cand_db - bc.distance_b))
-        bonds_used.append(bc)
-
-    rmsd_a, unmatched_a = _heavy_block_rmsd(cand_a, oracle_a, block)
-    block_b = select_reactive_block(oracle_b)
-    rmsd_b, unmatched_b = _heavy_block_rmsd(cand_b, oracle_b, block_b)
-    if unmatched_a or unmatched_b:
-        notes.append(
-            f"{unmatched_a}/{len(block)} (A) and {unmatched_b}/{len(block_b)} (B) "
-            "oracle reactive-block atoms had no (resname, canonical-name) match "
-            "with matching element in the candidate; comparison is incomplete"
-        )
-    if bonds and not bonds_used:
-        notes.append(
-            "no oracle reaction-centre bond could be located in the candidate "
-            "by atom name; reaction-centre error not evaluated (matching gap, "
-            "not necessarily a wrong structure)"
-        )
-
-    geom_ok = bool(rxn_errors) and max(rxn_errors) <= rxn_center_thresh_a
-    rmsd_ok = (
-        rmsd_a is not None
-        and rmsd_b is not None
-        and rmsd_a <= heavy_atom_thresh_a
-        and rmsd_b <= heavy_atom_thresh_a
+    cand_a, cand_b, oracle_a, oracle_b = map(
+        parse_pdb, (candidate_a_pdb, candidate_b_pdb, oracle_a_pdb, oracle_b_pdb),
     )
+    if len(oracle_a.atoms) != len(oracle_b.atoms):
+        raise ValueError("reference endpoints must have equal atom counts and preserved atom order")
+    for reference, candidate in ((oracle_a, cand_a), (oracle_b, cand_b)):
+        ref_keys = {a.residue_key for a in reference.atoms}
+        cand_keys = {a.residue_key for a in candidate.atoms}
+        if selected - ref_keys:
+            raise ValueError("reactive_residues must name an existing CHAIN:RESSEQ in both references")
+        if mapping.keys() - ref_keys or set(mapping.values()) - cand_keys:
+            raise ValueError("residue_map must use existing CHAIN:RESSEQ identifiers in both endpoints")
+
+    selected.update(reacting_water_residues(oracle_a, oracle_b))
+    block_a = select_reactive_block(oracle_a, reactive_residues=selected)
+    block_b = select_reactive_block(oracle_b, reactive_residues=selected)
+    if not block_a:
+        return Level1Result(
+            False, None, None, [], [], ["reference has no reactive heavy atoms"],
+            status="oracle_no_reactive_block",
+        )
+
+    bonds = infer_reaction_center(oracle_a, oracle_b, indices=block_a)
+    pairs_a, extra_a = _match_block(cand_a, oracle_a, block_a, mapping, selected)
+    pairs_b, extra_b = _match_block(cand_b, oracle_b, block_b, mapping, selected)
+    errors = []
+    bonds_used = []
+    for bond in bonds:
+        i, j = bond.atom_i, bond.atom_j
+        if i in pairs_a and j in pairs_a and i in pairs_b and j in pairs_b:
+            da = np.linalg.norm(cand_a.atoms[pairs_a[i]].coord - cand_a.atoms[pairs_a[j]].coord)
+            db = np.linalg.norm(cand_b.atoms[pairs_b[i]].coord - cand_b.atoms[pairs_b[j]].coord)
+            errors.extend((float(abs(da - bond.distance_a)), float(abs(db - bond.distance_b))))
+            bonds_used.append(bond)
+
+    rmsd_a = _heavy_block_rmsd(cand_a, oracle_a, pairs_a)
+    rmsd_b = _heavy_block_rmsd(cand_b, oracle_b, pairs_b)
+    missing_a = len(block_a) - len(pairs_a)
+    missing_b = len(block_b) - len(pairs_b)
+    complete_block = not (missing_a or missing_b or extra_a or extra_b)
     complete_center = len(bonds_used) == len(bonds)
-    complete_block = not (unmatched_a or unmatched_b)
+    notes = []
+    if not bonds:
+        notes.append("no forming or breaking bond detected in the reference")
+    if missing_a or missing_b:
+        notes.append(f"unmatched reference heavy atoms: A {missing_a}/{len(block_a)}, B {missing_b}/{len(block_b)}")
+    if extra_a or extra_b:
+        notes.append(f"extra candidate heavy atoms: A {', '.join(extra_a) or 'none'}, B {', '.join(extra_b) or 'none'}")
     if not complete_center:
         notes.append(f"only {len(bonds_used)}/{len(bonds)} reaction-centre bonds matched; unassessed")
-    success = geom_ok and rmsd_ok and complete_center and complete_block
 
-    # Overall acceptance requires complete centre and block comparisons.
-    if not bonds:
-        status = "no_reaction_at_endpoints"   # GCPII-class (NLN 17.7 A)
-    elif not complete_center or not complete_block:
+    rxn_pass = max(errors) <= rxn_center_thresh_a if complete_center and errors else None
+    rmsd_pass = (max(rmsd_a, rmsd_b) <= heavy_atom_thresh_a
+                 if complete_block and rmsd_a is not None and rmsd_b is not None else None)
+    if not complete_center or not complete_block:
         status = "matching_gap"
+    elif not bonds:
+        status = "no_reaction_at_endpoints"
     else:
         status = "scored"
-
-    # A partial RMSD or partial bond comparison is diagnostic only.
-    rxn_pass: bool | None = geom_ok if rxn_errors and complete_center else None
-    rmsd_pass_val: bool | None = (
-        rmsd_ok if complete_block and (rmsd_a is not None and rmsd_b is not None) else None
-    )
-
     return Level1Result(
-        success, rmsd_a, rmsd_b, rxn_errors, bonds_used, notes,
-        status=status,
-        reaction_center_pass=rxn_pass, rmsd_pass=rmsd_pass_val,
+        bool(rxn_pass and rmsd_pass), rmsd_a, rmsd_b, errors, bonds_used, notes,
+        status=status, reaction_center_pass=rxn_pass, rmsd_pass=rmsd_pass,
+        extra_heavy_atoms_a=extra_a, extra_heavy_atoms_b=extra_b,
     )

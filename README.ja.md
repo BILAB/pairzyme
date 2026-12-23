@@ -57,7 +57,7 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 | `preflight` | 依存関係と path の読み取り専用の検査 | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | 姿勢の集合と、診断用の R/P の組み合わせ | [pair diagnostics](docs/pair_diagnostics.md) |
 | `build-rp` / `project-curated` | 反応座標に沿った R → P の射影 | [pair diagnostics](docs/pair_diagnostics.md) |
-| `validate-oracle` | QM/MM の参照構造との反応中心の比較 | [pair diagnostics](docs/pair_diagnostics.md) |
+| `validate-oracle` | 反応に関わる水を含め、反応中心を QM/MM の参照構造と比較 | [pair diagnostics](docs/pair_diagnostics.md) |
 
 すべてのオプションは `pairzyme <subcommand> --help` で表示されます。
 

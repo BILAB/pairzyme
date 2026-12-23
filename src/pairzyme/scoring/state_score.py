@@ -124,7 +124,7 @@ def _metal_coordination_term(
     mc = structure.coords(metal_idx)
     diff = lc[:, None, :] - mc[None, :, :]
     dist = np.linalg.norm(diff, axis=-1)
-    return float(np.sum(dist < coord_distance))
+    return float(np.count_nonzero((dist < coord_distance).any(axis=1)))
 
 
 def score_state(

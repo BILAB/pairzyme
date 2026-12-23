@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 class AtomFlowEntry(TypedDict, total=False):
     map_num: int
     sym: str
+    isotope: int
     side: str           # "R" / "P" / "both"
     nbrs_R: list[int]   # for stationary / migrating
     nbrs_P: list[int]   # for stationary / migrating
@@ -73,6 +74,7 @@ def _atoms_by_map_num(mol) -> dict[int, dict]:
         out.setdefault(m, {
             "idx": a.GetIdx(),
             "sym": a.GetSymbol(),
+            "isotope": a.GetIsotope(),
             "nbrs": tuple(nbrs),
         })
     return out
@@ -119,6 +121,7 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
             migrating.append({
                 "map_num": m,
                 "sym": r_by_map[m]["sym"],
+                "isotope": r_by_map[m]["isotope"],
                 "side": "both",
                 "nbrs_R": list(r_nbrs),
                 "nbrs_P": list(p_nbrs),
@@ -129,6 +132,7 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
         leaving.append({
             "map_num": m,
             "sym": r_by_map[m]["sym"],
+            "isotope": r_by_map[m]["isotope"],
             "side": "R",
             "nbrs_R": list(r_by_map[m]["nbrs"]),
         })
@@ -138,6 +142,7 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
         arriving.append({
             "map_num": m,
             "sym": p_by_map[m]["sym"],
+            "isotope": p_by_map[m]["isotope"],
             "side": "P",
             "nbrs_P": list(p_by_map[m]["nbrs"]),
         })
@@ -149,7 +154,8 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
         if a.GetSymbol() == "H" or a.GetAtomMapNum() != 0:
             continue
         untracked_R_atoms.append({
-            "map_num": 0, "sym": a.GetSymbol(), "side": "R",
+            "map_num": 0, "sym": a.GetSymbol(),
+            "isotope": a.GetIsotope(), "side": "R",
             "nbrs_R": sorted(
                 n.GetAtomMapNum() for n in a.GetNeighbors() if n.GetAtomMapNum() != 0
             ),
@@ -158,7 +164,8 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
         if a.GetSymbol() == "H" or a.GetAtomMapNum() != 0:
             continue
         untracked_P_atoms.append({
-            "map_num": 0, "sym": a.GetSymbol(), "side": "P",
+            "map_num": 0, "sym": a.GetSymbol(),
+            "isotope": a.GetIsotope(), "side": "P",
             "nbrs_P": sorted(
                 n.GetAtomMapNum() for n in a.GetNeighbors() if n.GetAtomMapNum() != 0
             ),
@@ -209,7 +216,7 @@ def infer_cross_fragment_migration(
 ) -> list[tuple[AtomFlowEntry, AtomFlowEntry]]:
     """Cross-fragment migration heuristic: element-and-count balance.
 
-    For each element, pair leaving and arriving atoms 1:1 (greedy). This
+    Pair leaving and arriving atoms by element and isotope. This
     is the "physical mass conservation" assumption: an atom that vanishes
     from one fragment in R reappears in another fragment in P with the
     same element.
@@ -227,15 +234,15 @@ def infer_cross_fragment_migration(
 
     by_el_R = defaultdict(list)
     for a in flow.get("leaving", []):
-        by_el_R[a["sym"]].append(a)
+        by_el_R[(a["sym"], a.get("isotope", 0))].append(a)
     # Also include untracked R atoms as candidates for "leaving / migrating"
     for a in flow.get("untracked_R_atoms", []):
-        by_el_R[a["sym"]].append(a)
+        by_el_R[(a["sym"], a.get("isotope", 0))].append(a)
     by_el_P = defaultdict(list)
     for a in flow.get("arriving", []):
-        by_el_P[a["sym"]].append(a)
+        by_el_P[(a["sym"], a.get("isotope", 0))].append(a)
     for a in flow.get("untracked_P_atoms", []):
-        by_el_P[a["sym"]].append(a)
+        by_el_P[(a["sym"], a.get("isotope", 0))].append(a)
 
     pairs = []
     for el, r_list in by_el_R.items():

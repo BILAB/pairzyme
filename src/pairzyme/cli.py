@@ -873,14 +873,18 @@ def validate(
               help="max |candidate - oracle| reaction-centre distance error (A)")
 @click.option("--heavy-atom-thresh", type=float,
               default=DEFAULT_HEAVY_ATOM_RMSD_THRESH_A, show_default=True,
-              help="max Kabsch reactive-block RMSD vs oracle (A); cross-method "
-                   "calibration knob (plan v3 §9)")
+              help="maximum superposed heavy-atom RMSD from the reference (A)")
+@click.option("--reactive-residue", "reactive_residues", multiple=True,
+              help="include a participating residue as CHAIN:RESSEQ; repeat as needed")
+@click.option("--residue-map", "residue_maps", multiple=True,
+              help="reference-to-candidate CHAIN:RESSEQ=CHAIN:RESSEQ; repeat as needed")
 @click.option("--out", "out_path", default=None,
               type=click.Path(path_type=Path),
               help="optional JSON output; stdout if omitted")
 def validate_oracle(
     candidate_a: Path, candidate_b: Path, oracle_a: Path, oracle_b: Path,
     rxn_center_thresh: float, heavy_atom_thresh: float, out_path: Path | None,
+    reactive_residues: tuple[str, ...], residue_maps: tuple[str, ...],
 ) -> None:
     """Level-1 reaction-centre gate: compare an PairZyme R/P (or any edge)
     candidate against the QM/MM oracle for one elementary edge.
@@ -892,25 +896,37 @@ def validate_oracle(
     """
     from .validation.reaction_success import evaluate_level1
 
-    res = evaluate_level1(
-        candidate_a, candidate_b, oracle_a, oracle_b,
-        rxn_center_thresh_a=rxn_center_thresh,
-        heavy_atom_thresh_a=heavy_atom_thresh,
-    )
+    from .validation.qmmm_oracle import parse_residue_id
+
+    residue_map = {}
+    for value in residue_maps:
+        try:
+            reference, candidate = value.split("=")
+            parse_residue_id(reference)
+            parse_residue_id(candidate)
+        except ValueError as exc:
+            raise click.BadParameter("use CHAIN:RESSEQ=CHAIN:RESSEQ", param_hint="--residue-map") from exc
+        if reference in residue_map:
+            raise click.BadParameter("give one mapping per reference residue", param_hint="--residue-map")
+        residue_map[reference] = candidate
+    for residue in reactive_residues:
+        try:
+            parse_residue_id(residue)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--reactive-residue") from exc
+    try:
+        res = evaluate_level1(
+            candidate_a, candidate_b, oracle_a, oracle_b,
+            rxn_center_thresh_a=rxn_center_thresh,
+            heavy_atom_thresh_a=heavy_atom_thresh,
+            reactive_residues=reactive_residues, residue_map=residue_map,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc).replace("reactive_residues", "--reactive-residue")
+                                   .replace("residue_map", "--residue-map")) from exc
     payload = {
         "success": res.success,
-        # C-P3: typed status. Pipelines should branch on this rather than
-        # parsing notes/strings. `no_reaction_at_endpoints` is the GCPII
-        # dataset condition (locked: NLN glyco-Asn 17.7 A from nucleophile,
-        # honest-exclude), not a geometry failure — distinct from
-        # `matching_gap` (oracle has bonds, none located in candidate by
-        # name) or `oracle_no_reactive_block` (no non-protein heavy atoms).
         "status": res.status,
-        # C-P2: distinct gate fields. `success` is their conjunction
-        # (back-compat); use these to tell "reaction chemistry reproduced
-        # but conformer differs (expected by cross-method calibration)"
-        # from "reaction centre wrong (real failure)". None when the
-        # gate couldn't be evaluated (no bond / no matched atoms).
         "reaction_center_pass": res.reaction_center_pass,
         "rmsd_pass": res.rmsd_pass,
         "heavy_atom_rmsd_a": res.heavy_atom_rmsd_a,
@@ -923,6 +939,8 @@ def validate_oracle(
         ],
         "thresholds": {"rxn_center_a": rxn_center_thresh,
                        "heavy_atom_a": heavy_atom_thresh},
+        "extra_heavy_atoms_a": res.extra_heavy_atoms_a,
+        "extra_heavy_atoms_b": res.extra_heavy_atoms_b,
         "notes": res.notes,
     }
     if out_path is not None:
@@ -1226,10 +1244,9 @@ def pair_prepare(
     default=None,
     help=(
         "Explicit reactive-atom pairs spanning any chains. "
-        "Format: 'RES1/NAME1-RES2/NAME2,RES1/NAME1-RES2/NAME2'. "
-        "Example for bezA: 'SAM/CE-GPP/C7,GPP/C4-GPP/C2'. "
-        "Overrides ``bond_changes_named`` from map.json. Each name must "
-        "resolve uniquely in both states; numeric AAM indices alone are insufficient."
+        "Format: '[forming=|breaking=]RES/ATOM-RES/ATOM', comma separated. "
+        "Use CHAIN:RESSEQ for RES or a unique residue name. The default is forming. "
+        "Overrides bond_changes_named from --map-json."
     ),
 )
 def pair_search(
@@ -1284,8 +1301,10 @@ def pair_search(
     )
     from .scoring.pair_reactive import load_atom_pairs_from_map, parse_atom_pairs_arg
 
-    explicit_pairs = parse_atom_pairs_arg(bond_atoms) if bond_atoms else None
-    map_pairs = explicit_pairs or load_atom_pairs_from_map(map_json)
+    try:
+        map_pairs = parse_atom_pairs_arg(bond_atoms) if bond_atoms else load_atom_pairs_from_map(map_json)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     k = top_k if top_k is not None else DEFAULT_PAIR_SEARCH_TOP_K
     w_r = w_rmsd if w_rmsd is not None else DEFAULT_PAIR_SEARCH_W_RMSD
     w_x = w_react if w_react is not None else DEFAULT_PAIR_SEARCH_W_REACT
@@ -1302,32 +1321,25 @@ def pair_search(
             "Run `pairzyme build` per (predictor, recv, state, strategy) first."
         )
 
-    # Score every (R, P) combination. For 1k×1k = 1M pairs the dominant cost
-    # is Kabsch + reactive-distance per pair; keep the heap small via select_top_k.
+    clashes = {}
+    if w_c:
+        from .docking.coupled import count_clashes
+
+        clashes = {pose.complex_pdb: count_clashes(pose.complex_pdb, ligand_chain_id=ligand_chain)
+                   for pose in r_poses + p_poses}
+
     candidates: list[tuple[float, dict]] = []
     for r in r_poses:
         for p in p_poses:
-            ps = pair_score(
-                r,
-                p,
-                map_json,
-                w_rmsd=w_r,
-                w_react=w_x,
-                w_clash=w_c,
-                nac_target_a=nac,
-                bond_target_a=bond,
-                atom_pairs=map_pairs,
-            )
-            candidates.append(
-                (
-                    ps.total,
-                    {
-                        "r": r,
-                        "p": p,
-                        "score": ps,
-                    },
+            try:
+                ps = pair_score(
+                    r, p, map_json, w_rmsd=w_r, w_react=w_x, w_clash=w_c,
+                    nac_target_a=nac, bond_target_a=bond, atom_pairs=map_pairs,
+                    clash_r=clashes.get(r.complex_pdb, 0), clash_p=clashes.get(p.complex_pdb, 0),
                 )
-            )
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
+            candidates.append((ps.total, {"r": r, "p": p, "score": ps}))
 
     best = select_top_k(candidates, k=k, score_fn=lambda x: x[0])
 
@@ -1428,8 +1440,8 @@ def pair_search(
               type=click.Path(path_type=Path, exists=True),
               help="name authority (CCD / crystal / QM-MM oracle) for "
                    "canonicalising the docked ligand")
-@click.option("--substrate-resname", default="GPP", show_default=True)
-@click.option("--cofactor-resname", default="SAM", show_default=True,
+@click.option("--substrate-resname", required=True, help="residue name of the substrate in --ref-pdb")
+@click.option("--cofactor-resname", required=True,
               help="cofactor residue name as it appears in the docked complex")
 @click.option("--oracle-a", default=None, type=click.Path(path_type=Path),
               help="QM/MM oracle state-A; enables deterministic reconcile close")
@@ -1454,7 +1466,7 @@ def pair_search(
               type=click.Path(path_type=Path, exists=True),
               help="opt-in: JSON list of literature/agent-derived metal "
                    'coordination specs, e.g. [{"element":"MG","resname":'
-                   '"MG","donor_atoms":[["GPP","O1B"],["ASP","OD1"]]}]. '
+                   '"MG","donor_atoms":[["X:1","O1"],["A:42","OD1"]]}]. '
                    "No structure file needed; takes precedence over "
                    "--metal-source.")
 @click.option("--out", "out_dir", required=True,
@@ -1482,6 +1494,7 @@ def build_rp(
     from .docking.aam_projection import (
         canonicalize_ligand_names,
         derive_atom_moves,
+        pair_mapped_fragments,
         place_metals,
         project_state,
         reconcile_moves_with_oracle,
@@ -1490,9 +1503,47 @@ def build_rp(
         select_reaction_moves,
     )
 
+    def load_sdf(path, option):
+        try:
+            supplier = Chem.SDMolSupplier(str(path), removeHs=False)
+            mol = supplier[0] if len(supplier) == 1 else None
+        except (OSError, ValueError):
+            mol = None
+        if mol is None:
+            raise click.BadParameter("supply an SDF containing one readable molecule", param_hint=option)
+        return mol
+
+    sub = load_sdf(substrate_sdf, "--substrate-sdf")
+    cof = load_sdf(cofactor_sdf, "--cofactor-sdf")
+    product_sdfs = [load_sdf(product_cofactor_sdf, "--product-cofactor-sdf"),
+                    load_sdf(product_substrate_sdf, "--product-substrate-sdf")]
+
+    def check_graphs(mapped_rxn):
+        reactant, product = mapped_rxn.split(">>", 1)
+        for side, mols, options in (
+            (reactant, [cof, sub], "--cofactor-sdf and --substrate-sdf"),
+            (product, product_sdfs, "--product-cofactor-sdf and --product-substrate-sdf"),
+        ):
+            try:
+                pair_mapped_fragments(side, mols)
+            except ValueError as exc:
+                raise click.ClickException(f"{options}: {exc}. Supply SDFs and a mapping of the same molecules.") from exc
+
+    if curated_mapped_rxn is not None:
+        if ">>" not in curated_mapped_rxn:
+            raise click.BadParameter("write mapped reactants>>products", param_hint="--curated-mapped-rxn")
+        check_graphs(curated_mapped_rxn)
+    sel = select_reaction_moves(
+        reactant_sdfs=[cof, sub], product_sdfs=product_sdfs, curated_mapped_rxn=curated_mapped_rxn,
+    )
+    check_graphs(sel.mapped_rxn)
     out_dir.mkdir(parents=True, exist_ok=True)
-    sdf = lambda p: Chem.SDMolSupplier(str(p), removeHs=False)[0]  # noqa: E731
-    sub, cof = sdf(substrate_sdf), sdf(cofactor_sdf)
+    mapping_check = sanity_check_mapping(sel.mapped_rxn)
+    if not mapping_check["atom_mapping_valid"]:
+        (out_dir / "build_rp.json").write_text(_json.dumps({
+            "status": "invalid_atom_mapping", "mapping_check": mapping_check,
+        }, indent=2))
+        raise click.ClickException("build-rp requires complete unique element/isotope-preserving atom maps")
 
     r_canon = out_dir / "R_canon.pdb"
     canon = canonicalize_ligand_names(
@@ -1506,31 +1557,22 @@ def build_rp(
 
     metal_report = None
     if metal_spec is not None or metal_source is not None:
-        # place catalytic metal(s) into R_canon BEFORE projection, so the
-        # minimum-perturbation P inherits them verbatim (metal is not a
-        # reaction-centre atom). Anchored on the docked substrate's
-        # coordinating atoms (frame-correct); first-shell relax = downstream.
-        _spec = (_json.loads(Path(metal_spec).read_text())
-                 if metal_spec is not None else None)
-        metal_report = place_metals(
-            r_canon, metal_source, r_canon, spec=_spec)
+        try:
+            spec = _json.loads(metal_spec.read_text()) if metal_spec is not None else None
+        except _json.JSONDecodeError as exc:
+            raise click.BadParameter("supply a JSON list of metal entries", param_hint="--metal-spec") from exc
+        if metal_spec is not None and not isinstance(spec, list):
+            raise click.BadParameter("supply a JSON list of metal entries", param_hint="--metal-spec")
+        try:
+            metal_report = place_metals(r_canon, metal_source, r_canon, spec=spec)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         if any(mm["status"] != "ok" for mm in metal_report["metals"]):
             click.echo(
                 "build-rp: metal placement status not all 'ok' — see "
                 "build_rp.json (downstream pre-opt should refine the "
                 "first shell)", err=True)
 
-    sel = select_reaction_moves(
-        reactant_sdfs=[cof, sub],
-        product_sdfs=[sdf(product_cofactor_sdf), sdf(product_substrate_sdf)],
-        curated_mapped_rxn=curated_mapped_rxn,
-    )
-    mapping_check = sanity_check_mapping(sel.mapped_rxn)
-    if not mapping_check["atom_mapping_valid"]:
-        (out_dir / "build_rp.json").write_text(_json.dumps({
-            "status": "invalid_atom_mapping", "mapping_check": mapping_check,
-        }, indent=2))
-        raise click.ClickException("build-rp requires complete unique element/isotope-preserving atom maps")
     moves, move_warnings = derive_atom_moves(sel.mapped_rxn, ignore_h=True)
     m2p = resolve_map_to_pdb(
         r_canon, {substrate_resname: sub, cofactor_resname: cof},
@@ -1567,10 +1609,6 @@ def build_rp(
             "Use skill pairzyme-reaction-mapping for agent judgement, or "
             "pass --oracle-a/-b / --curated-mapped-rxn."
         )
-        # B-P1 fail-loud: distrusted auto with neither oracle nor curated
-        # silently writes a fabricated-move P_complex.pdb with exit 0 today.
-        # Symmetric with the oracle-branch raise above: refuse by default,
-        # unless the caller explicitly opts in to the unvalidated output.
         if sel.source != "auto" and curated_mapped_rxn is None:
             report["status"] = "UNJUDGED_AUTO_MAP"
             (out_dir / "build_rp.json").write_text(
@@ -1641,23 +1679,11 @@ def build_rp(
               default=None, help="optional report JSON output")
 def project_curated_cli(r_pdb: Path, spec: Path, out_pdb: Path,
                         report_json: Path | None):
-    """Apply a curated-mechanism spec to project R -> P.
+    """Apply a curated projection to the reactant complex.
 
-    Use when the auto-mapper / D-P3 single-group-transfer invariant
-    refuses (multi-step reactions, multi-fragment byproducts: KASIII
-    Claisen + decarboxylation, etc). Intramolecular ring closure is unsupported.
-    The agent writes a JSON spec from the
-    literature mechanism; this command applies it deterministically.
-
-    Spec atom keys are (resname, atom_name) as they appear in the input
-    PDB. form_bonds rigid-translate the entire resname1 residue so
-    atom1 lands at distance `length` from atom2. drop_atoms are
-    REMOVED from the output (small-molecule byproducts that leave the
-    complex). rename_atoms rewrite resname/atom_name fields (use to
-    relabel a donor minus leaving group as the product residue).
-
-    Caveat: this is the manual / agent-curated path; chemical validity
-    is the caller's responsibility (no oracle reconcile).
+    Select atoms by CHAIN:RESSEQ and atom name. A unique residue name also
+    works. A forming bond translates the first residue to the target distance.
+    Dropping or renaming atoms also updates their connection records.
     """
     import json as _json
     from .docking.aam_projection import project_curated

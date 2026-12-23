@@ -8,8 +8,8 @@ allowed-tools: Read Grep Glob Bash
 # Projecting R to P with known bond changes
 
 `build-rp` and `project-curated` move the reacting atoms of a docked R complex to their product positions and leave
-everything else in place. The result is a diagnostic geometry, or a starting point for a path search. It is not relaxed,
-has no CONECT records, and does not go to MD.
+everything else in place. The result is a diagnostic geometry, or a starting point for a path search. It is not relaxed
+and does not go to MD.
 
 For a pair that goes on to MD, use `pairzyme build` with every molecule listed under `states:` (`docs/docking.md`). It
 handles several molecules, leaving groups and reacting residues, relaxes P and checks each molecule.
@@ -67,7 +67,8 @@ python extract_lig_from_cif.py --cif model.cif --target-heavy 14 --target-resnam
 
 ## `project-curated`
 
-Atoms are named by residue name and atom name as in the input PDB, and each name must occur once.
+Atoms are named by residue and atom name as in the input structure. The residue is its name, if that is unique, or
+`CHAIN:RESSEQ` with the insertion code, if any (`A:42B`).
 
 ```json
 {
@@ -87,7 +88,8 @@ pairzyme project-curated --r-pdb complex_R.pdb --spec spec.json --out-pdb comple
 ```
 
 The donor residue is moved as a rigid body until the new bond has the given length, dropped atoms are removed, and atoms
-are renamed. A ring closure inside one molecule is not supported.
+are renamed. Connection records follow: those of renamed atoms are kept, those of dropped atoms and broken bonds are
+removed. A ring closure inside one molecule is not supported.
 
 ## Afterwards
 

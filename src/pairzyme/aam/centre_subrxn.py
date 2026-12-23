@@ -1,26 +1,4 @@
-"""D-P1: reaction-centre coupled sub-SMILES.
-
-`_split_per_fragment_pairs` (auto_mapper.py) destroys intermolecular
-group-transfer reactions: the per-fragment leg sees only one half of the
-donor/acceptor coupling and either (a) fabricates a topology that the
-multi leg never agrees with (-> self-inconsistent backend) or
-(b) hits the RXNMapper 512-token cap when both halves of a big-cofactor
-pair are forced into one string.
-
-This module provides an alternative compaction: for each matched
-(R_frag, P_frag) pair compute a heavy-atom MCS, keep only the fragments
-that have unmapped (reacting) atoms, and within those keep atoms within
-`radius` bonds of any unmapped atom. The cross-fragment "." is preserved
-so donor and acceptor stay in ONE coupled reaction string -- compact
-enough to fit RXNMapper's tokeniser, complete enough that the migrating
-atom is in scope on both sides.
-
-The function is candidate-only: wire as an opt-in 4th pseudo-backend in
-``map_reaction_auto(mappers=(...,"centre"))`` so the existing 3-backend
-vote / `_flow_signature` / `n_backends_consistent` / `select_reaction_moves`
-distrust gate stay byte-identical when not opted in. bezA / COMT / VIM1
-validated paths are unaffected by import alone.
-"""
+"""Compact a reaction to the neighbourhood of its changing atoms."""
 
 from __future__ import annotations
 
@@ -93,6 +71,7 @@ def reaction_centre_subrxn(
     # side, keep its counterpart on the other side, so the kept subset
     # is mass-balanced (the migrating-group heavy multiset matches on
     # both sides by construction).
+    pairs_by_atom: dict[int, int] = {}
     keep_r_by_frag: list[set[int]] = []
     keep_p_by_frag: list[set[int]] = []
     for ri, pi, r_orig_indices, p_orig_indices, smarts, n_mcs in pairs:
@@ -148,6 +127,7 @@ def reaction_centre_subrxn(
             r_keep, p_keep = r_keep_new, p_keep_new
             if not grew:
                 break
+        pairs_by_atom.update((r_orig_indices[i], p_orig_indices[j]) for i, j in r2p_local.items())
         # Translate to ORIGINAL r_mol / p_mol indices.
         keep_r_by_frag.append({r_orig_indices[i] for i in r_keep})
         keep_p_by_frag.append({p_orig_indices[i] for i in p_keep})
@@ -163,10 +143,10 @@ def reaction_centre_subrxn(
     r_kept_total = {i for s in keep_r_by_frag for i in s}
     p_kept_total = {i for s in keep_p_by_frag for i in s}
     r_formula = Counter(
-        r_mol.GetAtomWithIdx(i).GetSymbol() for i in r_kept_total
+        (r_mol.GetAtomWithIdx(i).GetAtomicNum(), r_mol.GetAtomWithIdx(i).GetIsotope()) for i in r_kept_total
     )
     p_formula = Counter(
-        p_mol.GetAtomWithIdx(i).GetSymbol() for i in p_kept_total
+        (p_mol.GetAtomWithIdx(i).GetAtomicNum(), p_mol.GetAtomWithIdx(i).GetIsotope()) for i in p_kept_total
     )
     if r_formula != p_formula:
         log.debug(
@@ -175,12 +155,13 @@ def reaction_centre_subrxn(
         )
         return None
 
-    # Build the side SMILES one frag at a time so the "." boundaries are
-    # preserved (`PathToSubmol` collapses a multi-frag set into one Mol,
-    # but keeps the disconnected components -- and `MolToSmiles` then
-    # renders them with ".").
-    r_sub = _submol_from_atoms(r_mol, r_kept_total)
-    p_sub = _submol_from_atoms(p_mol, p_kept_total)
+    r_caps = _cut_bond_orders(r_mol, r_kept_total)
+    p_caps = _cut_bond_orders(p_mol, p_kept_total)
+    if ({pairs_by_atom.get(i): cuts for i, cuts in r_caps.items()} != p_caps
+            or any(i not in pairs_by_atom for i in r_caps)):
+        return None
+    r_sub = _submol_from_atoms(r_mol, r_kept_total, r_caps)
+    p_sub = _submol_from_atoms(p_mol, p_kept_total, p_caps)
     if r_sub is None or p_sub is None:
         return None
 
@@ -253,36 +234,38 @@ def _close_aromatic_rings(mol, atom_indices: set[int]) -> set[int]:
     return out
 
 
-def _submol_from_atoms(mol, atom_indices: set[int]):
-    """Build a submol from the given atom indices, preserving every
-    internal bond. Returns None if the result would be empty.
+def _cut_bond_orders(mol, kept: set[int]) -> dict[int, list[float]]:
+    cuts: dict[int, list[float]] = {}
+    for i in kept:
+        bonds = sorted(b.GetBondTypeAsDouble() for b in mol.GetAtomWithIdx(i).GetBonds()
+                       if b.GetOtherAtomIdx(i) not in kept)
+        if bonds:
+            cuts[i] = bonds
+    return cuts
 
-    Uses ``RWMol`` surgery rather than ``PathToSubmol`` because the
-    latter takes BOND ids and silently drops isolated atoms (we want
-    every kept atom in the output, even those that became isolated when
-    their neighbours were pruned -- they encode an atom-count signal the
-    downstream mapper uses).
-    """
-    if not atom_indices:
-        return None
+
+def _submol_from_atoms(mol, kept: set[int], cuts: dict[int, list[float]]):
+    """Replace cut bond valence with hydrogens and preserve charge and radical count."""
     from rdkit import Chem
 
     rw = Chem.RWMol(mol)
-    # Remove atoms NOT in the kept set, in descending index order so
-    # subsequent removals do not invalidate prior indices.
-    drop = sorted(
-        [i for i in range(mol.GetNumAtoms()) if i not in atom_indices],
-        reverse=True,
-    )
-    for i in drop:
-        rw.RemoveAtom(i)
-    if rw.GetNumAtoms() == 0:
-        return None
+    for i, orders in cuts.items():
+        if any(order not in (1, 2, 3) for order in orders):
+            return None
+        atom = rw.GetAtomWithIdx(i)
+        atom.SetNumExplicitHs(atom.GetTotalNumHs() + int(sum(orders)))
+        atom.SetNoImplicit(True)
+    for i in reversed(range(mol.GetNumAtoms())):
+        if i not in kept:
+            rw.RemoveAtom(i)
     try:
         Chem.SanitizeMol(rw)
-    except Exception:  # noqa: BLE001
-        # Fallback for partially-pruned valences; rdkit can render a
-        # non-sanitised mol to SMILES (the downstream mapper handles
-        # the parse). Skip sanitisation rather than dropping the result.
-        pass
+    except ValueError:
+        return None
+    for i, capped in zip(sorted(kept), rw.GetAtoms()):
+        original = mol.GetAtomWithIdx(i)
+        if (capped.GetNumRadicalElectrons() != original.GetNumRadicalElectrons()
+                or capped.GetFormalCharge() != original.GetFormalCharge()
+                or capped.GetTotalValence() != original.GetTotalValence()):
+            return None
     return rw

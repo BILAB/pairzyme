@@ -72,7 +72,8 @@ R/S centre and E/Z bond is compared with the 3D structure. A mismatch gives
 `status: stereo_mismatch` and exit 1; fix the structure or the SMILES before
 MD. Every residue of the complex must be a component or be listed under `omit`,
 so that no metal or cofactor is lost unnoticed; a metal ion is a component with
-a SMILES such as `[Mg+2]`. Disulfides are passed on as SSBOND records. Metals
+a SMILES such as `[Mg+2]`, and a water (`O`) is passed on as a water of the
+solvent model. Disulfides are passed on as SSBOND records. Metals
 and waters absent from the structure are copied from a cited model by a local
 backbone fit and can be moved to a target distance from named donors; an atom
 that coordinates the metal but is not named stops the command. Protein residues can be given an AMBER protonation state

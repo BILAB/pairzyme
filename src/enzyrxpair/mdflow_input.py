@@ -483,6 +483,16 @@ def _ssbond_line(k: int, a: Atom, b: Atom) -> str:
             f"CYS {b.chain or ' '} {b.resseq:4d}{b.icode or ' '}\n")
 
 
+def _in_chain(residue: list[Atom], atoms: list[Atom]) -> bool:
+    """True if a peptide bond joins the residue to another one."""
+    from .validation.qmmm_oracle import PEPTIDE_BOND_A
+
+    own = {(a.chain, a.resseq, a.icode) for a in residue}
+    return any({a.name, b.name} == {"N", "C"} and np.linalg.norm(a.xyz - b.xyz) < PEPTIDE_BOND_A
+               for a in residue if a.name in {"N", "C"}
+               for b in atoms if b.name in {"N", "C"} and (b.chain, b.resseq, b.icode) not in own)
+
+
 def _modified_residues(spec: dict, atoms: list[Atom], chains: list[str]) -> list[dict]:
     """``protein.modified`` entries with their atoms: residues of the chain with their own parameters."""
     out = []
@@ -491,7 +501,7 @@ def _modified_residues(spec: dict, atoms: list[Atom], chains: list[str]) -> list
         hits = [a for a in atoms if a.chain == chain and str(a.resseq) == resseq]
         if not hits or chain not in chains:
             raise ValueError(f"protein.modified: no residue {entry.get('residue')!r} in protein.chains")
-        if not {"N", "CA", "C"} <= {a.name for a in hits}:
+        if not _in_chain(hits, atoms):
             raise ValueError(f"protein.modified: {entry['residue']} is not part of the protein chain")
         if not (entry.get("prep") and entry.get("frcmod")):
             raise ValueError(f"protein.modified: give prep and frcmod for {entry['residue']}; a residue of "
@@ -601,19 +611,21 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     comps = []
     comp_mols: dict = {}
     by_resname: dict[str, dict] = {}
+    aliases: dict[str, str] = {}        # atoms renamed for the force field: selector -> selector
     for entry in spec.get("components") or []:
         sel = entry["from"]
         res_atoms = [a for a in _select(atoms, sel) if a.record in ("ATOM", "HETATM")]
-        if {"N", "CA", "C"} <= {a.name for a in res_atoms} and any(
-                a.name == "N" and b.name == "C" and np.linalg.norm(a.xyz - b.xyz) < 1.6
-                or a.name == "C" and b.name == "N" and np.linalg.norm(a.xyz - b.xyz) < 1.6
-                for a in res_atoms for b in protein):
+        if _in_chain(res_atoms, protein):
             raise ValueError(f"component selection {sel} is a residue of the protein chain; list it under "
                              "protein.modified with its prep and frcmod")
         keys = {(a.chain, a.resseq, a.resname) for a in res_atoms}
         if len(keys) != 1:
             raise ValueError(f"component selection {sel} matches {len(keys)} residues, need exactly 1")
         resname = str(entry.get("resname") or res_atoms[0].resname)
+        water = _is_water(str(entry.get("smiles", "")))
+        if water:
+            # a water of the reaction is a water of the solvent model, which adds its hydrogens
+            resname = "WAT"
         if len(resname) > 3:
             raise ValueError(f"resname {resname!r} longer than 3 characters")
         chain = str(entry.get("chain") or res_atoms[0].chain)
@@ -623,6 +635,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         if source & used:
             raise ValueError(f"component selection {sel} repeats a residue that is already in use")
         used |= source
+        if water:
+            c_atoms, bonds = [a for a in c_atoms if not a.is_h], []
+            aliases[f"{chain}:{resseq}@{c_atoms[0].name}"] = f"{chain}:{resseq}@O"
+            c_atoms[0].name = "O"
         if (chain, resseq) in comp_mols:
             raise ValueError(f"two components are written as {chain}:{resseq}; give one another chain or resseq")
         comp_mols[(chain, resseq)] = (molh, c_atoms)
@@ -645,8 +661,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             if same["record"].get("parameters"):
                 rec["parameters"] = {**same["record"]["parameters"], "shared_with": same["record"]["pdb"]}
         elif len(c_atoms) == 1:
-            # monatomic ion: the residue and its parameters come with the md-flow force field
-            rec["parameters"] = {"force_field_ion": True}
+            # monatomic ion or water: the residue and its parameters come with the md-flow force field
+            rec["parameters"] = {"force_field_water" if water else "force_field_ion": True}
         elif parameterize_components:
             rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin,
                                              str(entry.get("charge_method", "abcg2")))
@@ -684,6 +700,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     req = []
     for r in restraints:
         sels = [_resolve_smarts_selector(s_, comp_mols) for s_ in r["atoms"]]
+        sels = [aliases.get(s_, s_) for s_ in sels]
         missing = [s for s in sels if s not in by_sel]
         if missing:
             raise ValueError(f"restraint atoms not in complex_md.pdb: {missing}")
@@ -746,6 +763,14 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                                 if p.is_file()}
     (out_dir / "mdflow_input.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
+
+
+def _is_water(smiles: str) -> bool:
+    from rdkit import Chem
+
+    mol = Chem.MolFromSmiles(smiles)
+    return (mol is not None and mol.GetNumHeavyAtoms() == 1 and Chem.GetFormalCharge(mol) == 0
+            and Chem.MolToSmiles(Chem.RemoveHs(mol)) == "O")
 
 
 def _merge(a: dict, b: dict) -> dict:

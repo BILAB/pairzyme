@@ -31,6 +31,7 @@ from ..defaults import DEFAULT_KEEP_STATIC_ENTITIES
 from ..validation.qmmm_oracle import (
     STANDARD_AMINO_ACIDS,
     WATER_RESNAMES,
+    chain_residues,
     parse_pdb,
 )
 
@@ -330,10 +331,7 @@ def curate_receptor(
     text, altlocs = _resolve_altlocs(read_as_pdb_text(in_pdb))
     connections = _connection_records(text)
     header = [ln for ln in text.splitlines() if ln.startswith(("SSBOND", "LINK"))]
-    backbone: dict[str, set[str]] = {}
-    for line in text.splitlines():
-        if line.startswith(("ATOM", "HETATM")):
-            backbone.setdefault(line[17:27], set()).add(line[12:16].strip())
+    in_chain = chain_residues([ln for ln in text.splitlines() if ln.startswith(("ATOM", "HETATM"))])
     removed: dict[str, int] = {}
     for raw_line in text.splitlines():
         line = raw_line + "\n"
@@ -366,7 +364,7 @@ def curate_receptor(
             if _is_static_entity(resname, keep_static):
                 static_kept.add(resname)
             continue
-        if {"N", "CA", "C"} <= backbone[line[17:27]]:
+        if line[17:27] in in_chain:
             raise ValueError(
                 f"residue {line[17:27].strip()} is a modified amino acid that curation would "
                 "remove from the chain; pass --keep-resname to keep it or --drop-resname to remove it")

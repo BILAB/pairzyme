@@ -95,6 +95,32 @@ def parse_pdb(path: Path | str) -> Structure:
     return Structure(atoms=atoms)
 
 
+PEPTIDE_BOND_A = 1.7
+
+
+def chain_residues(lines: list[str]) -> set[str]:
+    """Columns 18-27 of the residues that a peptide bond joins to another residue.
+
+    Atom names do not tell: SAM, SAH and free amino acids also have N, CA and C.
+    ``lines`` are ATOM / HETATM records.
+    """
+    ends: dict[str, list[tuple[str, np.ndarray]]] = {"N": [], "C": []}
+    for line in lines:
+        name = line[12:16].strip()
+        if name in ends and line[16:17] in {" ", "A", ""}:
+            ends[name].append((line[17:27], np.array([float(line[i:i + 8]) for i in (30, 38, 46)])))
+    if not ends["N"] or not ends["C"]:
+        return set()
+    carbon = np.array([p for _, p in ends["C"]])
+    out = set()
+    for key, p in ends["N"]:
+        d = np.linalg.norm(carbon - p, axis=1)
+        for k in np.nonzero(d < PEPTIDE_BOND_A)[0]:
+            if ends["C"][k][0] != key:
+                out |= {key, ends["C"][k][0]}
+    return out
+
+
 def _guess_element(atom_name: str) -> str:
     """Fallback element guess from PDB atom name (column 76 missing)."""
     stripped = atom_name.strip()

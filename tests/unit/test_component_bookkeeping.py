@@ -256,3 +256,43 @@ def test_cofactor_state_that_only_removes_atoms(tmp_path):
     rep = build_cofactor_state(path, "L", 1, "DMA", "[O-]P(=O)([O-])OP(=O)([O-])[O-]",
                                tmp_path / "out.pdb", "PPI", mapping_csv=table)
     assert rep["added_atoms"] == [] and len(rep["removed_atoms"]) == 5 and rep["stereo"]["ok"]
+
+
+def test_cofactor_with_amino_acid_atom_names_is_not_part_of_the_chain(tmp_path):
+    """SAM and SAH contain N, CA and C; only a peptide bond makes a residue part of the chain."""
+    from enzyrxpair.docking.assembly import load_components, parse_entry
+    from enzyrxpair.validation.qmmm_oracle import chain_residues
+
+    smiles = "NC(C=O)CCSC"
+    atoms = _pdb_of(smiles, "SAM", "A", 301, 40, (30, 0, 0))
+    names = {0: "N  ", 1: "CA ", 2: "C  "}
+    atoms = [ln[:13] + names.get(k, ln[13:16]) + ln[16:] for k, ln in enumerate(atoms)]
+    protein = [*_residue(1, "GLY", "A", 1, (0, 0, 0)), *_residue(5, "ASP", "A", 2, (3.8, 0, 0))]
+    assert chain_residues([*protein, *atoms]) == {"GLY A   1 ", "ASP A   2 "}
+    mapped = "[NH2:1][CH:2]([CH:3]=[O:4])[CH2:5][CH2:6][S:7][CH3:8]"
+    (comp,) = load_components("R", [parse_entry("receptor:A:301")], mapped, "\n".join([*protein, *atoms]), seed_state=True)
+    assert not comp.linked and comp.names[0] == "N"
+    # it is a component for md-flow, and curation keeps or reports it like any other cofactor
+    path = tmp_path / "complex.pdb"
+    path.write_text("\n".join([*protein, *atoms, "END"]) + "\n")
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(yaml.safe_dump({"complex": "complex.pdb", "protein": {"chains": ["A"]}, "components": [
+        {"from": {"chain": "A", "resseq": 301}, "smiles": smiles}]}))
+    assert build_mdflow_input(spec, tmp_path / "a")["components"][0]["resname"] == "SAM"
+    res = curate_receptor(path, tmp_path / "b", source_mode="apo", keep_static=["MG"])
+    pocket = json.loads((tmp_path / "b" / "pocket.json").read_text())
+    assert pocket["other_residues_removed"] == {"SAM": len(atoms)} and "SAM" not in res.receptor_pdb.read_text()
+
+
+def test_water_of_the_reaction_uses_the_water_model(tmp_path):
+    water = _pdb_of("O", "HOH", "Y", 1, 60, (12, 0, 0))
+    ligands = [*_pdb_of("CCO", "LIG", "X", 1, 10, (9, 9, 9)), *water]
+    comps = [{"from": {"chain": "X"}, "smiles": "CCO"}, {"from": {"chain": "Y"}, "smiles": "O", "resname": "HOH"}]
+    m = build_mdflow_input(_complex(tmp_path, ligands, comps, restraints=[
+        {"atoms": ["X:1@O1", "Y:1@O1"], "r2": 2.5, "r3": 3.0, "r4": 5.0, "k": 10.0}]), tmp_path / "a")
+    assert m["components"][1]["parameters"] == {"force_field_water": True}
+    lines = [ln for ln in (tmp_path / "a" / "complex_md.pdb").read_text().splitlines() if ln[17:20] == "WAT"]
+    assert len(lines) == 1 and lines[0][12:16].strip() == lines[0][76:78].strip() == "O"
+    request = json.loads((tmp_path / "a" / "restraints.request.json").read_text())
+    assert request[0]["atoms"][1]["selector"] == "Y:1@O"
+    assert not any("WAT" in step for step in m["next"])

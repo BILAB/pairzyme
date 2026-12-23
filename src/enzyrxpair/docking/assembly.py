@@ -49,7 +49,6 @@ from ..validation.structure_check import METALS as _METALS
 
 log = logging.getLogger(__name__)
 
-_BACKBONE = {"N", "CA", "C"}
 
 
 @dataclass(frozen=True)
@@ -77,7 +76,7 @@ class Component:
     resseq: int
     names: dict[int, str]          # atom row -> PDB atom name
     in_receptor: bool = False      # seed state: the coordinates come from the receptor
-    linked: bool = False           # part of the protein chain (has N, CA and C)
+    linked: bool = False           # part of the protein chain (joined by a peptide bond)
     label: str = ""
 
     @property
@@ -378,7 +377,7 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
     """Pair every molecule of the mapped SMILES with one entry of the state."""
     from rdkit import Chem
 
-    from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS
+    from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, chain_residues
 
     fragments = _fragments(mapped_smiles, state)
     if len(fragments) != len(entries):
@@ -390,6 +389,7 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
     by_residue: dict[str, list[str]] = {}
     for line in _atom_lines(receptor_text):
         by_residue.setdefault(_residue_key(line), []).append(line)
+    in_chain = {_residue_key(k.rjust(27)) for k in chain_residues(_atom_lines(receptor_text))}
     chains = {ln[21:22] for ln in _atom_lines(receptor_text)}
     free = [c for c in "XYZABCDEFGHIJKLMNOPQRSTUVW" "abcdefghijklmnopqrstuvwxyz0123456789" if c not in chains]
     left = list(range(len(fragments)))
@@ -428,14 +428,14 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
         if i is None:
             continue
         left.remove(i)
-        out[k] = _component(entry, fragments[i], mol, given, state, by_residue, free, in_receptor)
+        out[k] = _component(entry, fragments[i], mol, given, state, by_residue, free, in_receptor, in_chain)
     for k, entry in enumerate(entries):
         if out[k] is None:
             i = left.pop(0) if len(left) == 1 else None
             if i is None:
                 raise ValueError(f"state {state}: give an SDF for {entry.label}, so that it can be told "
                                  "apart from the other molecules")
-            out[k] = _component(entry, fragments[i], None, None, state, by_residue, free, False)
+            out[k] = _component(entry, fragments[i], None, None, state, by_residue, free, False, in_chain)
     places = [(c.chain, c.resseq) for c in out]
     if len(set(places)) != len(places):
         raise ValueError(f"state {state}: two molecules are written to the same chain and residue number")
@@ -444,11 +444,11 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
             raise ValueError(f"state {state}: residue name {comp.resname} of {comp.label} is an amino "
                              "acid; set resname in the YAML")
     if seed_state:
-        _refuse_duplicates(state, out, entries, by_residue)
+        _refuse_duplicates(state, out, entries, {k: v for k, v in by_residue.items() if k not in in_chain})
     return out
 
 
-def _component(entry, fragment, mol, given, state, by_residue, free, in_receptor) -> Component:
+def _component(entry, fragment, mol, given, state, by_residue, free, in_receptor, in_chain) -> Component:
     from rdkit import Chem
 
     if mol is None:
@@ -459,7 +459,7 @@ def _component(entry, fragment, mol, given, state, by_residue, free, in_receptor
     if entry.residue is not None:
         chain, _, number = entry.residue.partition(":")
         lines = by_residue.get(entry.residue, [])
-        linked = _BACKBONE <= {ln[12:16].strip() for ln in lines}
+        linked = entry.residue in in_chain
         resname = entry.resname or (lines[0][17:20].strip() if lines else None)
         resseq = int(number)
     else:
@@ -483,7 +483,7 @@ def _refuse_duplicates(state, components, entries, by_residue) -> None:
             continue
         for key, lines in by_residue.items():
             heavy = [ln for ln in lines if _line_element(ln) not in {"H", "D"}]
-            if key in used or len(heavy) != len(comp.heavy) or _BACKBONE <= {ln[12:16].strip() for ln in heavy}:
+            if key in used or len(heavy) != len(comp.heavy):
                 continue
             try:
                 match_smiles([_line_element(ln) for ln in heavy],

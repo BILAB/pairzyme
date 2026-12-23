@@ -56,10 +56,14 @@ caused a wrong value or a lost step.
   diphosphate). Set the intended state (GPP diphosphate −3, SAM +1) on the
   selected pose, then check the summed partial charges against the
   intended net charge.
-- **Place a metal that the structure lacks from a cited homologue.** When
-  the mechanism needs a metal absent from the source structure (7FBO has
-  no Mg²⁺), transfer the coordination pattern of a homologous structure
-  onto the docked donor atoms, not by whole-protein superposition alone
-  (in BezA that put Mg²⁺ on a serine). Record the source structure and
-  check the metal–donor distances after minimization and during MD;
-  `validate` does not test metal coordination.
+- **Place a metal that the structure lacks with its full coordination
+  shell.** When the mechanism needs a metal absent from the source
+  structure (7FBO has no Mg²⁺), take its position from a cited model or
+  homologous structure and keep every donor it reports, including protein
+  side chains. Do not move the metal away from a protein donor to make it
+  fit the docked ligand alone. In the published BezA QM/MM reactant
+  (Tsutsumi et al. 2022, doi:10.1002/anie.202111217), Mg²⁺ is
+  six-coordinate: Ser277 OG, Asn281 OD1, three diphosphate oxygens and
+  one water, all at 2.0–2.2 Å. Record the source and check every
+  metal–donor distance after minimization and during MD; `validate` does
+  not test metal coordination.

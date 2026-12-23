@@ -31,10 +31,10 @@ pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
 
 ## インストール
 
-要件：Python 3.11 以降と RDKit（conda-forge）。AF3 または Boltz、gnina、Open Babel、モデルのパラメータ、データベースは別途インストールします。
+要件：Python 3.11 以降と RDKit、ドッキングには Open Babel（どちらも conda-forge）。gnina、AF3 または Boltz、モデルのパラメータ、データベースは別途インストールします。
 
 ```bash
-conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
+conda create -n <env_name> -c conda-forge python=3.11 pip rdkit openbabel
 conda activate <env_name>
 pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping

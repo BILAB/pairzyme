@@ -95,18 +95,27 @@ def smiles_graph(
     return sorted(bonds), charges
 
 
+# usual lengths (A) of single, double and triple bonds between heavy atoms
+_USUAL_LENGTH = {
+    ("C", "C"): (1.52, 1.34, 1.20), ("C", "N"): (1.46, 1.29, 1.16), ("C", "O"): (1.42, 1.22, 1.13),
+    ("N", "N"): (1.42, 1.25, 1.10), ("N", "O"): (1.40, 1.22), ("O", "P"): (1.60, 1.49), ("O", "S"): (1.60, 1.45),
+    ("C", "S"): (1.81, 1.66), ("N", "P"): (1.65, 1.57), ("N", "S"): (1.63, 1.52), ("P", "S"): (2.08, 1.95),
+}
+
+
 def match_smiles(
     elems: list[str], xyz: np.ndarray, smiles: str | Chem.Mol, multiplier: float = 1.30,
+    known: dict[int, int] | None = None,
 ) -> tuple[Chem.Mol, list[int]]:
     """Match the molecule ``smiles`` onto atoms ``elems``/``xyz``.
 
     Returns the Kekule molecule and, per atom of it, the index in ``elems``.
     Heavy atoms are matched as a subgraph of the distance-based candidate
     graph (extra close contacts are allowed and ignored). Atoms that the plain
-    graph cannot tell apart (P=O and P-OH) are told apart by their hydrogens,
-    so among the matches the H counts decide first and the summed bond length
-    second. If there are hydrogens, their number per heavy atom must agree
-    with the SMILES.
+    graph cannot tell apart (P=O and P-OH, or C=O and C-OH) are told apart by
+    their hydrogens first and then by how well the distances fit the bond
+    orders. If there are hydrogens, their number per heavy atom must agree with
+    the SMILES. ``known`` fixes atoms: {atom of the SMILES: index in ``elems``}.
     """
     ref = Chem.Mol(smiles) if isinstance(smiles, Chem.Mol) else Chem.MolFromSmiles(smiles)
     if ref is None:
@@ -118,14 +127,22 @@ def match_smiles(
         raise BondAssignError(
             f"heavy-atom count {len(heavy)} != SMILES heavy-atom count {ref.GetNumAtoms()}")
     cand = _candidate_graph([elems[i] for i in heavy], xyz[heavy], multiplier)
-    matches = cand.GetSubstructMatches(_plain_template(ref), uniquify=False, maxMatches=2000)
+    matches = cand.GetSubstructMatches(_plain_template(ref), uniquify=False, maxMatches=2000 if not known else 100000)
+    if known:
+        matches = [m for m in matches if all(heavy[m[i]] == k for i, k in known.items())]
     if not matches:
         raise BondAssignError("SMILES bond graph not found among close heavy-atom pairs")
     hxyz = xyz[heavy]
 
-    def length(m):
-        return sum(float(np.linalg.norm(hxyz[m[b.GetBeginAtomIdx()]] - hxyz[m[b.GetEndAtomIdx()]]))
-                   for b in ref.GetBonds())
+    usual = []
+    for b in ref.GetBonds():
+        pair = tuple(sorted((b.GetBeginAtom().GetSymbol(), b.GetEndAtom().GetSymbol())))
+        by_order, order = _USUAL_LENGTH.get(pair, ()), int(b.GetBondTypeAsDouble())
+        usual.append((b.GetBeginAtomIdx(), b.GetEndAtomIdx(), by_order[order - 1] if 0 < order <= len(by_order) else None))
+
+    def misfit(m):
+        d = [float(np.linalg.norm(hxyz[m[i]] - hxyz[m[j]])) for i, j, _ in usual]
+        return (round(sum((x - want) ** 2 for x, (_, _, want) in zip(d, usual) if want), 6), round(sum(d), 6))
 
     near: dict[int, int] = {}
     for h in hyd:
@@ -141,7 +158,7 @@ def match_smiles(
     def h_mismatch(m):
         return sum(got[k] != want[i] for i, k in enumerate(m)) if hyd else 0
 
-    best = min(matches, key=lambda m: (h_mismatch(m), round(length(m), 6)))
+    best = min(matches, key=lambda m: (h_mismatch(m), misfit(m)))
     if h_mismatch(best):
         raise BondAssignError(
             f"H count differs from the SMILES at {h_mismatch(best)} heavy atom(s)")

@@ -194,6 +194,34 @@ def test_blank_chain_negative_number_and_insertion_code(tmp_path, selector, icod
         parse_entry("receptor:Q")
 
 
+def _l_residue(path, name, side_chain):
+    """An L residue with real bond lengths and no hydrogens, as in a crystal structure."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(f"N[C@@H]({side_chain})C(=O)NC"))
+    AllChem.EmbedMolecule(mol, randomSeed=5)
+    AllChem.MMFFOptimizeMolecule(mol)
+    names = {0: "N", 1: "CA"}
+    c = mol.GetSubstructMatch(Chem.MolFromSmarts("[NX3][CX4]C(=O)NC"))
+    names.update({c[2]: "C", c[3]: "O"})
+    keep = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1 and a.GetIdx() not in c[4:]]
+    side = iter(["CB", "OG", "CG2"] if name != "CYS" else ["CB", "SG"])
+    xyz = mol.GetConformer().GetPositions()
+    return put(path, PROTEIN + "".join(
+        atom(2 + n, names.get(i) or next(side), name, "Q", 7, xyz[i], mol.GetAtomWithIdx(i).GetSymbol(), record="ATOM")
+        for n, i in enumerate(keep)) + "END\n").read_text()
+
+
+@pytest.mark.parametrize("name, side", [("SER", "CO"), ("THR", "[C@@H](C)O")])
+@pytest.mark.parametrize("named", [True, False])
+def test_side_chain_hydroxyl_is_not_taken_for_the_carbonyl(tmp_path, name, side, named):
+    """CB-OG and C=O have the same skeleton: a mix-up turns L-serine into D-serine."""
+    text = _l_residue(tmp_path / "r.pdb", name, side)
+    if not named:
+        text = text.replace(" CA  " + name, " CX  " + name)       # then only the bond lengths tell
+    smiles = f"[NH2:1][C@@H:2]({side.replace('CO', '[CH2:3][OH:4]')})[CH:5]=[O:6]"
+    got = asm.load_components("R", [parse_entry({"residue": "Q:7", "resname": "XRE"})], smiles, text, seed_state=True)[0]
+    assert got.names[got.maps[6]] == "O"
+
+
 def test_copies_follow_the_map_numbers_of_their_sdf(tmp_path):
     a, b = sdf(tmp_path / "a.sdf", "[CH3:10][OH:11]"), sdf(tmp_path / "b.sdf", "[CH3:1][OH:2]")
     states = [parse_entry({"sdf": a, "resname": "MOA"}), parse_entry({"sdf": b, "resname": "MOB"})]

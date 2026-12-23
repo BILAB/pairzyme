@@ -342,13 +342,22 @@ def _read_sdf(path: Path):
 
 def _residue_coordinates(lines: list[str], fragment, label: str) -> tuple[dict[int, np.ndarray], dict[int, str]]:
     """Positions and names of the fragment's atoms in a receptor residue (heavy atoms)."""
+    from rdkit import Chem
+
     from ..pose_select import BondAssignError, match_smiles
 
     heavy = [ln for ln in lines if _line_element(ln) not in {"H", "D"}]
     elems = [_line_element(ln) for ln in heavy]
     xyz = np.array([_line_xyz(ln) for ln in heavy])
+    names = [ln[12:16].strip() for ln in heavy]
+    known = None
+    if {"N", "CA", "C", "O"} <= set(names):
+        # a residue of a chain, written from N to C=O: the backbone is known by its names
+        backbone = _plain(fragment).GetSubstructMatches(Chem.MolFromSmarts("[N][C;!$(C=O)][CX3;H1]=O"))
+        if len(backbone) == 1:
+            known = {i: names.index(n) for i, n in zip(backbone[0], ("N", "CA", "C", "O"))}
     try:
-        _, match = match_smiles(elems, xyz, _plain(fragment))
+        _, match = match_smiles(elems, xyz, _plain(fragment), known=known)
     except BondAssignError as exc:
         raise ValueError(f"{label} is not the molecule of the mapped SMILES ({exc})") from exc
     return ({i: xyz[k] for i, k in enumerate(match)},

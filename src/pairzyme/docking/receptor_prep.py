@@ -91,7 +91,9 @@ def receptor_pdb_to_pdbqt(
                 tmp_path.unlink(missing_ok=True)
             raise
     try:
-        cmd = ["obabel", str(pdb_for_obabel), "-O", str(out_pdbqt), "-xr"]
+        from .gnina import obabel
+
+        cmd = [obabel(), str(pdb_for_obabel), "-O", str(out_pdbqt), "-xr"]
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if proc.returncode != 0 or not out_pdbqt.exists():
             raise RuntimeError(

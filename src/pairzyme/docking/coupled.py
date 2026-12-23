@@ -1401,7 +1401,9 @@ def _gnina_pose_block_to_pdb(
             f.write(pdbqt_block)
             if "ENDMDL" not in pdbqt_block:
                 f.write("ENDMDL\n")
-        cmd = ["obabel", str(pdbqt_path), "-O", str(raw_pdb_path)]
+        from .gnina import obabel
+
+        cmd = [obabel(), str(pdbqt_path), "-O", str(raw_pdb_path)]
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if proc.returncode != 0 or not raw_pdb_path.exists():
             raise RuntimeError(

@@ -23,6 +23,15 @@ from ..defaults import (
 GNINA_BINARY = "gnina"
 
 
+def obabel() -> str:
+    """Path of Open Babel, which converts receptors and poses."""
+    path = shutil.which("obabel")
+    if path is None:
+        raise RuntimeError("Open Babel (obabel) is not on PATH; install it with "
+                           "`conda install -c conda-forge openbabel`")
+    return path
+
+
 @dataclass(frozen=True)
 class GninaPose:
     rank: int

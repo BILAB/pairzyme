@@ -402,9 +402,11 @@ def _pdbqt_to_pdb_via_obabel(pdbqt_in: Path, pdb_out: Path) -> Path:
     """
     import subprocess
 
+    from .gnina import obabel
+
     pdb_out.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        ["obabel", "-ipdbqt", str(pdbqt_in), "-opdb", "-O", str(pdb_out)],
+        [obabel(), "-ipdbqt", str(pdbqt_in), "-opdb", "-O", str(pdb_out)],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:

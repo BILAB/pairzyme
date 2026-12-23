@@ -31,10 +31,10 @@ Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LO
 
 ## Installation
 
-Requirements: Python 3.11 or newer with RDKit (conda-forge). AF3 or Boltz, gnina, Open Babel, model parameters and databases are installed separately.
+Requirements: Python 3.11 or newer with RDKit and, for docking, Open Babel (both from conda-forge). gnina, AF3 or Boltz, model parameters and databases are installed separately.
 
 ```bash
-conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
+conda create -n <env_name> -c conda-forge python=3.11 pip rdkit openbabel
 conda activate <env_name>
 pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping

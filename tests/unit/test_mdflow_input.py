@@ -294,3 +294,13 @@ def test_restraint_atom_by_smarts(tmp_path):
                  restraints=restraints)
     with pytest.raises(ValueError, match="matches 2 atoms"):
         build_mdflow_input(spec, tmp_path / "bad")
+
+
+def test_charge_calculation_that_does_not_converge_is_explained(tmp_path):
+    tool = tmp_path / "antechamber"
+    tool.write_text('#!/bin/sh\necho "QMMM: No convergence in SCF after   1000 steps." > sqm.out\nexit 1\n')
+    tool.chmod(0o755)
+    lig = _ligand_atoms("CC(=O)O", "ACT", "X", 1)
+    spec = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "CC(=O)[O-]"}])
+    with pytest.raises(ValueError, match="did not converge.*Give prep and frcmod"):
+        build_mdflow_input(spec, tmp_path / "out", parameterize_components=True, amber_bin=tmp_path)

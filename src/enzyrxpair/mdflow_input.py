@@ -394,6 +394,13 @@ def parameterize(comp_pdb: Path, resname: str, charge: int, amber_bin: Path | No
     r = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
     (work / f"antechamber_{resname}.log").write_text(r.stdout + r.stderr)
     if r.returncode != 0 or not prep.is_file():
+        sqm = work / "sqm.out"
+        if sqm.is_file() and "No convergence in SCF" in sqm.read_text(errors="replace"):
+            raise ValueError(
+                f"{resname} (charge {charge}): the AM1 calculation for its charges did not converge, which is "
+                "common for molecules with several charged groups in vacuum (NADP, CoA, nucleotides). Give prep "
+                "and frcmod files for this component: published cofactor parameters, or charges from a QM "
+                "calculation. The output is in components/sqm.out")
         raise ValueError(f"antechamber failed for {resname} (exit {r.returncode}); see antechamber_{resname}.log")
     residual = _fix_prepi_charge(prep, charge)
     r2 = subprocess.run([tool("parmchk2"), "-i", prep.name, "-f", "prepi", "-o", frcmod.name, "-s", "gaff2"],

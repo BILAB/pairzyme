@@ -85,18 +85,6 @@ def _reactive_deviation(r: PoseRecord, p: PoseRecord, map_json_path: Path,
                 "provide bond_changes_named or --bond-atoms with unique native names"
             )
         return float("nan")
-    for pose in (r, p):
-        atoms = _identity_atoms(pose.complex_pdb.read_text().splitlines())
-        for pair in pairs:
-            for resname, name in pair:
-                matches = [key for key, (line, _xyz) in atoms.items()
-                           if line[17:20].strip() == resname and key[3] == name]
-                if len(matches) != 1:
-                    raise ValueError(
-                        f"pair score: {pose.state} reactive atom {resname}/{name} has "
-                        f"{len(matches)} matches; require one unique native identity"
-                    )
-    # Only the verified name path is allowed here, never SMILES/PDB row indices.
     react = compute_pair_reactive_deviation(
         r.complex_pdb, p.complex_pdb, map_json_path,
         nac_target_a=nac_target_a, bond_target_a=bond_target_a, atom_pairs=pairs,

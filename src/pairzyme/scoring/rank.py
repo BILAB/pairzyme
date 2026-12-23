@@ -35,5 +35,5 @@ def rank_candidates(
             cand_a, cand_b, oracle_a, oracle_b, mapping_confidence=mapping_confidence
         )
         out.append(RankedCandidate(cid, a_path, b_path, breakdown))
-    out.sort(key=lambda x: x.edge_score.total)
+    out.sort(key=lambda x: (x.edge_score.missing_bonds > 0, x.edge_score.total))
     return out

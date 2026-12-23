@@ -12,7 +12,7 @@ Scope: `build-rp` and `project-curated` generate reaction-coordinate starting
 geometries. They do not independently dock or relax a product into a valid
 bound pose. Do not hand these projections directly to MD as accepted R/P
 pairs; validate each chemical state and review it through `pairzyme`.
-The projections contain no CONECT graph and remain diagnostic geometries.
+`project-curated` preserves the surviving connections and updates them when atoms are renamed.
 `project-curated` translates one uniquely identified residue at a time;
 intramolecular ring closure and ambiguous atom selections are unsupported.
 The CLI rejects incomplete specifications and unresolved moves.
@@ -158,7 +158,7 @@ pairzyme build-rp ... --curated-mapped-rxn "$(cat curated_rxn.txt)"
 
 curated_mapped_rxn を書くのが困難 (e.g. cqsB1 で SDF-derived 命名と oracle 命名が不一致) な場合は `pairzyme project-curated --spec spec.json` (form_bonds / break_bonds / drop_atoms / rename_atoms の atom-name 直指定) でバイパス可。
 
-spec の前提として、PDB の atom names が canonical (= D-P1 / D-P3 期待の命名) で揃っている必要あり。さもなくば §1 の SDF-derived ref-PDB で先に canonicalize (`canonicalize_ligand_names`) してから project-curated を流すこと。
+spec には入力構造の原子名を書く。残基は `CHAIN:RESSEQ` で指定し、挿入コードがあれば `A:42B` のように付ける。残基名で一意に選べる場合は残基名も使える。参照構造と名前が異なり、参照構造の名前を spec に書く場合は、先に §1 の手順で原子名をそろえる。
 
 ## 例: 一式 (cqsB1 = §3b + §4 ハイブリッド)
 

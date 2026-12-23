@@ -21,7 +21,7 @@ PairZyme builds the reactant (R) and product (P) complexes of an enzyme reaction
 
 ## Diagnostics and reference
 
-- [Pair diagnostics](pair_diagnostics.md): `pair-prepare`, `pair-search`, `build-rp`, `project-curated`, `validate-oracle`.
+- [Pair diagnostics](pair_diagnostics.md): `pair-prepare`, `pair-search`, `build-rp`, `project-curated`, `validate-oracle`. Use `--reactive-residue CHAIN:RESSEQ` to include a participating residue in the reference comparison.
 - [Agent skills](agent_skills.md): installing the bundled skills and loading the repository as a plugin.
 - [Limitations](limitations.md)
 - [Tests](testing.md): test commands and smoke runs.

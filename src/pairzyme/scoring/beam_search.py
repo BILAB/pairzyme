@@ -63,7 +63,7 @@ def beam_search_paths(
         ims = parse_pdb(im_path)
         bd = score_edge(rs, ims, or_struct, oim_struct)
         r_im.append((r_path, im_path, bd))
-    r_im.sort(key=lambda t: t[2].total)
+    r_im.sort(key=lambda t: (t[2].missing_bonds > 0, t[2].total))
     r_im = r_im[:beam_size]
 
     # 3. extend each beam entry with every P pose, score (IM, P)
@@ -83,5 +83,5 @@ def beam_search_paths(
                     total=edge_a.total + edge_b.total,
                 )
             )
-    paths.sort(key=lambda c: c.total)
+    paths.sort(key=lambda c: (c.edge_r_im.missing_bonds + c.edge_im_p.missing_bonds > 0, c.total))
     return paths

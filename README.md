@@ -58,7 +58,7 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 | `preflight` | Read-only dependency and path checks | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | Pose pool and diagnostic R/P pairing | [pair diagnostics](docs/pair_diagnostics.md) |
 | `build-rp` / `project-curated` | R → P projection onto a reaction coordinate | [pair diagnostics](docs/pair_diagnostics.md) |
-| `validate-oracle` | Reaction-centre comparison with a QM/MM reference | [pair diagnostics](docs/pair_diagnostics.md) |
+| `validate-oracle` | Reaction-centre comparison with a QM/MM reference, including reacting water | [pair diagnostics](docs/pair_diagnostics.md) |
 
 `pairzyme <subcommand> --help` lists every option.
 

@@ -152,10 +152,8 @@ def test_rxn_too_long_for_rxnmapper_typed_error():
     assert "813" in str(e) and "512" in str(e) and "RC3" in str(e)
 
 
-def test_select_reaction_moves_emits_rc3_when_token_cap_hit(monkeypatch):
-    """D-P2: when any backend's error mentions the RXNMapper token cap and
-    the auto-map is distrusted, diagnostics include the RC3 line so the
-    caller knows the proposer fell back to mcs/slap."""
+def test_select_reaction_moves_reports_token_cap(monkeypatch):
+    """Report the token limit when RXNMapper cannot run."""
     from pairzyme.aam import auto_mapper as AM
     from pairzyme.docking import aam_projection as P
     from rdkit import Chem
@@ -177,7 +175,7 @@ def test_select_reaction_moves_emits_rc3_when_token_cap_hit(monkeypatch):
     monkeypatch.setattr(AM, "map_reaction_auto", lambda _: _FakeR())
     m = Chem.MolFromSmiles("CCO")
     sel = P.select_reaction_moves(reactant_sdfs=[m], product_sdfs=[m])
-    assert any("RC3" in d and "512" in d for d in sel.diagnostics), \
+    assert any("RXNMapper skipped" in d and "512" in d for d in sel.diagnostics), \
         sel.diagnostics
 
 

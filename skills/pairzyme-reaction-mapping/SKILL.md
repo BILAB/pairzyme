@@ -23,7 +23,7 @@ the *judges*. Never let the auto-mapper silently drive projection.
 
 | Fact | Consequence |
 |---|---|
-| `ensemble_status=="unanimous"` and `confidence` are NOT chemical-correctness signals (coarse atom-flow signature coincidence / one backend's internal score) | `n_backends_consistent` describes agreement only; judge chemical correctness against the supplied mechanism. bezA is 0/3 yet reports "unanimous conf 0.957" |
+| The ensemble groups mappings by atom correspondence, allowing exchanges of equivalent atoms | Compare the listed mappings with the supplied mechanism. |
 | Auto often contains ≤1 chemically-correct candidate (bezA: 1 of 6 backend×mode mappings even *contains* the true bond) | Must enumerate ALL candidates, not the chosen one |
 | 3 backends can unanimously agree on a graph-edit-minimal but chemically wrong mapping (poly-methyl substrate ⇒ fabricated 1,2-shift) | Ensemble agreement ≠ chemistry; judge against mechanism |
 | `reconcile_moves_with_oracle` (oracle heavy-atom forming set as truth) is the chemistry guard | Level1-vs-final-oracle is necessary but NOT sufficient: a spurious move that misses the reaction centre passes it |
@@ -32,10 +32,10 @@ the *judges*. Never let the auto-mapper silently drive projection.
 | Canonicalise name authority = a reference PDB (CCD/crystal/QM-MM oracle) via SDF graph transfer | No per-ligand hard-coded dict; deterministic `<elem><idx>` only as no-reference fallback |
 | `receptors_no_metal` AF3 receptors have no Mg; Mg is a methyl-transfer spectator | `validate-oracle` notes `1/47` unmatched reactive-block atom (the Mg) — report it as spectator, not a geometry failure; insert Mg post-dock only if downstream needs it |
 | Reported NAC "CE→nearest ligand C" before canonicalise+reconcile is a *proxy* | Near-attack distance ≠ correct regiochemistry; the acceptor identity is only confirmed after canonicalise + oracle reconcile |
-| Oracle→ligand SMILES extraction MUST go through OpenBabel (`extract_ligand_from_pdb`), not rdkit `rdDetermineBonds` | The charge-sweep hangs (300s, zero output) on large charged cofactors (SAM/PLP). obabel 3D→SMILES is bounded + robust across 10 oracle systems |
+| `extract_ligand_from_pdb` uses Open Babel for multi-atom residues | A lone water oxygen is read as water. A single ion retains the specified charge. |
 | OpenBabel SMILES are RDKit-invalid (hypervalent neutral `[NH3]`/sulfonium-S, `.[HH]` salts) | `extract_ligand_from_pdb` runs `_obabel_smiles_to_rdkit_valid` (assign formal charge from over-valence, drop <2-heavy frags). Without it RXNMapper = "all backends failed" for every charged/SAM system (5/9) |
 | RXNMapper has a 512-token cap; large cofactor-inclusive reactions exceed it | rxnmapper backend silently fails → mcs/slap give 0 moves → `auto_no_move`. auto-map does NOT generalize for big cofactors — the oracle/mechanism reconcile is the guard, never declare success on auto alone (RC3) |
-| Hydrolases (VIM1 β-lactamase, GCPII peptidase) form a C–O bond to a nucleophilic water | `select_reactive_block` excludes ALL waters by resname → that forming bond is invisible (n_forming=0). Pass `catalytic_water_contact_aa=3.5` to retain active-site water (RC2; verified VIM1 0→1, bezA invariant) |
+| Hydrolases (VIM1 β-lactamase, GCPII peptidase) form a C–O bond to a nucleophilic water | `validate-oracle` includes water oxygens that form or break a bond to a non-water atom. In other callers of `select_reactive_block`, set `catalytic_water_contact_aa` to retain nearby water. |
 | H-aware vs heavy-only is mode-dependent | **oracle truth / reconcile**: use `include_hydrogen=True` + `select_reactive_block(include_h=True)` — strictly better, recovers real proton steps (VIM1 leaving-N protonation, SHMT PLP, TK ThDP, GS amide-H), never loses, no spurious noise (9-system check). **auto-map proposer**: keep heavy-only — RXNMapper +H is noisier and hits the 512-token cap. The reconcile is the guard, so H-aware belongs on the truth side, not the proposer |
 | Not every oracle (R,P) brackets a heavy reaction | GCPII: substrate `NLN` is N-linked glyco-Asn 17.7 Å from the Zn-nucleophile WAM — no heavy change at the endpoints. n_forming=0 can be a *dataset* (wrong substrate / non-co-located / multi-step) issue, not a code bug. Verify by inspecting the active-site subset before "fixing"; never per-system threshold-tune |
 
@@ -72,7 +72,7 @@ must be *supplied*; this skill does not fetch papers from web/DB.
 1. **Dock (real gnina, not a reused artefact).** `pairzyme build --config <yaml> --reactive-dock multiseed --no-relax --out <dir>` → `<dir>/complex_R_top1.pdb`. Never substitute a prior phase16/oracle complex for this step when the task is "does docking work".
 2. **Verify the dock (4-stage check-list, mandatory before any "works" claim).** Read the PDB; compute: (a) intra-ligand nearest-neighbour distances ∈ ~[1.1,2.6] Å (intact, non-collapsed graph); (b) unique-coords ≈ n_atoms (no token-parse collapse); (c) ligand centroid inside the protein 95% radius; (d) NAC = cofactor reactive atom → nearest ligand C in ~2.8–3.5 Å, ligand-vs-(protein+cofactor) heavy clash (<2.0 Å) = 0. Any failure ⇒ PDCA, do not proceed.
 3. **Canonicalise names.** `canonicalize_ligand_names(complex_R_top1.pdb, substrate_sdf, out, target_resname="GPP", src_resname="UNL", ref_pdb=<CCD/crystal/oracle>, ref_resname="GPP")`. Assert `unmapped==0` and the emitted heavy-name set equals the reference's. Without this every downstream resolve returns 0.
-4. **Build + enumerate mappings.** `full_reaction_smiles_from_sdfs`; auto-map; collect **every** candidate: `r.mapped_rxn`, each `r.mappings[i]`, each `per_backend` `multi_mapped_rxn`/`per_frag_mapped_rxn`. Dedup.
+4. **Build + enumerate mappings.** `full_reaction_smiles_from_sdfs`; auto-map; collect every distinct candidate from `r.mappings`, including alternatives from MCS.
 5. **Summarise each candidate chemically.** `derive_atom_moves` per candidate; `resolve_map_to_pdb(<canon complex>, {resname:sdf}, side_smiles)` so moves read `RESNAME/ATOM → RESNAME/ATOM` (intermolecular cofactor transfer vs intramolecular shift; heavy-change count).
 6. **Establish the mechanism truth** from a *supplied* source only (user reference or QM/MM oracle/README — see Mechanism source). If neither, STOP and ask. State expected heavy-atom bond formations/cleavages + reaction coordinate.
 7. **Agent judgement.** Compare each candidate to the mechanism at **specific donor/acceptor atom identity**, not residue-pair (bezA: SAM methyl must go to GPP `C6`=RCSB `C7`, NOT `C2` — a residue-pair check green-lights the wrong one). Select the mechanism-consistent move set; flag graph-edit artefacts (e.g. a 1,2-shift absent from the mechanism).
@@ -81,9 +81,9 @@ must be *supplied*; this skill does not fetch papers from web/DB.
 8b. **Curated multi-bond / byproduct path** (when single-group auto-map / D-P3 refuses). Reactions outside the single-group-transfer invariant — KASIII Claisen + decarboxylation, multi-step carbazole cyclisation (B2-1 through B2-6 in Kobayashi 2019 Fig.S16), Friedel-Crafts when the migrating group spans >1 fragment-crossing event — require agent-curated mechanism specs. The canonical path:
 
    1. Read the literature mechanism (no self-fetch — supplied by user / oracle / bookshelf).
-   2. Identify per elementary step: (a) new bonds (`form_bonds`: `[res1, atom1, res2, atom2, length_aa]`), (b) cleaved bonds (`break_bonds`: `[res1, atom1, res2, atom2]`, informational), (c) atoms that leave the complex as small-molecule byproducts (`drop_atoms`: `[[res, atom], ...]` — CO2 / thiol / H2O / PPi heavy atoms), (d) optional resname rewrites (`rename_atoms`).
+   2. Identify per elementary step: (a) new bonds (`form_bonds`: `[res1, atom1, res2, atom2, length_aa]`), (b) cleaved bonds (`break_bonds`: `[res1, atom1, res2, atom2]`), (c) atoms that leave the complex as small-molecule byproducts (`drop_atoms`: `[[res, atom], ...]` — CO2 / thiol / H2O / PPi heavy atoms), (d) optional resname rewrites (`rename_atoms`).
    3. Encode as JSON; run `pairzyme project-curated --r-pdb R_complex.pdb --spec spec.json --out-pdb P_complex.pdb --report-json report.json`.
-   4. The CLI rigid-translates each donor residue so its `form_bonds[i].atom1` lands `length_aa` Å from the acceptor's atom2 (internal donor geometry preserved — minimum-perturbation), drops byproduct atoms, renames as specified. No CONECT, no Hs added (downstream pre-opt's job). The chemical validity is the agent's responsibility -- this intentionally bypasses the auto / oracle / D-P3 chemistry gate, so document the mechanism source in the spec's `_source` field.
+   4. The CLI rigid-translates each donor residue so its `form_bonds[i].atom1` lands `length_aa` Å from the acceptor's atom2 (internal donor geometry preserved — minimum-perturbation), drops byproduct atoms, renames as specified. The command updates connection records for renamed atoms and removes records for dropped atoms or specified broken bonds. The chemical validity is the agent's responsibility -- this intentionally bypasses the auto / oracle / D-P3 chemistry gate, so document the mechanism source in the spec's `_source` field.
 
    Example (CqsB1 KASIII Claisen + decarb, `_cqsb_verification/structures/_sdf/cqsB1_curated_spec.json`):
    ```json
@@ -129,18 +129,15 @@ Method (`place_metals`; `build-rp --metal-source <pdb>` or
   (PDF/DOI — `pdf` skill / Read; never self-fetch, same rule as the
   mechanism source) and extracts the coordination identity into a JSON
   spec, then `--metal-spec spec.json`. Spec form:
-  `[{"element":"MG","resname":"MG","name":"MG","donor_atoms":[["GPP",
-  "O1B"],["GPP","O2A"],["GPP","O2B"],["ASP","OD1"]]}]` — substrate atom
-  names follow the canonicalised ligand naming; one spec entry per metal
-  (multi-nuclear). If the reference is ambiguous, mark `(要確認)` and ask.
+  `[{"element":"MG","donor_atoms":[["X:1","O1"],["A:42B","OD1"]]}]`
+  Use atom names from the docked structure and specify the insertion code
+  where present. Give one entry per metal. If the reference leaves the donor
+  identity ambiguous, mark the donor as uncertain and ask for clarification.
   The source provides only the *coordination identity* — which donor
   atoms, how many metals, which element — NOT coordinates.
-- **Position = the docked complex's own chemistry.** Anchor on the
-  substrate/cofactor coordinating atoms (unique resname, already
-  correctly docked → frame-correct): metal = centroid of those atoms,
-  e.g. bezA Mg = centroid of GPP `O1B/O2A/O2B` (the diphosphate), ~1.3 Å
-  from the true site (downstream-refinable). Protein side-chain donors
-  are added only as a *spatial* refine within 3.5 Å of that seed.
+- **Metal position.** With `--metal-spec`, use the centroid of the named
+  donors in the docked structure. With `--metal-source`, infer the donors
+  and refine the position using nearby protein donors within 3.5 Å.
 - Multi-nuclear: one donor set per metal (VIM1 2×Zn each on MER + its
   His shell). Placed in R; the minimum-perturbation P inherits it
   verbatim (metal is not a reaction-centre atom).

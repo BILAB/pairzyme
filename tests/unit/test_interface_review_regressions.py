@@ -174,7 +174,9 @@ def test_build_rp_cli_requires_every_move_to_resolve(tmp_path, monkeypatch, comp
     atoms, _ = ap._parse_pdb(path)
     sdf = tmp_path / "s.sdf"
     Chem.MolToMolFile(Chem.MolFromSmiles("C"), str(sdf))
-    mapped = "[CH4:1].[CH4:2].[CH4:3]>>[CH4:1].[CH4:2].[CH4:3]"
+    cofactor = tmp_path / "cofactor.sdf"
+    Chem.MolToMolFile(Chem.MolFromSmiles("CC"), str(cofactor))
+    mapped = "[CH4:1].[CH3:2][CH3:3]>>[CH4:1].[CH3:2][CH3:3]"
     def canonicalize(source, sub, dest, **kw):
         dest.write_text(source.read_text())
         return {"unmapped": 0}
@@ -188,7 +190,7 @@ def test_build_rp_cli_requires_every_move_to_resolve(tmp_path, monkeypatch, comp
     args = ["build-rp", "--r-complex", str(path), "--ref-pdb", str(path),
             "--curated-mapped-rxn", mapped, "--out", str(out)]
     for flag in ["--substrate-sdf", "--cofactor-sdf", "--product-substrate-sdf", "--product-cofactor-sdf"]:
-        args.extend([flag, str(sdf)])
+        args.extend([flag, str(cofactor if "cofactor" in flag else sdf)])
     result = CliRunner().invoke(cli, args)
     assert (result.exit_code == 0) == complete, result.output
     assert (out / "P_complex.pdb").exists() == complete

@@ -23,7 +23,7 @@ PairZyme は、反応 SMILES とタンパク質の構造（予測構造または
 
 ## 診断と参考
 
-- [Pair diagnostics](pair_diagnostics.md)：`pair-prepare`、`pair-search`、`build-rp`、`project-curated`、`validate-oracle`。
+- [Pair diagnostics](pair_diagnostics.md)：`pair-prepare`、`pair-search`、`build-rp`、`project-curated`、`validate-oracle`。参照構造との比較に含める残基は `--reactive-residue CHAIN:RESSEQ` で指定する。
 - [Agent skills](agent_skills.md)：同梱の skill の導入と、plugin としての読み込み。
 - [Limitations](limitations.md)：制限。
 - [Tests](testing.md)：テストのコマンドと smoke run。

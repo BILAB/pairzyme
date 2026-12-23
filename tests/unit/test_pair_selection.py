@@ -162,7 +162,7 @@ def test_load_atom_pairs_from_map_named_block(tmp_path):
             }
         )
     )
-    assert load_atom_pairs_from_map(map_json) == [(("SAM", "CE"), ("GPP", "C7"))]
+    assert load_atom_pairs_from_map(map_json) == [(("SAM", "CE"), ("GPP", "C7"), "forming")]
 
 
 def test_load_atom_pairs_from_map_missing(tmp_path):

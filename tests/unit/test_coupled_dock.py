@@ -1,9 +1,4 @@
-"""Unit tests for docking.coupled — pure helpers + run_coupled with mocked gnina.
-
-The MVP (plan/coupled_dock_v3.md §1) is gated by these tests; the
-end-to-end smoke against the 4 bezA/CqsB systems is in
-``tests/integration/`` and runs the real gnina binary.
-"""
+"""Placement of one state from the docked pose of the other (docking/coupled.py); gnina is mocked."""
 
 from __future__ import annotations
 
@@ -80,9 +75,7 @@ def test_count_clashes_detects_ligand_receptor_pair(tmp_path: Path) -> None:
 def test_count_clashes_ignores_intra_receptor_peptide_bond(tmp_path: Path) -> None:
     """Two receptor atoms across a peptide bond (~1.3 Å) must NOT clash.
 
-    Regression for the bezA smoke run where receptor-internal pairs were
-    flagged 300+ times because the C-N peptide bond is below
-    sum_vdw * 0.6. The fix scopes count_clashes to the ligand chain only.
+    Only contacts of the ligand chain are counted.
     """
     pdb = tmp_path / "peptide.pdb"
     pdb.write_text(
@@ -176,13 +169,13 @@ def test_aam_map_to_atom_pairs_no_common_raises(tmp_path: Path) -> None:
 
 
 def test_constrained_embed_requires_single_fragment() -> None:
-    """Multi-fragment state_mol raises (static-merge policy gate)."""
+    """A state with several molecules is refused here."""
     from rdkit import Chem
 
     state_mol = Chem.MolFromSmiles("CCC.O")
     state_mol = Chem.AddHs(state_mol)
     core = Chem.MolFromSmiles("CC")
-    with pytest.raises(ValueError, match="multi-fragment"):
+    with pytest.raises(ValueError, match="several molecules"):
         constrained_embed(state_mol, core)
 
 
@@ -276,10 +269,6 @@ def _make_minimal_run_spec(tmp_path: Path):
         pocket_size=(20.0, 20.0, 20.0),
         out_dir=tmp_path / "run_out",
         top_seed=1,
-        # The fixture receptor is a single-CA stub; both UFF paths require a
-        # real protein, so disable them in the e2e mock test.
-        pocket_uff_relax=False,
-        neb_uff_relax=False,
     )
 
 
@@ -335,10 +324,7 @@ def test_run_coupled_full_pipeline_with_mocked_gnina(tmp_path: Path, monkeypatch
 
 
 def test_receptor_align_implemented(tmp_path: Path) -> None:
-    """align_protein_backbone returns (rot, trans, rmsd) via Kabsch on CA atoms.
-
-    Implemented 2026-05-12 for state-specific receptor pool (user proposal).
-    """
+    """align_protein_backbone returns (rot, trans, rmsd) of the CA atoms."""
     from pairzyme.docking import receptor_align
 
     # Build two tiny PDBs with 30 CA atoms each, one rotated by a known angle.

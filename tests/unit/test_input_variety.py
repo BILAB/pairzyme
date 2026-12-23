@@ -537,3 +537,40 @@ def test_parameters_take_the_atom_names_of_the_structure(tmp_path):
     put(prep, row.format(4, "Br1", "br"))
     with pytest.raises(ValueError, match="not atoms of"):
         _restore_names(prep, pdb)
+
+
+ZINC = atom(20, "ZN", "ZN", "Z", 1, (1.4, 2.1, 0.0), "ZN")
+
+
+@pytest.mark.parametrize("record", ["LINK", "CONECT"])
+def test_metal_coordination_of_a_listed_molecule_is_kept(tmp_path, record):
+    """The oxygen on the zinc is in the LINK records of both states, under its name and residue there."""
+    link = "LINK         O1  MOH Q   7                ZN    ZN Z   1     1555   1555  2.10  \n"
+    text = (link if record == "LINK" else "") + PROTEIN + methanol() + water(at=(5, 0, 0)) + ZINC
+    text += ("CONECT    3   20\n" if record == "CONECT" else "") + "END\n"
+    receptor = put(tmp_path / "r.pdb", text)
+    spec = AssemblySpec(
+        states={"R": [parse_entry("receptor:Q:7"), parse_entry("receptor:W:8")],
+                "P": [parse_entry({"residue": "Q:7", "resname": "MOP"}), parse_entry("receptor:W:8")]},
+        mapped_smiles=SAME, out_dir=tmp_path / "out", receptors={"R": receptor, "P": receptor},
+        pocket_center=(0, 0, 0), pocket_size=(20, 20, 20))
+    summary = run_assembly(spec)
+    for state, name in (("R", "MOH"), ("P", "MOP")):
+        lines = open(summary["candidates"][0]["complex_pdb_by_state"][state]).read().splitlines()
+        (got,) = [ln for ln in lines if ln.startswith("LINK")]
+        assert got[12:26] == f" O1  {name} Q   7" and got[42:56] == "ZN    ZN Z   1", got
+        ends = [next(asm._line_xyz(ln) for ln in lines if ln.startswith("HETATM") and ln[12:16].strip() == n
+                     and ln[21] == c) for n, c in (("O1", "Q"), ("ZN", "Z"))]
+        assert float(got[73:78]) == pytest.approx(np.linalg.norm(ends[0] - ends[1]), abs=0.01)
+        assert lines.index(got) < next(i for i, ln in enumerate(lines) if ln.startswith("ATOM"))
+
+
+def test_small_molecule_in_the_pocket_is_not_docked_again(tmp_path):
+    """Methanol in the box is refused; a copy outside it (another subunit) and water are not."""
+    entries = [parse_entry({"sdf": sdf(tmp_path / "m.sdf", "CO"), "resname": "MEO"})]
+    box = ((0, 0, 0), (20, 20, 20))
+    with pytest.raises(ValueError, match="already in the receptor as residue Q:7"):
+        asm.load_components("R", entries, "[CH3:1][OH:2]", PROTEIN + methanol(), seed_state=True, box=box)
+    asm.load_components("R", entries, "[CH3:1][OH:2]", PROTEIN + methanol(at=(40, 0, 0)), seed_state=True, box=box)
+    entries = [parse_entry({"sdf": sdf(tmp_path / "w.sdf", "O"), "resname": "WTR"})]
+    asm.load_components("R", entries, "[OH2:3]", PROTEIN + water(), seed_state=True, box=box)

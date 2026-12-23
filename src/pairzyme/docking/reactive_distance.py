@@ -1,22 +1,7 @@
-"""Reactive-atom distance computation for variant D (ensemble + reactive-distance).
+"""Distances of the atoms whose bonds form or break, in a docked complex.
 
-User 2026-05-12 directive: implement 6+ multi-entity / multi-state variants;
-the lit-review subagent (a6868fb7c3df19573) ranked ensemble + reactive-distance
-frame selection as REC-1 (cheapest, biggest expected win).
-
-For each AF3 receptor sample, after coupled-dock completes we have
-final_candidate_<state>_complex.pdb with a docked ligand on chain X. The AAM
-map.json carries bond_changes — atom_map_num pairs whose bond order changes
-between R and P. The distance between those atom pairs in the docked complex
-is a "near-attack conformation" proxy: small d on forming bonds in R means
-the ligand is poised to react.
-
-Used as an alternative score_key element in the receptors_pool loop (cli.py
-``_run_build_coupled``). Opt-in via yaml ``coupled.pool_selector: reactive_distance``.
-
-References:
-- Korb et al. JCIM 2010 DOI:10.1021/ci900407c (ensemble docking enrichment)
-- DINC-ensemble J Mol Biol 2025 (multi-frame reactive-distance pose selection)
+``coupled.pose_selector: reactive_distance`` ranks the poses of one receptor by them,
+``coupled.pool_selector: reactive_distance`` the receptors of a pool.
 """
 
 from __future__ import annotations
@@ -26,6 +11,39 @@ import math
 from pathlib import Path
 
 import numpy as np
+
+
+def receptor_atom(pdb_path: Path, resname: str, atom_name: str, residue: str | int | None = None,
+                  what: str = "atom") -> tuple[str, np.ndarray]:
+    """The one atom ``resname``/``atom_name`` of a structure: (residue columns 18-27, position).
+
+    ``residue`` is CHAIN:RESSEQ (with an insertion code, if any) or a residue
+    number. Several matches are an error that lists them: the first of two
+    subunits is not the one that was meant more often than by chance.
+    """
+    from ..validation.qmmm_oracle import parse_residue_id
+
+    found = {}
+    for ln in Path(pdb_path).read_text().splitlines():
+        if not ln.startswith(("ATOM  ", "HETATM")) or ln[17:20].strip().upper() != resname.strip().upper() \
+                or ln[12:16].strip().upper() != atom_name.strip().upper():
+            continue
+        place = f"{ln[21:22].strip()}:{ln[22:27].replace(' ', '')}"
+        if residue is not None:
+            if ":" in str(residue):
+                chain, number, icode = parse_residue_id(str(residue))
+                if place != f"{chain}:{number}{icode}":
+                    continue
+            elif ln[22:27].replace(" ", "") != str(residue):
+                continue
+        found.setdefault(ln[17:27], (place, np.array([float(ln[k:k + 8]) for k in (30, 38, 46)])))
+    if len(found) != 1:
+        where = f" in residue {residue}" if residue is not None else ""
+        raise ValueError(f"{what} {resname}/{atom_name}{where} is " + (
+            f"not in {Path(pdb_path).name}" if not found else
+            f"in several residues ({', '.join(p for p, _ in found.values())}); name one as CHAIN:RESSEQ"))
+    key, (_, xyz) = next(iter(found.items()))
+    return key, xyz
 
 
 def _positions_by_atom(pdb_path: Path, mol, ligand_chain: str) -> dict[int, np.ndarray]:

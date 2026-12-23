@@ -100,6 +100,8 @@ def receptor_pdb_to_pdbqt(
                 f"obabel failed: rc={proc.returncode} "
                 f"stdout={proc.stdout[:300]} stderr={proc.stderr[:300]}"
             )
+        if not out_pdbqt.read_text().strip():
+            raise RuntimeError(f"obabel read no atoms from {in_pdb}")
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)

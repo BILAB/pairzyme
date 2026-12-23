@@ -10,7 +10,7 @@ standard PDB format::
     col 13-16  atom name (left-justified)
     col 17     altLoc (blank)
     col 18-20  resname
-    col 22     chainID (we use ``X`` so it never clashes with receptor)
+    col 22     chainID (``X`` unless the receptor has a chain X)
     col 23-26  resSeq  (single value, one ligand = one residue)
     col 31-38  x
     col 39-46  y
@@ -29,50 +29,48 @@ from __future__ import annotations
 from pathlib import Path
 
 
+_RECORDS = ("ATOM", "HETATM", "TER", "SSBOND", "LINK", "CONECT")
+
+
+def receptor_records(text: str) -> list[str]:
+    """The atom and connection lines of a receptor."""
+    return [ln + "\n" for ln in text.splitlines() if ln.startswith(_RECORDS)]
+
+
+def last_serial(lines: list[str]) -> int:
+    """The largest serial number in use; TER records have one as well."""
+    return max((int(ln[6:11]) for ln in lines if ln.startswith(("ATOM", "HETATM", "TER")) and ln[6:11].strip().isdigit()),
+               default=0)
+
+
+def free_chain(texts: list[str], prefer: str = "X", avoid: str = "") -> str:
+    """``prefer``, or the first chain ID that none of the structures uses."""
+    used = {ln[21:22] for t in texts for ln in t.splitlines() if ln.startswith(("ATOM", "HETATM"))} | set(avoid)
+    for c in prefer + "XYZABCDEFGHIJKLMNOPQRSTUVWabcdefghijklmnopqrstuvwxyz0123456789":
+        if c not in used:
+            return c
+    raise ValueError("no free chain ID is left for the ligand")
+
+
 def merge_receptor_and_top_pose(
     receptor_pdb: Path,
     docked_pdb: Path,
     out_pdb: Path,
     ligand_resname: str,
+    ligand_chain: str = "X",
 ) -> None:
     """Write a complex PDB = receptor.pdb + top MODEL of docked.pdb (with CONECT).
 
-    The ligand PDB is expected to come from ``docking.coupled._gnina_pose_block_to_pdb``
-    (or any other obabel-emitted pose), i.e. it already carries correct
-    column-aligned HETATM lines plus CONECT records for the ligand bond
-    graph. We:
-
-    1. Copy receptor ATOM/HETATM/TER lines through unchanged, recording the
-       largest atom serial and resSeq seen.
-    2. Renumber every ligand HETATM serial to (receptor max serial + 1, +2,
-       ...) and force its resSeq to (receptor max resSeq + 1) so there is
-       no overlap with the receptor's numbering.
-    3. Re-emit CONECT lines with the same serial shift applied to every
-       atom reference so the bond graph survives intact.
+    The ligand PDB carries column-aligned HETATM lines and CONECT records. The
+    receptor's lines are copied unchanged; the ligand becomes one residue of
+    ``ligand_chain``, which should be free in the receptor (see `free_chain`),
+    and its serial numbers, also in the CONECT lines, follow the receptor's.
     """
-    receptor_lines: list[str] = []
-    max_receptor_resseq = 0
-    max_receptor_serial = 0
-    with open(receptor_pdb) as rf:
-        for line in rf:
-            if line.startswith(("ATOM", "HETATM", "TER", "SSBOND", "LINK", "CONECT")):
-                receptor_lines.append(line)
-            if line.startswith(("ATOM", "HETATM")):
-                try:
-                    max_receptor_resseq = max(
-                        max_receptor_resseq, int(line[22:26])
-                    )
-                except ValueError:
-                    pass
-                try:
-                    max_receptor_serial = max(
-                        max_receptor_serial, int(line[6:11])
-                    )
-                except ValueError:
-                    pass
-
-    ligand_resseq = max_receptor_resseq + 1
-    serial_offset = max_receptor_serial  # ligand serials = old_serial + offset
+    receptor_lines = receptor_records(Path(receptor_pdb).read_text())
+    taken = [int(ln[22:26]) for ln in receptor_lines
+             if ln.startswith(("ATOM", "HETATM")) and ln[21:22] == ligand_chain and ln[22:26].strip().lstrip("-").isdigit()]
+    ligand_resseq = max(taken, default=0) + 1
+    serial_offset = last_serial(receptor_lines)
 
     ligand_hetatm: list[str] = []
     conect_lines: list[str] = []
@@ -107,7 +105,7 @@ def merge_receptor_and_top_pose(
                     + padded[11:17]
                     + f"{ligand_resname[:3]:<3s}"
                     + padded[20:21]
-                    + "X"
+                    + ligand_chain
                     + f"{ligand_resseq:>4d}"
                     + padded[26:]
                 )

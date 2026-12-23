@@ -19,7 +19,7 @@ def _base_yaml_dict(case_dir: Path) -> dict:
     """Minimum fields required by load_config without the coupled extension."""
     return {
         "backend": "af3",
-        "case": "bezA",
+        "case": "c6_methylation",
         "protein_fasta": "p.fasta",
         "ligand_entities": {
             "S1": {"sdf": "s1.sdf"},
@@ -52,7 +52,7 @@ def test_coupled_block_collects_shared_receptor(tmp_path: Path) -> None:
         "pocket_json": "rec.json",
         "states": {"R": "lig_R.sdf", "P": "lig_P.sdf"},
         "maps": [{"sides": ["R", "P"], "path": "map.json"}],
-        "coupled": {"seed_state": "R", "bidirectional": False, "top_seed": 5},
+        "coupled": {"seed_state": "R", "top_seed": 5},
     }
     cfg = load_config(_write_yaml(tmp_path, body))
     coupled = cfg["coupled"]
@@ -62,7 +62,6 @@ def test_coupled_block_collects_shared_receptor(tmp_path: Path) -> None:
     assert coupled["maps"][0]["sides"] == ["R", "P"]
     assert coupled["maps"][0]["path"] == tmp_path / "map.json"
     assert coupled["options"]["seed_state"] == "R"
-    assert coupled["options"]["bidirectional"] is False
 
 
 def test_coupled_block_collects_state_specific_receptors(tmp_path: Path) -> None:

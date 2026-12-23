@@ -1,6 +1,6 @@
 ---
 name: pairzyme
-description: Prepare, compare, and chemically validate enzyme–substrate or reactant/product complex candidates from existing structures, AF3/Boltz predictions, or docking. Use for atom mapping, receptor curation, and a reviewed complex handoff to md-flow; MD execution and trajectory analysis belong to md-flow.
+description: Prepare, compare, and chemically validate enzyme–substrate or reactant/product complex candidates from existing structures, AF3/Boltz predictions, or docking. Use for atom mapping, receptor curation, and a reviewed complex handoff to mdflow; MD execution and trajectory analysis belong to mdflow.
 ---
 
 # Enzyme reaction complex candidates
@@ -62,7 +62,7 @@ Before choosing settings or interpreting scores, read
    Cite the primary papers for methods used. Record effective settings,
    overrides, and their reasons; cite a source for the chemical system when
    defining a catalytic/NAC criterion, or report it as unassessed.
-   Deliver the chosen complex, mapping, and provenance to `md-flow` only
+   Deliver the chosen complex, mapping, and provenance to `mdflow` only
    after user selection, through `pairzyme mdflow-input` (charge state,
    hydrogens, cited metals/waters, `system.yaml`; see the handoff contract).
    Stop before MD or trajectory analysis.

@@ -6,7 +6,7 @@ Python API.
 
 | Skill | Topic |
 |---|---|
-| `pairzyme` | Public entrypoint: existing structures, prediction/docking prerequisites, chemical validation and a reviewed handoff to md-flow |
+| `pairzyme` | Public entrypoint: existing structures, prediction/docking prerequisites, chemical validation and a reviewed handoff to mdflow |
 | `pairzyme-overview` | What pairzyme is, when to use it, how it differs from gnina / AF3 alone |
 | `pairzyme-cli` | Per-subcommand reference (map / predict / build / curate / validate / run) plus flag conventions |
 | `pairzyme-receptor-modes` | The five source modes — `af3 / apo / analogue / homologue / product` — and their ligand / pocket semantics |

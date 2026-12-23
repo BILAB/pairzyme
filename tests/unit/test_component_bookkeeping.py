@@ -1,4 +1,4 @@
-"""No component, bond or charge may disappear between curation, selection and md-flow input."""
+"""No component, bond or charge may disappear between curation, selection and mdflow input."""
 from __future__ import annotations
 
 import json
@@ -96,7 +96,7 @@ def test_disulfide_survives_curation_and_reaches_mdflow(tmp_path):
     m = build_mdflow_input(spec, tmp_path / "md")
     assert m["disulfides"] == [["CYS A:1", "CYS A:7"]]
     first = (tmp_path / "md" / "complex_md.pdb").read_text().splitlines()[0]
-    # md-flow reads the columns of the PDB format
+    # mdflow reads the columns of the PDB format
     assert (first[:6], first[11:14], first[15], first[17:21], first[25:28], first[29], first[31:35]) == (
         "SSBOND", "CYS", "A", "   1", "CYS", "A", "   7")
 
@@ -272,7 +272,7 @@ def test_cofactor_with_amino_acid_atom_names_is_not_part_of_the_chain(tmp_path):
     mapped = "[NH2:1][CH:2]([CH:3]=[O:4])[CH2:5][CH2:6][S:7][CH3:8]"
     (comp,) = load_components("R", [parse_entry("receptor:A:301")], mapped, "\n".join([*protein, *atoms]), seed_state=True)
     assert not comp.linked and comp.names[0] == "N"
-    # it is a component for md-flow, and curation keeps or reports it like any other cofactor
+    # it is a component for mdflow, and curation keeps or reports it like any other cofactor
     path = tmp_path / "complex.pdb"
     path.write_text("\n".join([*protein, *atoms, "END"]) + "\n")
     spec = tmp_path / "spec.yaml"

@@ -4,5 +4,5 @@
   "author": {"name": "PairZyme contributors"},
   "license": "MIT",
   "skills": "./skills/",
-  "description": "Prepare and validate enzyme complex candidates with pairzyme and hand reviewed structures to md-flow."
+  "description": "Prepare and validate enzyme complex candidates with pairzyme and hand reviewed structures to mdflow."
 }

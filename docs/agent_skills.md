@@ -1,6 +1,6 @@
 # Agent Skills
 
-The public entrypoint is [`skills/pairzyme/SKILL.md`](../skills/pairzyme/SKILL.md). It prepares enzyme complex candidates and a reviewed handoff to `md-flow`; MD and trajectory analysis stay downstream. Existing specialist skills remain available ([`skills/README.md`](../skills/README.md)). The Python import and CLI remain `pairzyme`.
+The public entrypoint is [`skills/pairzyme/SKILL.md`](../skills/pairzyme/SKILL.md). It prepares enzyme complex candidates and a reviewed handoff to `mdflow`; MD and trajectory analysis stay downstream. Existing specialist skills remain available ([`skills/README.md`](../skills/README.md)). The Python import and CLI remain `pairzyme`.
 
 See [methods, primary references, and default-value rationale](../skills/pairzyme/references/methods_and_defaults.md) for the implemented settings and their limits. Reports should cite primary papers for methods used and explain setting overrides and case-specific criteria.
 

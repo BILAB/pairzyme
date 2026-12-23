@@ -91,7 +91,7 @@ def prepare_handoff(complex_pdb: Path, smiles: str | None, out_dir: Path, *,
         "provenance": provenance,
         "files_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                          for p in sorted(out_dir.iterdir()) if p.is_file()},
-        "next": "human review of chemistry, missing components, waters/metals and atom identity; then md-flow",
+        "next": "human review of chemistry, missing components, waters/metals and atom identity; then mdflow",
     }
     (out_dir / "REPORT.md").write_text(
         "# Enzyme complex candidate\n\n"

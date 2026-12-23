@@ -21,6 +21,7 @@ mode-specific wrapper module.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -35,6 +36,7 @@ from ..validation.qmmm_oracle import (
     parse_pdb,
 )
 
+log = logging.getLogger(__name__)
 
 SourceMode = Literal["af3", "apo", "analogue", "homologue", "product"]
 
@@ -62,21 +64,30 @@ def _is_static_entity(resname: str, keep: list[str]) -> bool:
     return resname in keep
 
 
-def _auto_detect_ligand(structure, keep_static: list[str]) -> str | None:
-    bucket: dict[str, int] = {}
-    for atom in structure.atoms:
-        if _is_protein(atom.resname) or _is_water(atom.resname):
-            continue
-        if atom.resname in keep_static:
-            continue
-        bucket[atom.resname] = bucket.get(atom.resname, 0) + 1
-    return max(bucket, key=bucket.get) if bucket else None
+# additives of crystallization, cryoprotection and glycosylation: not what a pocket is named after
+_ADDITIVES = {
+    "GOL", "EDO", "PEG", "PGE", "PG4", "1PE", "P6G", "MPD", "DMS", "SO4", "PO4", "ACT", "ACY", "FMT", "CIT",
+    "TRS", "MES", "EPE", "IMD", "BME", "DTT", "NO3", "CL", "BR", "IOD", "NAG", "NDG", "BMA", "MAN", "FUC", "GAL",
+    "SIA", "UNX", "UNL",
+}
+
+
+def _auto_detect_ligand(text: str, in_chain: set[str], keep_static: list[str]) -> str | None:
+    """The residue name of the largest single molecule that is no protein, water, cofactor or additive."""
+    sizes: dict[str, int] = {}
+    for line in text.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and line[17:27] not in in_chain:
+            name = line[17:20].strip()
+            if not (_is_protein(name) or _is_water(name) or name in keep_static or name in _ADDITIVES):
+                sizes[line[17:27]] = sizes.get(line[17:27], 0) + 1
+    return max(sizes, key=lambda k: sizes[k])[:3].strip() if sizes else None
 
 
 _METAL_RES = {"MG", "ZN", "MN", "FE", "FE2", "CA", "CO", "CU", "NI", "K", "NA", "CD"}
-_BOND_ERROR = ('Curation cannot preserve explicit inter-residue bonds; '
-               'provide an independently prepared and bond-validated receptor. '
-               'Do not delete connection records to bypass this check.')
+_BOND_ERROR = ('Curation cannot preserve the bond(s) between residues {bonds}. Remove one of the residues with '
+               '--drop-resname if it is not part of the enzyme (a glycan, a crosslinker), or provide an '
+               'independently prepared and bond-validated receptor. Do not delete connection records to bypass '
+               'this check.')
 
 
 def _is_metal_link(line: str) -> bool:
@@ -109,11 +120,10 @@ def _conect_serials(line: str) -> tuple[int, ...]:
 
 
 def _connection_records(text: str) -> list[tuple[int, ...]]:
-    """CONECT records that curation can carry over.
+    """CONECT records that curation can carry over: bonds inside a residue and Cys-Cys disulfides.
 
-    Bonds inside a residue and Cys-Cys disulfides are kept. Metal coordination
-    is not a bond and is left to the LINK records. Any other bond between
-    residues stops the curation.
+    Metal coordination is not a bond and is left to the LINK records; other
+    bonds between residues are judged by `_bonds_between_residues`.
     """
     atoms = {int(line[6:11]): line for line in text.splitlines()
              if line.startswith(('ATOM  ', 'HETATM'))}
@@ -125,16 +135,99 @@ def _connection_records(text: str) -> list[tuple[int, ...]]:
         if len(serials) < 2 or any(serial not in atoms for serial in serials):
             raise ValueError('Invalid CONECT atom references; resolve the source structure first')
         first = atoms[serials[0]]
-        partners = []
-        for serial in serials[1:]:
-            other = atoms[serial]
-            if other[17:27] == first[17:27] or (_is_cys_sulfur(first) and _is_cys_sulfur(other)):
-                partners.append(serial)
-            elif not (_is_metal_atom(first) or _is_metal_atom(other)):
-                raise ValueError(_BOND_ERROR)
+        partners = [serial for serial in serials[1:] if atoms[serial][17:27] == first[17:27]
+                    or (_is_cys_sulfur(first) and _is_cys_sulfur(atoms[serial]))]
         if partners:
             records.append((serials[0], *partners))
     return records
+
+
+def _bonds_between_residues(text: str) -> list[tuple[tuple[str, str], tuple[str, str]]]:
+    """Bonds named by LINK, SSBOND or CONECT that are neither a disulfide, a metal contact nor a
+    peptide bond: ((residue columns 18-27, atom), (residue, atom))."""
+    lines = text.splitlines()
+    atoms = {int(ln[6:11]): ln for ln in lines if ln.startswith(('ATOM  ', 'HETATM'))}
+    order = {key: n for n, key in enumerate(dict.fromkeys(ln[17:27] for ln in atoms.values()))}
+
+    def peptide(a, b):
+        """C of a residue and N of the next one: modified residues have these bonds recorded."""
+        (ra, na), (rb, nb) = (a, b) if a[1] == 'C' else (b, a)
+        return (na, nb) == ('C', 'N') and ra[4] == rb[4] and order.get(rb, -9) - order.get(ra, -1) == 1
+    pairs = []
+    for ln in lines:
+        if ln.startswith('LINK') and not _is_metal_link(ln):
+            ln = ln.ljust(80)
+            pairs.append(((ln[17:27], ln[12:16].strip()), (ln[47:57], ln[42:46].strip())))
+        elif ln.startswith('SSBOND') and _ssbond_residues(ln) is None:
+            ln = ln.ljust(80)
+            pairs.append(((f'{ln[11:14]} {ln[15]}{ln[17:22]}', 'SG'), (f'{ln[25:28]} {ln[29]}{ln[31:36]}', 'SG')))
+        elif ln.startswith('CONECT'):
+            serials = _conect_serials(ln)
+            for other in serials[1:]:
+                a, b = atoms[serials[0]], atoms[other]
+                if a[17:27] != b[17:27] and not (_is_cys_sulfur(a) and _is_cys_sulfur(b)) \
+                        and not (_is_metal_atom(a) or _is_metal_atom(b)):
+                    pairs.append(((a[17:27], a[12:16].strip()), (b[17:27], b[12:16].strip())))
+    if any(not res[3:].strip() for pair in pairs for res, _ in pair):
+        raise ValueError('Invalid LINK or SSBOND record: it names no residue')
+    seen, out = set(), []
+    for a, b in pairs:
+        if frozenset((a, b)) not in seen and not peptide(a, b):
+            seen.add(frozenset((a, b)))
+            out.append((a, b))
+    return out
+
+
+def _bond_text(bond) -> str:
+    return ' - '.join(f"{res[:3].strip()} {res[4].strip()}:{res[5:].strip()} {atom}" for res, atom in bond)
+
+
+def _selenomethionine_to_methionine(text: str) -> tuple[str, list[str]]:
+    """MSE, which replaces MET for phasing, back to MET (as pdb4amber does): SE becomes SD."""
+    out, found = [], {}
+    for ln in text.splitlines():
+        if ln.startswith(('ATOM  ', 'HETATM', 'ANISOU')) and ln[17:20] == 'MSE':
+            found[ln[20:27]] = None
+            ln = (ln if ln.startswith('ANISOU') else 'ATOM  ' + ln[6:]).ljust(80)
+            ln = ln[:17] + 'MET' + ln[20:]
+            if ln[12:16].strip().upper() == 'SE':
+                ln = ln[:12] + ' SD ' + ln[16:76] + ' S' + ln[78:]
+        elif ln.startswith('LINK'):
+            ln = ln.replace('MSE', 'MET')
+        out.append(ln.rstrip())
+    return '\n'.join(out) + '\n', [k.strip() for k in found]
+
+
+def _ligand_site(atoms: dict[str, list], names: list[str], chosen: str | None) -> tuple[list[str], list[str]]:
+    """Residues of one binding site, and the other copies of the ligand.
+
+    A homo-oligomer or a crystal with several molecules holds the ligand more
+    than once, and a box around all copies is no pocket. The site is the first
+    copy (or ``chosen``) and the other listed ligands that touch it.
+    """
+    from ..validation.qmmm_oracle import parse_residue_id
+
+    def label(key):
+        return f"{key[4].strip()}:{key[5:].replace(' ', '')}"
+    if chosen is not None:
+        chain, number, icode = parse_residue_id(chosen)
+        start = next((k for k in atoms if label(k) == f"{chain}:{number}{icode}"), None)
+        if start is None:
+            raise ValueError(f"--ligand-residue {chosen} is not one of the ligand residues: "
+                             f"{', '.join(map(label, atoms))}")
+    else:
+        start = min(atoms, key=lambda k: names.index(k[:3].strip()))
+    site, taken = [start], {start[:3]}
+    while True:
+        near = [(min(float(np.linalg.norm(np.array(atoms[k])[:, None] - np.array(atoms[s])[None], axis=2).min())
+                     for s in site), k) for k in atoms if k not in site and k[:3] not in taken]
+        near = [x for x in near if x[0] < 6.0]
+        if not near:
+            break
+        k = min(near)[1]
+        site.append(k)
+        taken.add(k[:3])
+    return site, [label(k) for k in atoms if k not in site]
 
 
 def _pair_records(text: str) -> tuple[list[str], list[str]]:
@@ -306,6 +399,7 @@ def curate_receptor(
     ranking_score_source: str | None = None,
     ranking_score_direction: str | None = None,
     chain: str | None = None,
+    ligand_residue: str | None = None,
     drop_resnames: list[str] | None = None,
 ) -> CuratedReceptor:
     """Curate any receptor PDB (AF3, apo, analogue, homologue, product) into
@@ -337,29 +431,31 @@ def curate_receptor(
             in_pdb.write_text(text)
         in_pdb = _select_pdb(in_pdb, out_dir / "selected_input.pdb", chain,
                              {r.upper() for r in (drop_resnames or [])})
-    if in_pdb.suffix.lower() in {".cif", ".mmcif"}:
-        import gemmi
-
-        block = gemmi.cif.read_file(str(in_pdb)).sole_block()
-        unsupported = [value for value in block.find_values('_struct_conn.conn_type_id')
-                       if value.lower() == 'covale']
-    else:
-        unsupported = [line[:6].strip() for line in in_pdb.read_text().splitlines()
-                       if (line.startswith('SSBOND') and _ssbond_residues(line) is None)
-                       or (line.startswith('LINK') and not _is_metal_link(line))]
-    if unsupported:
-        raise ValueError(_BOND_ERROR)
     out_dir.mkdir(parents=True, exist_ok=True)
     keep_static = list(keep_static or DEFAULT_KEEP_STATIC_ENTITIES)
 
-    structure = parse_pdb(in_pdb)
+    # Accept PDB or CIF; CIF goes through gemmi → PDB-format text in the
+    # `validation.structure_io.read_as_pdb_text` helper.
+    from ..validation.structure_io import read_as_pdb_text, require_single_model
+
+    text = read_as_pdb_text(in_pdb)
+    require_single_model(text, str(in_pdb))
+    text, altlocs = _resolve_altlocs(text)
+    selenium: list[str] = []
+    if "MSE" not in keep_static:
+        text, selenium = _selenomethionine_to_methionine(text)
+        if selenium:
+            log.warning("%d selenomethionine residue(s) written as methionine: %s", len(selenium), ", ".join(selenium))
+    in_chain = chain_residues([ln for ln in text.splitlines() if ln.startswith(("ATOM", "HETATM"))])
 
     # Mode → ligand resnames resolution
     if source_mode == "apo":
         ligand_resnames = ligand_resnames or []
     else:
         if not ligand_resnames:
-            primary = _auto_detect_ligand(structure, keep_static)
+            primary = _auto_detect_ligand(text, in_chain, keep_static)
+            if primary:
+                log.warning("no ligand was named; %s, the largest molecule, marks the pocket", primary)
             ligand_resnames = [primary] if primary else []
         if not ligand_resnames and source_mode != "apo":
             raise ValueError(
@@ -369,24 +465,17 @@ def curate_receptor(
     keep_ligand_in_receptor = source_mode == "product"
 
     kept_lines: list[str] = []
-    ligand_coords: list[np.ndarray] = []
+    ligand_coords: dict[str, list[tuple[float, float, float]]] = {}
     static_kept: set[str] = set()
     n_ligand_dropped = 0
     n_ligand_kept = 0
     water_atoms_kept = 0
     water_atoms_dropped = 0
-    # Accept PDB or CIF; CIF goes through gemmi → PDB-format text in the
-    # `validation.structure_io.read_as_pdb_text` helper.
-    from ..validation.structure_io import read_as_pdb_text, require_single_model
-
-    text = read_as_pdb_text(in_pdb)
-    require_single_model(text, str(in_pdb))
-    text, altlocs = _resolve_altlocs(text)
     connections = _connection_records(text)
+    between = _bonds_between_residues(text)
     bridges, links = _pair_records(text)
     header = [*(ln for ln in text.splitlines() if ln.startswith("SSBOND")), *bridges,
               *(ln for ln in text.splitlines() if ln.startswith("LINK")), *links]
-    in_chain = chain_residues([ln for ln in text.splitlines() if ln.startswith(("ATOM", "HETATM"))])
     removed: dict[str, int] = {}
     for raw_line in text.splitlines():
         line = raw_line + "\n"
@@ -400,7 +489,7 @@ def curate_receptor(
         except ValueError:
             continue
         if resname in ligand_resnames:
-            ligand_coords.append(np.array([x, y, z]))
+            ligand_coords.setdefault(line[17:27], []).append((x, y, z))
             if keep_ligand_in_receptor:
                 kept_lines.append(line)
                 n_ligand_kept += 1
@@ -426,6 +515,14 @@ def curate_receptor(
         removed[resname] = removed.get(resname, 0) + 1
     if not kept_lines:
         raise ValueError(f"no atoms kept from {in_pdb}")
+    kept_residues = {ln[17:27] for ln in kept_lines}
+    lost = [b for b in between if all(res in kept_residues for res, _ in b)]
+    if lost:
+        raise ValueError(_BOND_ERROR.format(bonds="; ".join(map(_bond_text, lost))))
+    header = [ln for ln in header if not (ln.startswith("LINK") and not _is_metal_link(ln))]
+    cut = [_bond_text(b) for b in between if any(res in kept_residues for res, _ in b)]
+    if cut:
+        log.warning("bonds to removed residues are gone, and the residue that stays is taken as free: %s", "; ".join(cut))
 
     receptor_pdb = out_dir / "receptor.pdb"
     receptor_pdb.write_text(_with_connections(kept_lines, connections, header))
@@ -441,8 +538,13 @@ def curate_receptor(
         stripped_pdb.write_text(receptor_pdb.read_text())
 
     # Box derivation
+    other_sites: list[str] = []
     if ligand_coords:
-        coords = np.array(ligand_coords)
+        site, other_sites = _ligand_site(ligand_coords, ligand_resnames, ligand_residue)
+        if other_sites:
+            log.warning("the pocket is the site of %s; other copies of the ligand: %s (choose with "
+                        "--ligand-residue CHAIN:RESSEQ)", " + ".join(k.strip() for k in site), ", ".join(other_sites))
+        coords = np.array([xyz for k in site for xyz in ligand_coords[k]])
         center = tuple(float(v) for v in coords.mean(axis=0))
         size = tuple(
             float(coords[:, i].max() - coords[:, i].min() + 2 * pocket_padding)
@@ -475,6 +577,9 @@ def curate_receptor(
         "keep_waters": keep_waters,
         "other_residues_removed": dict(sorted(removed.items())),
         "altloc_residues_resolved": altlocs,
+        "selenomethionine_to_methionine": selenium,
+        "bonds_to_removed_residues": cut,
+        "other_copies_of_ligand": other_sites,
     }
     if ranking_score is not None:
         pocket_dict["ranking_score"] = float(ranking_score)

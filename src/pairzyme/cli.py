@@ -1355,6 +1355,8 @@ def _run_build_assembly(loaded, out_dir: Path, states_block: dict, maps_block: l
 )
 @click.option("--keep-waters", is_flag=True, help="Retain ordered waters; review their role before docking or MD.")
 @click.option("--chain", default=None, help="keep only this chain")
+@click.option("--ligand-residue", default=None, metavar="CHAIN:RESSEQ",
+              help="the copy of the ligand that marks the pocket, if there are several (default: the first)")
 @click.option("--keep-resname", "keep_resnames", multiple=True,
               help="also keep this cofactor/ion residue (added to the default list, e.g. NAP)")
 @click.option("--drop-resname", "drop_resnames", multiple=True,
@@ -1368,6 +1370,7 @@ def curate(
     verify_smiles: str | None,
     keep_waters: bool,
     chain: str | None,
+    ligand_residue: str | None,
     keep_resnames: tuple[str, ...],
     drop_resnames: tuple[str, ...],
     out_dir: Path,
@@ -1394,6 +1397,7 @@ def curate(
         pocket_center=center,
         keep_waters=keep_waters,
         chain=chain,
+        ligand_residue=ligand_residue,
         drop_resnames=list(drop_resnames),
         keep_static=(None if not keep_resnames else
                      [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
@@ -1408,7 +1412,8 @@ def curate(
         "source_mode": res.source_mode,
     }
     pocket = json.loads((Path(out_dir) / "pocket.json").read_text())
-    for key in ("other_residues_removed", "altloc_residues_resolved"):
+    for key in ("other_residues_removed", "altloc_residues_resolved", "selenomethionine_to_methionine",
+                "bonds_to_removed_residues", "other_copies_of_ligand"):
         payload[key] = pocket[key]
     if pocket["other_residues_removed"]:
         click.echo("curate: removed residues not on the keep list: "

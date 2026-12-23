@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import gemmi
 import numpy as np
@@ -80,6 +81,19 @@ def test_isotope_label_is_followed():
     r, p = (Chem.MolFromSmiles(x) for x in res.mapped_rxn.split(">>"))
     (a,), (b,) = ([x.GetAtomMapNum() for x in m.GetAtoms() if x.GetIsotope() == 18] for m in (r, p))
     assert a == b and res.n_bonds_changed == 2
+
+
+def test_phosphoryl_transfer_between_nucleotides_is_mapped_in_time():
+    """ATP + CMP: a search without a lower limit does not end within a minute."""
+    ribose = "OC[C@H]1O[C@@H](%s)[C@H](O)[C@@H]1O"
+    a, c = ribose % "n2cnc3c(N)ncnc32", ribose % "n2ccc(N)nc2=O"
+
+    def chain(n):
+        return "[O-]P(=O)([O-])" + "OP(=O)([O-])" * (n - 1)
+    start = time.monotonic()
+    res = map_minimal_change(f"{chain(3)}{a}.{chain(1)}{c}>>{chain(2)}{a}.{chain(2)}{c}")
+    assert time.monotonic() - start < 20
+    assert res.n_bonds_changed == 2 and res.n_unmapped == 0
 
 
 # ---------------------------------------------------------------- assembly
@@ -257,6 +271,76 @@ def test_mmcif_chains_with_long_names_stay_apart_and_can_be_selected(tmp_path):
     for k, (name, x) in enumerate([("AA", 25.0), ("BA", 35.0), (chains[1].strip(), 35.0)]):     # in the file, or written
         one = curate_receptor(path, tmp_path / f"d{k}", source_mode="apo", chain=name).receptor_pdb.read_text()
         assert [float(ln[30:38]) for ln in one.splitlines() if ln.startswith("ATOM")] == [x]
+
+
+def _chain(names, record=None, start=1, x=0.0):
+    """Residues of N, CA, C joined by peptide bonds, 3.8 A apart; `record` overrides ATOM for some names."""
+    out, serial = "", start
+    for k, name in enumerate(names):
+        for atom_name, dx, el in (("N", 0.0, "N"), ("CA", 1.45, "C"), ("C", 2.5, "C")):
+            out += atom(serial, atom_name, name, "A", k + 1, (x + 3.8 * k + dx, 20, 20), el, record=(record or {}).get(name, "ATOM"))
+            serial += 1
+    return out
+
+
+def test_peptide_bonds_of_a_modified_residue_are_no_obstacle(tmp_path):
+    """Deposited files name the bonds of a modified residue in LINK and CONECT."""
+    text = _chain(["ALA", "SEP", "GLY"], {"SEP": "HETATM"})
+    records = ("LINK         C   ALA A   1                 N   SEP A   2     1555   1555  1.33\n"
+               "LINK         C   SEP A   2                 N   GLY A   3     1555   1555  1.33\n")
+    path = put(tmp_path / "a.pdb", records + text + "CONECT    3    4\nCONECT    6    7\nEND\n")
+    res = curate_receptor(path, tmp_path / "c", source_mode="apo", keep_static=["SEP"])
+    assert "SEP" in res.receptor_pdb.read_text() and "LINK" not in res.receptor_pdb.read_text()
+    cyclic = put(tmp_path / "b.pdb", text + "CONECT    9    1\nEND\n")
+    with pytest.raises(ValueError, match="GLY A:3 C - ALA A:1 N"):
+        curate_receptor(cyclic, tmp_path / "d", source_mode="apo", keep_static=["SEP"])
+
+
+def test_bond_to_a_removed_residue_is_reported(tmp_path):
+    text = (_chain(["ALA", "ASN"]) + atom(20, "ND2", "ASN", "A", 2, (5, 22, 20), "N", record="ATOM")
+            + atom(21, "C1", "NAG", "B", 1, (5, 23.4, 20), "C") + "CONECT   20   21\nEND\n")
+    path = put(tmp_path / "a.pdb", text)
+    res = curate_receptor(path, tmp_path / "c", source_mode="apo")
+    assert "NAG" not in res.receptor_pdb.read_text()
+    assert json.loads((tmp_path / "c/pocket.json").read_text())["bonds_to_removed_residues"] == ["ASN A:2 ND2 - NAG B:1 C1"]
+    with pytest.raises(ValueError, match="ASN A:2 ND2 - NAG B:1 C1.*--drop-resname"):
+        curate_receptor(path, tmp_path / "d", source_mode="apo", keep_static=["NAG"])
+
+
+def test_selenomethionine_becomes_methionine(tmp_path):
+    text = _chain(["ALA", "MSE", "GLY"], {"MSE": "HETATM"}) + atom(20, "SE", "MSE", "A", 2, (5.2, 22, 20), "SE")
+    res = curate_receptor(put(tmp_path / "a.pdb", text + "CONECT    3    4\nEND\n"), tmp_path / "c", source_mode="apo")
+    lines = [ln for ln in res.receptor_pdb.read_text().splitlines() if ln[17:20] == "MET"]
+    assert [(ln[:6].strip(), ln[12:16], ln[76:78]) for ln in lines][-1] == ("ATOM", " SD ", " S") and len(lines) == 4
+    kept = curate_receptor(tmp_path / "a.pdb", tmp_path / "d", source_mode="apo", keep_static=["MSE"])
+    assert "MSE" in kept.receptor_pdb.read_text()
+
+
+def test_pocket_is_one_copy_of_the_ligand(tmp_path):
+    def ligand(chain, x, first):
+        return (atom(first, "C1", "LIG", chain, 1, (x, 0, 0), "C")
+                + atom(first + 1, "C2", "LIG", chain, 1, (x + 1.5, 0, 0), "C"))
+    text = PROTEIN + ligand("X", 0, 10) + ligand("Y", 60, 20) + atom(30, "C1", "COS", "Z", 1, (62, 3, 0), "C")
+    path = put(tmp_path / "a.pdb", text + "END\n")
+
+    def pocket(out, **kwargs):
+        curate_receptor(path, tmp_path / out, source_mode="analogue", **kwargs)
+        d = json.loads((tmp_path / out / "pocket.json").read_text())
+        return round(d["pocket_center"][0], 2), round(d["pocket_size"][0], 2), d["other_copies_of_ligand"]
+    assert pocket("a", ligand_resnames=["LIG"]) == (0.75, 13.5, ["Y:1"])
+    assert pocket("b", ligand_resnames=["LIG"], ligand_residue="Y:1") == (60.75, 13.5, ["X:1"])
+    # a second ligand that touches the site belongs to it
+    center, size, others = pocket("c", ligand_resnames=["LIG", "COS"], ligand_residue="Y:1")
+    assert (center, size, others) == (61.17, 14.0, ["X:1"])
+    with pytest.raises(ValueError, match="not one of the ligand residues: X:1, Y:1"):
+        pocket("d", ligand_resnames=["LIG"], ligand_residue="Y:2")
+
+
+def test_the_ligand_that_is_found_is_no_modified_residue_or_additive(tmp_path):
+    glycerol = "".join(atom(40 + i, f"C{i}", "GOL", "G", 1, (9 + i, 9, 9), "C") for i in range(9))
+    text = _chain(["ALA", "SEP", "GLY"], {"SEP": "HETATM"}) + methanol(first=20) + glycerol + "END\n"
+    res = curate_receptor(put(tmp_path / "a.pdb", text), tmp_path / "c", source_mode="analogue", keep_static=["SEP"])
+    assert res.ligand_resname == "MOH"
 
 
 # ---------------------------------------------------------------- superposition and cofactors

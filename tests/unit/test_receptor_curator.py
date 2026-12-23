@@ -69,7 +69,7 @@ def test_keep_ordered_water_is_explicit_and_counted(holo, tmp_path):
 def test_explicit_connections_stop_before_curation(holo, tmp_path, record):
     original = holo.read_text()
     holo.write_text(record + '\n' + original)
-    with pytest.raises(ValueError, match='inter-residue bonds'):
+    with pytest.raises(ValueError, match='names no residue'):
         curate_receptor(holo, tmp_path / 'out', source_mode='af3')
     assert not (tmp_path / 'out/receptor.pdb').exists()
 
@@ -118,10 +118,9 @@ def test_curation_preserves_retained_cofactor_graph(tmp_path):
     assert 'CONECT    4    5' not in result.stripped_pdb.read_text()
 
 
-@pytest.mark.parametrize('record', ['CONECT    1    4', 'CONECT    4 9999'])
-def test_curation_rejects_cross_residue_or_dangling_bonds(holo, tmp_path, record):
-    holo.write_text(holo.read_text().replace('END\n', record + '\nEND\n'))
-    with pytest.raises(ValueError, match='inter-residue bonds|Invalid CONECT'):
+def test_curation_rejects_dangling_bonds(holo, tmp_path):
+    holo.write_text(holo.read_text().replace('END\n', 'CONECT    4 9999\nEND\n'))
+    with pytest.raises(ValueError, match='Invalid CONECT'):
         curate_receptor(holo, tmp_path / 'out', source_mode='af3')
     assert not (tmp_path / 'out/receptor.pdb').exists()
 

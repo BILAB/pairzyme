@@ -1,37 +1,14 @@
-"""MCS-based deterministic atom mapping for multi-component reactions.
+"""Atom mapping from common substructures, without a trained model.
 
-User 2026-05-12: 「移動しない atom の同一性は判定できる」=
-the identity of non-moving atoms IS decidable.
-
-Strategy:
-1. Split R and P into connected fragments
-2. For each (R_frag, P_frag) pair candidate (by element multiset similarity),
-   find rdFMCS — maximum common substructure
-3. Pair fragments greedily: largest MCS-coverage wins
-4. Map MCS atoms 1:1 (= non-moving "stable backbone")
-5. Unmapped atoms in R = "leaving / migrating from R"
-6. Unmapped atoms in P = "arriving / migrating to P"
-7. Heuristic migration: if 1 unmapped atom on each side with same element,
-   they're likely the same physical atom (= group transfer)
-8. Compute bond_changes by diff'ing R bond set vs P bond set
-   (atoms identified by map_num assigned in step 4+7)
-
-Output schema matches existing enzyrxpair map: {mapped_rxn, bond_changes,
-mapped_smiles, confidence (= MCS coverage ratio)}.
-
-For bezA SAM-GPP methyl transfer:
-- SAM (27 heavy) ↔ SAH (26 heavy): MCS 26 (= SAH backbone)
-- GPP (19 heavy) ↔ 6MGPP (20 heavy): MCS 19 (= GPP backbone)
-- Unmapped in R: SAM CE
-- Unmapped in P: 6MGPP new methyl
-- Heuristic: SAM_CE = 6MGPP_methyl (same migrating C)
-- bond_changes: (CE, SAM_SD) breaking, (CE, 6MGPP_C_attach) forming
+``map_reaction_mcs`` compares the two sides of the reaction as a whole
+(``aam/minimal_change.py``). ``propose_group_transfer`` answers only for a clean
+transfer of one group between two molecules, and returns None otherwise.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +21,8 @@ class MCSMapResult:
     bond_changes: list[dict]       # [{map_i, map_j, kind: forming|breaking}, ...]
     confidence: float              # MCS coverage ratio (0-1)
     migration_pairs: list[tuple[int, int]]  # [(R_map_num, P_map_num), ...]
+    alternatives: list[str] = field(default_factory=list)  # other mappings with as few bond changes
+    n_unmapped: int = 0
 
 
 def _frag_element_signature(mol) -> tuple:
@@ -103,118 +82,25 @@ def _match_mcs_atoms(r_mol, p_mol, mcs_smarts):
 
 
 def map_reaction_mcs(reaction_smiles: str) -> MCSMapResult:
-    """Deterministic MCS-based atom mapping for a reaction SMILES.
+    """Map a reaction so that the fewest bonds between heavy atoms change.
 
-    Heavy-atom only (Hs implicit). Multi-component aware (uses RDKit
-    fragment splitting + greedy pairing). Returns MCSMapResult.
+    See ``aam/minimal_change.py``. ``confidence`` is 1 divided by the number of
+    equally small sets of changed bonds, and 0 if a heavy atom has no partner.
     """
-    from rdkit import Chem
+    from .bond_changes import extract_bond_changes
+    from .minimal_change import map_minimal_change
 
-    if ">>" not in reaction_smiles:
-        raise ValueError(f"reaction SMILES needs '>>' separator: {reaction_smiles!r}")
-    r_smi, p_smi = reaction_smiles.split(">>", 1)
-    r_mol = Chem.MolFromSmiles(r_smi)
-    p_mol = Chem.MolFromSmiles(p_smi)
-    if r_mol is None or p_mol is None:
-        raise ValueError(f"failed to parse reaction SMILES: {reaction_smiles!r}")
-
-    # Strip Hs (heavy-atom mapping)
-    r_mol = Chem.RemoveHs(r_mol)
-    p_mol = Chem.RemoveHs(p_mol)
-
-    # Split into fragments
-    r_frag_indices = Chem.GetMolFrags(r_mol)
-    r_frag_mols = Chem.GetMolFrags(r_mol, asMols=True)
-    p_frag_indices = Chem.GetMolFrags(p_mol)
-    p_frag_mols = Chem.GetMolFrags(p_mol, asMols=True)
-    r_frags = list(zip(r_frag_indices, r_frag_mols))
-    p_frags = list(zip(p_frag_indices, p_frag_mols))
-
-    # Greedy fragment pairing by MCS
-    pairs = _pair_fragments(r_frags, p_frags)
-
-    # Assign map numbers: walking through paired MCS atoms
-    next_map_num = 1
-    r_idx_to_map: dict[int, int] = {}  # r_atom_idx (in original r_mol) -> map_num
-    p_idx_to_map: dict[int, int] = {}
-    n_mcs_total = 0
-    for ri, pi, r_indices_orig, p_indices_orig, mcs_smarts, n_mcs in pairs:
-        # Match MCS smarts against full mol (= using indices within the original mol)
-        # Need to match against the FRAG mol, then translate back to original indices
-        r_frag_mol = r_frag_mols[ri]
-        p_frag_mol = p_frag_mols[pi]
-        r_frag_match, p_frag_match = _match_mcs_atoms(r_frag_mol, p_frag_mol, mcs_smarts)
-        # frag mol indices 0..n correspond to r_indices_orig[0..n] in original mol
-        for r_local, p_local in zip(r_frag_match, p_frag_match):
-            r_orig = r_indices_orig[r_local]
-            p_orig = p_indices_orig[p_local]
-            r_idx_to_map[r_orig] = next_map_num
-            p_idx_to_map[p_orig] = next_map_num
-            next_map_num += 1
-            n_mcs_total += 1
-
-    # Unmapped atoms on each side
-    r_unmapped = [i for i in range(r_mol.GetNumAtoms()) if i not in r_idx_to_map]
-    p_unmapped = [i for i in range(p_mol.GetNumAtoms()) if i not in p_idx_to_map]
-
-    # Heuristic migration: match unmapped atoms with same element
-    migration_pairs: list[tuple[int, int]] = []
-    r_unmapped_by_el: dict[str, list[int]] = {}
-    p_unmapped_by_el: dict[str, list[int]] = {}
-    for i in r_unmapped:
-        r_unmapped_by_el.setdefault(r_mol.GetAtomWithIdx(i).GetSymbol(), []).append(i)
-    for i in p_unmapped:
-        p_unmapped_by_el.setdefault(p_mol.GetAtomWithIdx(i).GetSymbol(), []).append(i)
-    for el in r_unmapped_by_el:
-        if el not in p_unmapped_by_el: continue
-        rs = r_unmapped_by_el[el]
-        ps = p_unmapped_by_el[el]
-        n = min(len(rs), len(ps))
-        # Greedy: first-N pairing (= no real heuristic, just assignment)
-        for k in range(n):
-            mp_num = next_map_num
-            r_idx_to_map[rs[k]] = mp_num
-            p_idx_to_map[ps[k]] = mp_num
-            migration_pairs.append((mp_num, mp_num))  # both sides have same map_num
-            next_map_num += 1
-
-    # Assign map nums to mol atoms
-    for a in r_mol.GetAtoms():
-        a.SetAtomMapNum(r_idx_to_map.get(a.GetIdx(), 0))
-    for a in p_mol.GetAtoms():
-        a.SetAtomMapNum(p_idx_to_map.get(a.GetIdx(), 0))
-
-    mapped_r_smi = Chem.MolToSmiles(r_mol)
-    mapped_p_smi = Chem.MolToSmiles(p_mol)
-    mapped_rxn = f"{mapped_r_smi}>>{mapped_p_smi}"
-
-    # Compute bond_changes via map_num-based bond set diff
-    def _bonds_by_mapnum(mol):
-        out = set()
-        for b in mol.GetBonds():
-            m1 = b.GetBeginAtom().GetAtomMapNum()
-            m2 = b.GetEndAtom().GetAtomMapNum()
-            if m1 == 0 or m2 == 0: continue
-            out.add((min(m1, m2), max(m1, m2)))
-        return out
-    r_bonds = _bonds_by_mapnum(r_mol)
-    p_bonds = _bonds_by_mapnum(p_mol)
-    forming = sorted(p_bonds - r_bonds)
-    breaking = sorted(r_bonds - p_bonds)
-    bond_changes = (
-        [{"map_i": i, "map_j": j, "kind": "forming"} for i, j in forming] +
-        [{"map_i": i, "map_j": j, "kind": "breaking"} for i, j in breaking]
-    )
-
-    total_heavy = r_mol.GetNumHeavyAtoms() + p_mol.GetNumHeavyAtoms()
-    coverage = (2 * n_mcs_total) / total_heavy if total_heavy else 0.0
-
+    res = map_minimal_change(reaction_smiles)
+    r_smi, p_smi = res.mapped_rxn.split(">>", 1)
     return MCSMapResult(
-        mapped_rxn=mapped_rxn,
-        mapped_smiles={"R": mapped_r_smi, "P": mapped_p_smi},
-        bond_changes=bond_changes,
-        confidence=coverage,
-        migration_pairs=migration_pairs,
+        mapped_rxn=res.mapped_rxn,
+        mapped_smiles={"R": r_smi, "P": p_smi},
+        bond_changes=[{"map_i": b.map_i, "map_j": b.map_j, "kind": b.kind}
+                      for b in extract_bond_changes(res.mapped_rxn)],
+        confidence=res.confidence,
+        migration_pairs=[],
+        alternatives=res.alternatives,
+        n_unmapped=res.n_unmapped,
     )
 
 

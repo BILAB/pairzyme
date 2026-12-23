@@ -41,7 +41,44 @@ class RxnTooLongForRxnmapper(ValueError):
 def _get_mapper():  # pragma: no cover - exercised only with model on disk
     from rxnmapper import RXNMapper
 
-    return RXNMapper()
+    return RXNMapper(config={"model_path": str(_model_directory())})
+
+
+def _model_directory():
+    """RXNMapper's own model in the file format that current PyTorch reads.
+
+    rxnmapper ships its checkpoint in the format used before PyTorch 1.6, which
+    ``torch.load`` refuses by default since 2.6. The file comes with the
+    installed package, so it is as trusted as the package's code; it is read
+    once and saved again in the current format in the user's cache.
+    """
+    import os
+    import shutil
+    from importlib.metadata import version
+    from pathlib import Path
+    from uuid import uuid4
+
+    import rxnmapper
+    import torch
+
+    source = Path(rxnmapper.__file__).parent / "models/transformers/albert_heads_8_uspto_all_1310k"
+    checkpoint = source / "pytorch_model.bin"
+    if not checkpoint.is_file():
+        raise RuntimeError(f"rxnmapper's model is not at {source}; install rxnmapper 0.4 or 0.5")
+    with open(checkpoint, "rb") as fh:
+        if fh.read(2) == b"PK":
+            return source
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    target = cache / "enzyrxpair" / f"rxnmapper-{version('rxnmapper')}"
+    if not (target / "pytorch_model.bin").is_file():
+        part = target.with_name(f"{target.name}.{uuid4().hex}")
+        shutil.copytree(source, part, ignore=shutil.ignore_patterns("pytorch_model.bin", "training_args.bin"))
+        torch.save(torch.load(checkpoint, map_location="cpu", weights_only=False), part / "pytorch_model.bin")
+        try:
+            part.rename(target)
+        except OSError:          # another process was faster
+            shutil.rmtree(part)
+    return target
 
 
 def map_reactions(reaction_smiles: list[str]) -> list[MappedReaction]:

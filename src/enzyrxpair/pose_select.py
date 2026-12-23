@@ -78,16 +78,37 @@ def smiles_graph(
 ) -> tuple[list[tuple[int, int, int]], dict[int, int]]:
     """Return ``(bonds, charges)`` for atoms ``elems``/``xyz`` from ``smiles``.
 
-    ``bonds`` are ``(i, j, order)``; ``charges`` maps an atom index to its
-    nonzero formal charge. Heavy atoms are matched as a subgraph of the
-    distance-based candidate graph (extra close contacts are allowed and
-    ignored). Atoms that the plain graph cannot tell apart (P=O and P-OH) are
-    told apart by their hydrogens, so among the matches the H counts decide
-    first and the summed bond length second. Each H is bonded to its nearest
-    heavy atom, and the H count per heavy atom must agree with the SMILES.
-    Bond orders come from the Kekule form of the SMILES.
+    ``bonds`` are ``(i, j, order)``, with the orders of the Kekule form of the
+    SMILES; ``charges`` maps an atom index to its nonzero formal charge. See
+    :func:`match_smiles` for the matching. Each H is bonded to its nearest
+    heavy atom.
     """
-    ref = Chem.MolFromSmiles(smiles)
+    ref, match = match_smiles(elems, xyz, smiles, multiplier)
+    bonds = []
+    for b in ref.GetBonds():
+        i, j = match[b.GetBeginAtomIdx()], match[b.GetEndAtomIdx()]
+        bonds.append((min(i, j), max(i, j), int(b.GetBondTypeAsDouble())))
+    for h in (i for i, e in enumerate(elems) if e.upper() == "H"):
+        k = match[int(np.argmin(np.linalg.norm(xyz[match] - xyz[h], axis=1)))]
+        bonds.append((min(h, k), max(h, k), 1))
+    charges = {match[a.GetIdx()]: a.GetFormalCharge() for a in ref.GetAtoms() if a.GetFormalCharge()}
+    return sorted(bonds), charges
+
+
+def match_smiles(
+    elems: list[str], xyz: np.ndarray, smiles: str | Chem.Mol, multiplier: float = 1.30,
+) -> tuple[Chem.Mol, list[int]]:
+    """Match the molecule ``smiles`` onto atoms ``elems``/``xyz``.
+
+    Returns the Kekule molecule and, per atom of it, the index in ``elems``.
+    Heavy atoms are matched as a subgraph of the distance-based candidate
+    graph (extra close contacts are allowed and ignored). Atoms that the plain
+    graph cannot tell apart (P=O and P-OH) are told apart by their hydrogens,
+    so among the matches the H counts decide first and the summed bond length
+    second. If there are hydrogens, their number per heavy atom must agree
+    with the SMILES.
+    """
+    ref = Chem.Mol(smiles) if isinstance(smiles, Chem.Mol) else Chem.MolFromSmiles(smiles)
     if ref is None:
         raise BondAssignError(f"cannot parse SMILES {smiles!r}")
     Chem.Kekulize(ref, clearAromaticFlags=True)
@@ -124,14 +145,7 @@ def smiles_graph(
     if h_mismatch(best):
         raise BondAssignError(
             f"H count differs from the SMILES at {h_mismatch(best)} heavy atom(s)")
-    bonds = []
-    for b in ref.GetBonds():
-        i, j = heavy[best[b.GetBeginAtomIdx()]], heavy[best[b.GetEndAtomIdx()]]
-        bonds.append((min(i, j), max(i, j), int(b.GetBondTypeAsDouble())))
-    bonds += [(min(h, heavy[k]), max(h, heavy[k]), 1) for h, k in near.items()]
-    charges = {heavy[best[a.GetIdx()]]: a.GetFormalCharge()
-               for a in ref.GetAtoms() if a.GetFormalCharge()}
-    return sorted(bonds), charges
+    return ref, [heavy[k] for k in best]
 
 
 def conect_lines(bonds: list[tuple[int, int, int]], serial: list[int]) -> list[str]:

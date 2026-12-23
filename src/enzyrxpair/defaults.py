@@ -75,6 +75,38 @@ DEFAULT_VDW_RADII = {
     "CA": 2.31,
 }
 
+# --- assembly: states with several molecules (docking/assembly.py) ---
+DEFAULT_ASSEMBLY_SEEDS = 10
+"""gnina runs (different --seed) per molecule and starting assembly."""
+
+DEFAULT_ASSEMBLY_KEEP = 5
+"""Assemblies kept after each docked molecule, and pairs written at the end."""
+
+DEFAULT_ASSEMBLY_NAC_THRESHOLD_A = 5.0
+"""A pose is kept only if every atom pair to be bonded is within this distance (as multipass)."""
+
+DEFAULT_ASSEMBLY_NAC_TARGET_A = 3.0
+"""Distance of an atom pair to be bonded that costs nothing in the score (as multipass)."""
+
+DEFAULT_ASSEMBLY_NAC_SCORE_WEIGHT = 1.0
+"""kcal/mol per Angstrom away from the target distance (as multipass)."""
+
+DEFAULT_ASSEMBLY_CONFORMERS = 30
+"""Starting conformers per molecule of the other state."""
+
+DEFAULT_ASSEMBLY_DUPLICATE_RMSD_A = 1.0
+"""Two poses of a molecule closer than this count as the same pose."""
+
+DEFAULT_ASSEMBLY_CLASH_A = 2.0
+"""Heavy-atom contact with the receptor that `validate` reports as a clash."""
+
+DEFAULT_ASSEMBLY_RELIEF_HOLDS = (100.0, 50.0, 20.0, 5.0)
+"""kcal/mol/A^2 towards the given position when a molecule of the receptor is moved off a clash;
+tried in this order until the clash is gone."""
+
+DEFAULT_ASSEMBLY_CONTACT_FACTOR = 0.85
+"""Heavy atoms closer than (sum of vdW radii) * this repel in the relaxation; H bonds stay allowed."""
+
 # --- pair-search (cross-product R/P pair selection) ---
 DEFAULT_PAIR_SEARCH_NUM_RECEPTORS = 5
 """Per-predictor receptor sample count (AF3 N + Boltz2 N when --predictor both)."""

@@ -40,6 +40,11 @@ def cli() -> None:
     """EnzyRxPair: AF3-guided reaction-aware multistate enzyme complex initializer."""
 
 
+def _split_residue(value: str) -> tuple[str, int]:
+    chain, _, number = value.partition(":")
+    return chain, int(number)
+
+
 @cli.command("preflight")
 @click.option("--mode", type=click.Choice(["existing", "af3", "docking"]), default="existing")
 @click.option("--run-config", type=click.Path(path_type=Path, exists=True), default=None)
@@ -54,19 +59,34 @@ def preflight_cli(mode: str, run_config: Path | None) -> None:
 
 @cli.command("handoff")
 @click.option("--complex-pdb", type=click.Path(path_type=Path, exists=True), required=True)
-@click.option("--smiles", required=True)
+@click.option("--smiles", default=None, help="reference SMILES of the ligand")
 @click.option("--ligand-chain", default="X", show_default=True)
+@click.option("--ligand-resseq", type=int, default=None,
+              help="residue number of the ligand, when its chain holds several molecules")
+@click.option("--components", type=click.Path(path_type=Path, exists=True), default=None,
+              help="components.json of a build with several molecules; checks every one (instead of --smiles)")
+@click.option("--state", default=None, help="state of --components that the complex shows, e.g. R")
 @click.option("--source", "sources", type=click.Path(path_type=Path, exists=True), multiple=True,
               help="Provenance file to include; repeat for mapping, config, seed/log and source metadata.")
 @click.option("--out", "out_dir", type=click.Path(path_type=Path), required=True)
-def handoff_cli(complex_pdb: Path, smiles: str, ligand_chain: str,
+def handoff_cli(complex_pdb: Path, smiles: str | None, ligand_chain: str, ligand_resseq: int | None,
+                components: Path | None, state: str | None,
                 sources: tuple[Path, ...], out_dir: Path) -> None:
     """Package a validated complex, mapping and provenance for review before md-flow."""
     from .handoff import prepare_handoff
 
+    if (smiles is None) == (components is None):
+        raise click.UsageError("give either --smiles or --components")
+    molecules = None
+    if components is not None:
+        table = json.loads(components.read_text())
+        if state not in table:
+            raise click.UsageError(f"--state must be one of {sorted(table)}")
+        molecules = table[state]
+        sources = (*sources, components)
     try:
-        result = prepare_handoff(complex_pdb, smiles, out_dir,
-                                 ligand_chain=ligand_chain, sources=sources)
+        result = prepare_handoff(complex_pdb, smiles, out_dir, ligand_chain=ligand_chain,
+                                 ligand_resseq=ligand_resseq, components=molecules, sources=sources)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(result, indent=2))
@@ -222,6 +242,15 @@ def map(reaction_smiles: str, out: Path | None, mapper: str, analyzer: str) -> N
             {"map_i": b.map_i, "map_j": b.map_j, "kind": b.kind} for b in bcs
         ],
     }
+    if mapper == "mcs":
+        payload["alternatives"] = r.alternatives
+        if r.n_unmapped:
+            click.echo(f"map: {r.n_unmapped} heavy atoms have no partner; add the missing molecules "
+                       "(leaving group, water) to the reaction SMILES", err=True)
+        if r.alternatives:
+            click.echo(f"map: {len(r.alternatives)} other mappings change as few bonds; the structures alone do "
+                       "not decide between them. Compare `bond_changes` with the known mechanism and take the "
+                       "right one from `alternatives`", err=True)
     if analyzer == "atom-flow":
         from .aam.atom_flow import classify_atom_flow
         payload["atom_flow"] = classify_atom_flow(mapped)
@@ -257,6 +286,9 @@ def _predict_prepare(loaded: dict, chosen: str, out_dir: Path,
 
     backend_obj = get_backend(chosen)
     inputs = loaded["inputs"]
+    if inputs is None:
+        raise click.UsageError("prediction needs backend, protein_fasta, ligand_entities, "
+                               "state_composition and seeds in the YAML")
     prep_dir = out_dir / "prepared"
     prep_dir.mkdir(parents=True, exist_ok=True)
     paths = backend_obj.prepare(inputs, prep_dir)
@@ -692,50 +724,10 @@ def _run_build_coupled(
         )
 
     states_block = coupled.get("states") or {}
-    # Multi-entity ligand support (v3.1, user 2026-05-12) — Variant A:
-    # Pre-merge multiple SDFs into one multi-fragment Mol; the downstream
-    # _read_sdf_explicit_h auto-picks the largest connected fragment for
-    # the docking ligand. Non-primary entities (= smaller cofactors /
-    # co-substrates) are reported in the CLI output but NOT auto-merged
-    # into the receptor — their SDF "ideal" coords would sit at the world
-    # origin, which is rarely useful. Explicit positioning belongs in
-    # ``coupled.byproducts: {state: [path, ...]}`` with SDFs already in
-    # the receptor frame. For Variant B (= sequential dock with reactive
-    # proximity) see ``docking.multi_entity.run_sequential_dock_variant_b``.
-    discarded_entities: dict[str, list[str]] = {}
-    if states_block:
-        from .docking.multi_entity import combine_entities_to_sdf
-
-        merged_states: dict[str, Path] = {}
-        for state, val in states_block.items():
-            if isinstance(val, list):
-                sdf_paths = [Path(p) for p in val]
-                # Variant A v2 (2026-05-12): primary = first SDF in yaml order
-                # (= the docking target = substrate). Non-primary entities
-                # (= cofactors) get merged via combine_entities_to_sdf but
-                # _read_sdf_explicit_h auto-splits and picks the first
-                # connected fragment for downstream gnina. Previous policy
-                # "largest fragment" was wrong physics for systems where
-                # cofactor (SAM 27 heavy) > substrate (GPP 19 heavy).
-                primary = sdf_paths[0]
-                others = [p.name for p in sdf_paths[1:]]
-                merged_path = out_dir / f"_merged_{state}_entities.sdf"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                combine_entities_to_sdf(sdf_paths, merged_path)
-                merged_states[state] = merged_path
-                if others:
-                    discarded_entities[state] = others
-                click.echo(
-                    f"multi-entity {state}: {len(sdf_paths)} entities → "
-                    f"merged SDF, ligand pose uses primary (yaml order) = "
-                    f"{primary.name}. Non-primary entities {others} are kept "
-                    "in the merged SDF but dropped during dock; place them "
-                    "as `coupled.byproducts:` in receptor frame for full "
-                    "intermolecular geometry."
-                )
-            else:
-                merged_states[state] = Path(val)
-        states_block = merged_states
+    # A list names every molecule of the state; those builds go to docking/assembly.py.
+    several = any(isinstance(v, list) for v in states_block.values())
+    if not several:
+        states_block = {state: Path(v) for state, v in states_block.items()}
     if not states_block:
         raise click.UsageError("yaml `states:` is required (state -> SDF path)")
 
@@ -779,6 +771,10 @@ def _run_build_coupled(
             )
         pocket_center = tuple(float(v) for v in pc)
         pocket_size = tuple(float(v) for v in ps)
+
+    if several:
+        _run_build_assembly(loaded, out_dir, states_block, maps_block, pocket_center, pocket_size)
+        return
 
     # AAM-tagged SMILES Mol per state, recovered from map.json[].mapped_smiles.
     aam_smiles_by_state: dict[str, object] = {}
@@ -1038,7 +1034,7 @@ def _run_build_coupled(
                 ),
             }
         bridge_summary = {
-            "case": loaded["inputs"].case,
+            "case": loaded["case"],
             "variant": "L6c_bridge_dock",
             "states": bridge_summary_per_state,
         }
@@ -1082,7 +1078,7 @@ def _run_build_coupled(
         for i, rec_path in enumerate(receptor_pool):
             sub_out = out_dir / f"pool_sample_{i}"
             spec_i = CoupledRunSpec(
-                case=loaded["inputs"].case,
+                case=loaded["case"],
                 states=states, seed_state=seed_state,
                 state_sdf=state_sdf, state_aam_smiles_mol=aam_smiles_by_state,
                 receptor_pdb=Path(rec_path),
@@ -1217,7 +1213,7 @@ def _run_build_coupled(
 
     if receptor is not None:
         spec = CoupledRunSpec(
-            case=loaded["inputs"].case,
+            case=loaded["case"],
             states=states,
             seed_state=seed_state,
             state_sdf=state_sdf,
@@ -1274,6 +1270,60 @@ def _run_build_coupled(
     click.echo(json.dumps(summary, indent=2))
     if final is None:
         raise click.ClickException("build produced no surviving candidate; see current summary")
+
+
+def _run_build_assembly(loaded, out_dir: Path, states_block: dict, maps_block: list,
+                        pocket_center: tuple, pocket_size: tuple) -> None:
+    """``build`` for states with several molecules (docking/assembly.py)."""
+    from .docking.assembly import AssemblySpec, parse_entry, run_assembly
+
+    coupled = loaded["coupled"]
+    opts = dict(coupled.get("options") or {})
+    unused = [k for k in ("multipass", "bias_grid", "bridge_dock", "byproducts", "cofactor_from_pdb",
+                          "pocket_uff_relax", "neb_uff_relax", "bidirectional") if opts.get(k)]
+    if unused or coupled.get("receptors_pool"):
+        raise click.UsageError(
+            "states with several molecules do not use " + ", ".join(unused or ["receptors_pool"])
+            + "; set the search under `coupled.assembly:` and list every molecule under `states:`")
+    if len(maps_block) != 1:
+        raise click.UsageError("states with several molecules need exactly one `maps:` entry")
+    states = {s: [parse_entry(v) for v in (val if isinstance(val, list) else [val])]
+              for s, val in states_block.items()}
+    mapped = json.loads(Path(maps_block[0]["path"]).read_text()).get("mapped_smiles") or {}
+    missing = [s for s in states if not mapped.get(s)]
+    if missing:
+        raise click.UsageError(f"map {maps_block[0]['path']} lacks mapped_smiles for {missing}")
+    receptors = coupled.get("receptors") or {s: coupled["receptor"] for s in states}
+    if set(states) - set(receptors):
+        raise click.UsageError(f"`receptors:` lacks {sorted(set(states) - set(receptors))}")
+    search = dict(opts.get("assembly") or {})
+    known = {"n_seeds": int, "keep": int, "nac_threshold_aa": float, "nac_target_aa": float,
+             "nac_score_weight": float, "n_conformers": int}
+    contacts = tuple((int(i), int(j)) for i, j in search.pop("contacts", None) or [])
+    angles = tuple((int(i), int(j), int(m), float(deg)) for i, j, m, deg in search.pop("angles", None) or [])
+    if set(search) - set(known):
+        raise click.UsageError(f"unknown coupled.assembly keys: {sorted(set(search) - set(known))}")
+    kwargs = {k: known[k](v) for k, v in search.items()}
+    kwargs.update({k: int(opts[k]) for k in ("num_modes", "exhaustiveness", "cpu", "seed") if k in opts})
+    spec = AssemblySpec(contacts=contacts, angles=angles, states=states, mapped_smiles=mapped, receptors=receptors, out_dir=out_dir,
+                        pocket_center=pocket_center, pocket_size=pocket_size,
+                        seed_state=opts.get("seed_state") or ("R" if "R" in states else next(iter(states))),
+                        case=loaded["case"], **kwargs)
+    try:
+        summary = run_assembly(spec)
+    except (ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    final = summary["final_candidate"]
+    click.echo(json.dumps({
+        "case": summary["case"], "mode": "assembly", "states": summary["states"],
+        "n_candidates": len(summary["candidates"]),
+        "n_valid": sum(c["valid"] for c in summary["candidates"]),
+        "summary_json": str(out_dir / "summary.json"),
+        "final_candidate": final and {k: final[k] for k in (
+            "complex_pdb_by_state", "components_by_state", "seed_geometry", "other_geometry", "relaxation")},
+    }, indent=2))
+    if final is None:
+        raise click.ClickException("no pair passed the structural checks; see `checks` in summary.json")
 
 
 @cli.command("curate")
@@ -1408,6 +1458,12 @@ def curate(
     help="PDB chain id of the ligand (substrate)",
 )
 @click.option(
+    "--ligand-resseq",
+    type=int,
+    default=None,
+    help="residue number of the ligand, when its chain holds several molecules",
+)
+@click.option(
     "--cofactor-resname",
     default=None,
     help="optional cofactor residue name for NAC-distance probe (e.g. SAM)",
@@ -1446,6 +1502,7 @@ def validate(
     complex_pdb: Path,
     smiles: str,
     ligand_chain: str,
+    ligand_resseq: int | None,
     cofactor_resname: str | None,
     cofactor_atom_name: str | None,
     cofactor_resseq: int | None,
@@ -1466,6 +1523,7 @@ def validate(
         complex_pdb,
         smiles,
         ligand_chain=ligand_chain,
+        ligand_resseq=ligand_resseq,
         cofactor_resname=cofactor_resname,
         cofactor_atom_name=cofactor_atom_name,
         cofactor_resseq=cofactor_resseq,
@@ -1716,6 +1774,7 @@ def run(
     build_endpoints: dict[str, Path] = {}
     claimed_states = ["R", "P"]
     build_error: str | None = None
+    built_components: dict | None = None
     log_lines.append("## Step 2-3: predict + build (coupled-mode)")
     if build_yaml_path is None:
         log_lines.append("- skipped (no --build-yaml supplied; map-only MVP run)")
@@ -1739,15 +1798,16 @@ def run(
             for s, p in list(d["receptors"].items()):
                 if not Path(str(p)).is_absolute():
                     d["receptors"][s] = str((base / p).resolve())
+        def absolute(x):
+            if isinstance(x, dict):
+                return {**x, "sdf": absolute(x["sdf"])} if x.get("sdf") else x
+            if str(x).startswith("receptor:") or Path(str(x)).is_absolute():
+                return x
+            return str((base / str(x)).resolve())
+
         if isinstance(d.get("states"), dict):
             for s, p in list(d["states"].items()):
-                if isinstance(p, str) and not Path(p).is_absolute():
-                    d["states"][s] = str((base / p).resolve())
-                elif isinstance(p, list):
-                    d["states"][s] = [
-                        str((base / x).resolve()) if not Path(str(x)).is_absolute() else x
-                        for x in p
-                    ]
+                d["states"][s] = [absolute(x) for x in p] if isinstance(p, list) else absolute(p)
         rewritten_yaml.write_text(_yaml.safe_dump(d, sort_keys=False))
 
         cmd = [
@@ -1783,6 +1843,7 @@ def run(
                                                      *(manifest.get("states") or []),
                                                      *build_endpoints]))
                 build_complex = build_endpoints.get("R")
+                built_components = final.get("components_by_state")
                 log_lines.append(f"- current endpoint manifest: {build_endpoints}")
             else:
                 build_error = "current build manifest has no final candidate endpoints"
@@ -1819,6 +1880,16 @@ def run(
                 entry["reason"] = "endpoint absent from current manifest or file missing"
             elif not components:
                 entry["reason"] = "no reaction-state reference for this endpoint"
+            elif (built_components or {}).get(state):
+                from .validation.structure_check import validate_component
+
+                checks = [validate_component(path, c["smiles"], *_split_residue(c["residue"]),
+                                             linked=c["part_of_protein"])
+                          for c in built_components[state]]
+                entry["components"] = checks
+                entry["overall_ok"] = len(checks) == len(components) and all(c["ok"] for c in checks)
+                entry["status"] = "passed" if entry["overall_ok"] else "failed"
+                atom_mappings[state] = built_components[state]
             elif len(components) != 1:
                 entry["reason"] = (
                     "multiple reaction components; component-to-chain provenance unavailable; "

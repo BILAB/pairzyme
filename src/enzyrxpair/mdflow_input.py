@@ -472,6 +472,23 @@ def _ssbond_line(k: int, a: Atom, b: Atom) -> str:
             f"CYS {b.chain or ' '} {b.resseq:4d}{b.icode or ' '}\n")
 
 
+def _modified_residues(spec: dict, atoms: list[Atom], chains: list[str]) -> list[dict]:
+    """``protein.modified`` entries with their atoms: residues of the chain with their own parameters."""
+    out = []
+    for entry in (spec.get("protein") or {}).get("modified") or []:
+        chain, _, resseq = str(entry.get("residue", "")).partition(":")
+        hits = [a for a in atoms if a.chain == chain and str(a.resseq) == resseq]
+        if not hits or chain not in chains:
+            raise ValueError(f"protein.modified: no residue {entry.get('residue')!r} in protein.chains")
+        if not {"N", "CA", "C"} <= {a.name for a in hits}:
+            raise ValueError(f"protein.modified: {entry['residue']} is not part of the protein chain")
+        if not (entry.get("prep") and entry.get("frcmod")):
+            raise ValueError(f"protein.modified: give prep and frcmod for {entry['residue']}; a residue of "
+                             "the chain cannot be parameterized as a free molecule")
+        out.append({**entry, "atoms": hits, "resname": hits[0].resname})
+    return out
+
+
 def _check_inventory(atoms: list[Atom], chains: list[str], used: set, spec: dict) -> dict:
     """Every residue of the complex is a component, listed under ``omit``, or an omitted chain."""
     from .validation.qmmm_oracle import STANDARD_AMINO_ACIDS
@@ -556,6 +573,13 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                and not a.is_h]
     if not protein:
         raise ValueError(f"no protein atoms in chains {chains}")
+    modified = _modified_residues(spec, atoms, chains)
+    if modified:
+        names = {(a.chain, a.resseq, a.icode, a.resname) for a in atoms if a.record == "ATOM"
+                 or any(a is b for m in modified for b in m["atoms"])}
+        keep_h = {id(a) for m in modified for a in m["atoms"]}
+        protein = [a for a in atoms if a.chain in chains and (a.chain, a.resseq, a.icode, a.resname) in names
+                   and (a.record == "ATOM" and not a.is_h or id(a) in keep_h)]
     disulfides = _disulfides(text, protein)
     protonation = apply_protonation(protein, spec.get("protein", {}).get("protonation") or {})
     used = {(a.chain, a.resseq, a.icode, a.resname) for a in protein}
@@ -569,6 +593,12 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     for entry in spec.get("components") or []:
         sel = entry["from"]
         res_atoms = [a for a in _select(atoms, sel) if a.record in ("ATOM", "HETATM")]
+        if {"N", "CA", "C"} <= {a.name for a in res_atoms} and any(
+                a.name == "N" and b.name == "C" and np.linalg.norm(a.xyz - b.xyz) < 1.6
+                or a.name == "C" and b.name == "N" and np.linalg.norm(a.xyz - b.xyz) < 1.6
+                for a in res_atoms for b in protein):
+            raise ValueError(f"component selection {sel} is a residue of the protein chain; list it under "
+                             "protein.modified with its prep and frcmod")
         keys = {(a.chain, a.resseq, a.resname) for a in res_atoms}
         if len(keys) != 1:
             raise ValueError(f"component selection {sel} matches {len(keys)} residues, need exactly 1")
@@ -659,6 +689,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     # system.yaml skeleton
     cfg: dict = {"replicas": 1, "input": {"pdb": "complex_md.pdb"}}
     own = [c["parameters"] for c in comps if "prep" in (c.get("parameters") or {})]
+    for m in modified:
+        for key in ("prep", "frcmod"):
+            shutil.copyfile((base / m[key]).resolve(), out_dir / "components" / Path(m[key]).name)
+        own.append({key: Path(m[key]).name for key in ("prep", "frcmod")})
     preps = list(dict.fromkeys(f"components/{p['prep']}" for p in own))
     frcmods = list(dict.fromkeys(f"components/{p['frcmod']}" for p in own))
     if preps:
@@ -686,7 +720,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     manifest = {
         "schema_version": 1, "spec": str(spec_path.resolve()), "complex": str(complex_path),
         "complex_sha256": _sha(complex_path), "protein_chains": chains,
-        "protein_heavy_atoms": len(protein), "protonation": protonation,
+        "protein_heavy_atoms": sum(not a.is_h for a in protein), "protonation": protonation,
+        "modified_residues": [{"residue": m["residue"], "resname": m["resname"]} for m in modified],
         "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],
         "altloc_residues_resolved": altlocs, **inventory,
         "components": comps, "placement": placement,

@@ -4,7 +4,7 @@
 
 <img src="figures/enzyrxpair-overview.svg" alt="EnzyRxPair のワークフロー" width="100%">
 
-EnzyRxPair は、反応 SMILES とタンパク質の構造の出どころから、酵素反応の反応物（R）と生成物（P）の複合体を作り、化学構造を検証して、確認済みの複合体を md-flow の MD に渡します。
+EnzyRxPair は、反応 SMILES とタンパク質の構造（予測構造または既存の構造）から、酵素反応の反応物（R）と生成物（P）の複合体を作り、化学構造を検証して、確認済みの複合体を md-flow の MD に渡します。
 
 各ページは英語で書かれています。
 

@@ -4,7 +4,7 @@
 
 <img src="docs/figures/enzyrxpair-overview.svg" alt="EnzyRxPair のワークフロー：原子の対応付け、受容体とポケット、R のドッキングと R からの P の配置、検証、md-flow への受け渡し" width="100%">
 
-`enzyrxpair` は、**反応 SMILES** とタンパク質の構造の出どころから、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を md-flow の MD に渡す Python の CLI です。
+`enzyrxpair` は、**反応 SMILES** とタンパク質の構造（予測構造または既存の構造）から、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を md-flow の MD に渡す Python の CLI です。
 
 R/P の組は**1 つのコマンド**で作成・検証できます。
 

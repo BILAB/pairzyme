@@ -101,150 +101,74 @@ def _read_sdf(path: Path) -> "Mol":
     return suppl[0]
 
 
+def _free_valence(rw, idx: int) -> int | None:
+    """Make room for one more bond at an atom; returns a hydrogen to remove, if that is the way.
+
+    In this order: a negative charge, a double bond, a hydrogen, the double bond of an aromatic
+    ring, a lone pair of N, O, S, Se or P. The bond is temporary; charges, bond orders and
+    hydrogens of the molecule are restored after docking.
+    """
+    from rdkit import Chem
+
+    atom = rw.GetAtomWithIdx(idx)
+    lower = {Chem.BondType.DOUBLE: Chem.BondType.SINGLE, Chem.BondType.TRIPLE: Chem.BondType.DOUBLE}
+    multiple = [b for b in atom.GetBonds() if b.GetBondType() in lower]
+    hydrogens = [n.GetIdx() for n in atom.GetNeighbors() if n.GetAtomicNum() == 1]
+    if atom.GetFormalCharge() < 0:
+        atom.SetFormalCharge(atom.GetFormalCharge() + 1)
+    elif multiple and (not atom.HasProp("_in_aromatic_ring") or not hydrogens):
+        multiple[0].SetBondType(lower[multiple[0].GetBondType()])
+        multiple[0].SetStereo(Chem.BondStereo.STEREONONE)
+        multiple[0].SetBondDir(Chem.BondDir.NONE)
+    elif hydrogens:
+        return max(hydrogens)
+    elif atom.GetSymbol() in {"N", "O", "S", "Se", "P"} and atom.GetFormalCharge() == 0:
+        atom.SetFormalCharge(atom.GetFormalCharge() + 1)
+    else:
+        raise ValueError(f"bridge_dock: atom {idx} ({atom.GetSymbol()} with {atom.GetDegree()} bonds) cannot take "
+                         "another bond; choose the atom that forms the bond in the reaction")
+    return None
+
+
 def build_bridged_mol(
     substrate_mol: "Mol",
     cofactor_mol: "Mol",
     sub_bridge_idx: int,
     cof_bridge_idx: int,
 ) -> tuple["Mol", int, int]:
-    """Combine substrate + cofactor and stitch them with a single bond.
+    """Both molecules joined by a single bond between the two atoms.
 
-    Returns ``(bridged_mol, n_sub_atoms_total, n_cof_atoms_total)`` where
-    the totals include Hs (= as in the input SDFs). The bridged Mol has
-    cofactor atoms shifted to ``substrate_mol.GetNumAtoms() + i``.
-
-    The bridge atom pair must currently have at least one removable
-    valence — i.e. at least one bonded H to drop so the new sigma bond
-    can take its place. We drop one H from each bridge atom (if any
-    exist) if the valence would be exceeded otherwise. A double bond at a
-    bridge atom becomes a single bond.
+    Returns ``(joined, n_substrate_atoms, n_cofactor_atoms)``, hydrogens
+    included; the atoms of the substrate come first.
     """
     from rdkit import Chem
-    from rdkit.Chem import BondType, rdMolDescriptors
 
-    combined = Chem.CombineMols(substrate_mol, cofactor_mol)
     n_sub = substrate_mol.GetNumAtoms()
-    rw = Chem.RWMol(combined)
-    a_idx = sub_bridge_idx
-    b_idx = n_sub + cof_bridge_idx
-    # Validate bridge atoms are not H themselves.
-    if rw.GetAtomWithIdx(a_idx).GetSymbol() == "H":
-        raise ValueError(
-            f"build_bridged_mol: substrate bridge atom #{a_idx} is H; "
-            "pick the heavy-atom neighbor instead."
-        )
-    if rw.GetAtomWithIdx(b_idx).GetSymbol() == "H":
-        raise ValueError(
-            f"build_bridged_mol: cofactor bridge atom #{cof_bridge_idx} is H; "
-            "pick the heavy-atom neighbor instead."
-        )
-    if rw.GetBondBetweenAtoms(a_idx, b_idx) is not None:
-        raise ValueError(
-            "build_bridged_mol: a bond already exists between bridge atoms"
-        )
-
-    # For each bridge atom that has a double bond, demote one of its double
-    # bonds to single — the new sigma bond will consume that freed valence.
-    # This handles the methyl-transfer case (sp2 alkene C gains a CH3 and
-    # becomes sp3) without leaving an over-valent atom. We demote at most
-    # ONE double bond per bridge atom and only if the atom currently has
-    # one — single-bonded bridge atoms (e.g. a methyl group) are unaffected.
-    def _demote_one_double(atom_idx: int) -> tuple[int, int] | None:
-        atom = rw.GetAtomWithIdx(atom_idx)
-        for bond in atom.GetBonds():
-            if bond.GetBondType() == BondType.DOUBLE:
-                bond.SetBondType(BondType.SINGLE)
-                # Clear bond stereo flags that no longer apply.
-                bond.SetStereo(Chem.BondStereo.STEREONONE)
-                bond.SetBondDir(Chem.BondDir.NONE)
-                other = (
-                    bond.GetEndAtomIdx() if bond.GetBeginAtomIdx() == atom_idx
-                    else bond.GetBeginAtomIdx()
-                )
-                return atom_idx, other
-        return None
-
-    sub_demoted = _demote_one_double(a_idx)
-    cof_demoted = _demote_one_double(b_idx)
-
-    rw.AddBond(a_idx, b_idx, BondType.SINGLE)
-
-    # Sanitize. On failure (e.g. valence still off because the bridge atom
-    # was an sp3 carbon with no removable H), strip one H from each bridge
-    # atom and retry.
-    def _strip_one_h(atom_idx: int) -> bool:
-        atom = rw.GetAtomWithIdx(atom_idx)
-        h_neighbors = [
-            n.GetIdx() for n in atom.GetNeighbors() if n.GetSymbol() == "H"
-        ]
-        if not h_neighbors:
-            return False
-        rw.RemoveAtom(max(h_neighbors))
-        return True
-
-    # Pre-tag bridge atoms so we can re-locate after any H removal in the
-    # retry path (RemoveAtom shifts indices of atoms with higher idx down by 1).
-    rw.GetAtomWithIdx(a_idx).SetIntProp("_bridge_tag", 1)
-    rw.GetAtomWithIdx(b_idx).SetIntProp("_bridge_tag", 2)
+    for mol, idx, name in ((substrate_mol, sub_bridge_idx, "sub_bridge_idx"), (cofactor_mol, cof_bridge_idx, "cof_bridge_idx")):
+        if not 0 <= idx < mol.GetNumAtoms() or mol.GetAtomWithIdx(idx).GetAtomicNum() == 1:
+            raise ValueError(f"bridge_dock: {name} {idx} is not a heavy atom of the molecule; "
+                             "count the atoms of the SDF from 0, hydrogens included")
+    rw = Chem.RWMol(Chem.CombineMols(substrate_mol, cofactor_mol))
     for atom in rw.GetAtoms():
         atom.SetBoolProp("_of_substrate", atom.GetIdx() < n_sub)
-
-    def _find_tagged(rwmol, tag: int) -> int | None:
-        for a in rwmol.GetAtoms():
-            if a.HasProp("_bridge_tag") and a.GetIntProp("_bridge_tag") == tag:
-                return a.GetIdx()
-        return None
-
-    mol_obj = rw.GetMol()
+        if atom.GetIsAromatic():
+            atom.SetBoolProp("_in_aromatic_ring", True)
+    Chem.Kekulize(rw, clearAromaticFlags=True)
+    ends = (sub_bridge_idx, n_sub + cof_bridge_idx)
+    hydrogens = [_free_valence(rw, idx) for idx in ends]
+    rw.AddBond(*ends, Chem.BondType.SINGLE)
+    for idx in sorted((h for h in hydrogens if h is not None), reverse=True):
+        rw.RemoveAtom(idx)
+    joined = rw.GetMol()
     try:
-        Chem.SanitizeMol(mol_obj)
-    except Chem.KekulizeException:
-        # charged aromatic systems (e.g. a sulfonium next to an adenine) can fail here
-        Chem.SanitizeMol(
-            mol_obj,
-            sanitizeOps=Chem.SanitizeFlags.SANITIZE_ALL
-            ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE,
-        )
-    except Exception:
-        # Strip one H from each bridge atom. After each strip the other
-        # bridge atom's idx may shift, so we re-resolve via tag.
-        a_now = _find_tagged(rw, 1)
-        if a_now is not None:
-            _strip_one_h(a_now)
-        b_now = _find_tagged(rw, 2)
-        if b_now is None:
-            raise RuntimeError(
-                "build_bridged_mol: lost cofactor bridge atom after H strip"
-            )
-        _strip_one_h(b_now)
-        mol_obj = rw.GetMol()
-        try:
-            Chem.SanitizeMol(mol_obj)
-        except Chem.KekulizeException:
-            Chem.SanitizeMol(
-                mol_obj,
-                sanitizeOps=Chem.SanitizeFlags.SANITIZE_ALL
-                ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE,
-            )
-
-    # Clear scratch tags so they don't leak into downstream serialization.
-    for a in mol_obj.GetAtoms():
-        if a.HasProp("_bridge_tag"):
-            a.ClearProp("_bridge_tag")
-    n_sub_total = sum(atom.GetBoolProp("_of_substrate") for atom in mol_obj.GetAtoms())
-    for atom in mol_obj.GetAtoms():
+        Chem.SanitizeMol(joined)
+    except ValueError as exc:
+        raise ValueError(f"bridge_dock: the joined molecule is not valid ({exc})") from exc
+    n_sub_now = sum(atom.GetBoolProp("_of_substrate") for atom in joined.GetAtoms())
+    for atom in joined.GetAtoms():
         atom.ClearProp("_of_substrate")
-    n_cof_total = mol_obj.GetNumAtoms() - n_sub_total
-    log.info(
-        "build_bridged_mol: bridge sub#%d + cof#%d (total %d atoms, "
-        "%d heavy, formula=%s, sub_double_demoted=%s, cof_double_demoted=%s)",
-        sub_bridge_idx, cof_bridge_idx,
-        mol_obj.GetNumAtoms(),
-        mol_obj.GetNumHeavyAtoms(),
-        rdMolDescriptors.CalcMolFormula(mol_obj),
-        sub_demoted, cof_demoted,
-    )
-    return mol_obj, n_sub_total, n_cof_total
+        atom.ClearProp("_in_aromatic_ring")
+    return joined, n_sub_now, joined.GetNumAtoms() - n_sub_now
 
 
 # ---------------------------------------------------------------------------

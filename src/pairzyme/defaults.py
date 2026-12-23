@@ -1,8 +1,4 @@
-"""Single source of truth for PairZyme defaults.
-
-Any threshold / weight / config constant referenced from docs, paper, or skill
-must be grep-able from this file (CLAUDE.md feedback_threshold_grep_source).
-"""
+"""Default values: thresholds, weights and settings."""
 
 DEFAULT_AF3_SEEDS = [1, 2, 3, 4, 5]
 
@@ -33,7 +29,7 @@ DEFAULT_METAL_COORD_CUTOFF_A = 3.0
 DEFAULT_RXN_CENTER_RMSD_THRESH_A = 0.8  # Å
 DEFAULT_HEAVY_ATOM_RMSD_THRESH_A = 1.5  # Å
 
-# --- coupled-multistate docking (plan/coupled_dock_v3.md §1.x, §4) ---
+# --- docking of states with one molecule ---
 # All values are Å unless noted.
 DEFAULT_COUPLED_MCS_WARN_AA = 2.0
 """mcs_rmsd_pocket > this Å => candidate `status = "diverge"`; <= this Å => "consensus"."""
@@ -42,16 +38,7 @@ DEFAULT_COUPLED_CLASH_VDW_FACTOR = 0.6
 """Two heavy atoms count as a clash when their distance < (sum of vdW radii) * this factor."""
 
 DEFAULT_COUPLED_TOP_SEED = 5
-"""Top-K gnina poses kept per (seed, state) pair before consensus ranking."""
-
-DEFAULT_COUPLED_POCKET_RADIUS_AA = 6.0
-"""Sphere around the pocket center used for the optional UFF fallback fragment."""
-
-DEFAULT_COUPLED_UFF_STEPS = 500
-"""Conjugate-gradient step count for the optional UFF active-site relax."""
-
-DEFAULT_COUPLED_STATE_FRAME_CA_RMSD_AA = 3.0
-"""CA-backbone RMSD warn threshold when --state-specific-receptor pulls R/P into a common frame."""
+"""Poses of the seed state that are kept; each gives one candidate."""
 
 # Bondi van-der-Waals radii (Å) for the elements we expect on small-molecule
 # ligands and protein side chains. Used by docking/coupled.py::count_clashes.

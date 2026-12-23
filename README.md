@@ -9,15 +9,14 @@
 You can build and check an R/P pair with a **single command**:
 
 ```bash
-pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
-    --build-yaml build.yaml --out out_dir/
+pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ```
 
 Starting from the reaction SMILES and a build YAML that names the receptor, pocket and ligand SDF of each state, the command runs:
 
 **Atom mapping → R docking in the pocket → P placement from R → Validation**
 
-Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LOG.md`, `REPORT.md`). `pairzyme handoff` then packages a passing complex for review; MD itself runs in mdflow.
+Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `REPORT.md`). `pairzyme handoff` then packages a passing complex for review; MD itself runs in mdflow.
 
 ## Features
 
@@ -47,7 +46,7 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 
 | Subcommand | Role | Doc |
 |---|---|---|
-| `run` | map → predict → build → validate in one command | [workflow](docs/workflow.md) |
+| `run` | map → build → validate in one command | [workflow](docs/workflow.md) |
 | `map` | Atom mapping and bond changes from a reaction SMILES | [atom mapping](docs/atom_mapping.md) |
 | `predict` | AF3 / Boltz structure prediction: prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
 | `curate` | Receptor and pocket from an existing structure (`af3 / apo / analogue / homologue / product`) | [receptor modes](docs/receptor_modes.md) |

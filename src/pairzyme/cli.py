@@ -127,12 +127,57 @@ def mdflow_restraints_cli(input_dir: Path, prepared: Path, config: Path | None) 
     click.echo(json.dumps(result, indent=2))
 
 
+def _given_map(mapped: str) -> str:
+    """Check the map numbers that the user wrote: unique on each side, and the same element on both."""
+    from rdkit import Chem
+
+    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>")]
+    if len(sides) != 2 or None in sides:
+        raise click.ClickException("--mapper given needs a valid reaction SMILES with map numbers")
+    elements = []
+    for name, mol in zip(("reactant", "product"), sides):
+        atoms = [a for a in mol.GetAtoms() if a.GetAtomMapNum()]
+        element = {a.GetAtomMapNum(): (a.GetSymbol(), a.GetIsotope()) for a in atoms}
+        if len(element) != len(atoms):
+            raise click.ClickException(f"--mapper given: a map number occurs twice on the {name} side")
+        elements.append(element)
+    common = elements[0].keys() & elements[1].keys()
+    if not common:
+        raise click.ClickException("--mapper given: the reaction SMILES has no map numbers")
+    wrong = sorted(m for m in common if elements[0][m] != elements[1][m])
+    if wrong:
+        raise click.ClickException(f"--mapper given: map number(s) {wrong} belong to different elements on the two sides")
+    return mapped
+
+
+def _number_all_atoms(mapped: str) -> str:
+    """Give atoms without a partner a map number of their own.
+
+    In a reaction SMILES without the co-substrate, the bond to the atom that comes from it is
+    then among the bonds that form.
+    """
+    from rdkit import Chem
+
+    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>", 1)]
+    if None in sides or all(a.GetAtomMapNum() for m in sides for a in m.GetAtoms()):
+        return mapped
+    number = max(a.GetAtomMapNum() for m in sides for a in m.GetAtoms())
+    for mol in sides:
+        for atom in mol.GetAtoms():
+            if not atom.GetAtomMapNum():
+                number += 1
+                atom.SetAtomMapNum(number)
+    return ">>".join(Chem.MolToSmiles(m) for m in sides)
+
+
 def _map_payload(reaction_smiles: str, mapper: str) -> dict:
     """The atom map of a reaction, as written by `map` and used by `build`."""
     from .aam.bond_changes import extract_bond_changes
 
     extra: dict = {}
-    if mapper == "rxnmapper":
+    if mapper == "given":
+        mapped, confidence = _given_map(reaction_smiles), 1.0
+    elif mapper == "rxnmapper":
         from .aam.rxnmapper_wrap import map_reaction
 
         result = map_reaction(reaction_smiles)
@@ -188,6 +233,7 @@ def _map_payload(reaction_smiles: str, mapper: str) -> dict:
             } for m in result.mappings],
             "per_backend": result.per_backend,
         }
+    mapped = _number_all_atoms(mapped)
     reactant, product = mapped.split(">>", 1)
     return {
         "input": reaction_smiles,
@@ -218,12 +264,12 @@ def _map_payload(reaction_smiles: str, mapper: str) -> dict:
 )
 @click.option(
     "--mapper",
-    type=click.Choice(["rxnmapper", "slap", "mcs", "auto"]),
+    type=click.Choice(["rxnmapper", "slap", "mcs", "auto", "given"]),
     default="rxnmapper",
     show_default=True,
     help="rxnmapper: transformer model (Schwaller 2021). mcs: the mapping that changes the fewest "
     "bonds, without a model. slap: graph matching (Koda 2025, installed separately). "
-    "auto: all of them, with a comparison.",
+    "auto: all of them, with a comparison. given: the map numbers in the reaction SMILES.",
 )
 @click.option(
     "--analyzer",
@@ -893,7 +939,7 @@ def validate_oracle(
 @click.option("--build-yaml", "build_yaml_path", default=None, type=click.Path(path_type=Path, exists=True),
               help="build YAML with receptor, pocket_json, states and coupled; without it, only the atom map is written")
 @click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path), help="output directory")
-@click.option("--mapper", type=click.Choice(["rxnmapper", "slap", "mcs", "auto"]), default="rxnmapper", show_default=True)
+@click.option("--mapper", type=click.Choice(["rxnmapper", "slap", "mcs", "auto", "given"]), default="rxnmapper", show_default=True)
 @click.option("--reactive-dock", type=click.Choice(["gauss", "multiseed", "tether", "none"], case_sensitive=False),
               default=None, help="as in `pairzyme build`")
 @click.option("--relax/--no-relax", default=None, help="as in `pairzyme build`")

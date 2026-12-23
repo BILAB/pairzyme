@@ -4,7 +4,7 @@ These commands compare or generate R/P geometries for review. Their outputs are 
 
 | Command | Use |
 |---|---|
-| `pair-prepare` | Docks across predictor × receptor × strategy and writes the pose pool that `pair-search` reads. |
+| `pair-prepare` | Runs `build` for every receptor of a pool and every search (`multiseed`, `tether`) and writes the poses that `pair-search` reads. |
 | `pair-search` | Ranks pairs of independently docked R and P poses. |
 | `build-rp` | Generates a P geometry from a docked R complex by a minimum-perturbation projection. |
 | `project-curated` | Applies a curated mechanism spec (bonds to form, bonds to break, atoms to drop or rename) to project R to P. |

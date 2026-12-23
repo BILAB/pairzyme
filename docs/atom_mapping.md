@@ -13,11 +13,16 @@ pairzyme map -r 'CCO>>CC=O' --mapper rxnmapper -o mapping.json
 | `rxnmapper` (default) | Transformer model (RXNMapper, Schwaller 2021). Needs the `mapping` extra. |
 | `slap` | Deterministic graph matching (SLAPMapper, Koda 2025). |
 | `mcs` | Deterministic. Compares the two sides of the reaction as a whole and takes the mapping that breaks and forms the fewest bonds between heavy atoms (maximum common edge subgraph, RDKit RascalMCES); ties are decided by the change in hydrogens, bond orders and charges. |
+| `given` | Takes the map numbers written in the reaction SMILES. |
 | `auto` | Runs the three mappers in two modes, checks their consistency, and votes. When they disagree, every distinct mapping is reported with a warning. |
 
-Write a balanced reaction, with leaving groups and waters. `mcs` reports heavy atoms that have no partner.
+Write a balanced reaction, with leaving groups and waters. `mcs` reports heavy atoms that have no partner; such atoms get a map number that only one side has.
 
-The fewest bonds do not always decide the mechanism: in an ester hydrolysis, the water oxygen can end in the acid or in the alcohol. `mcs` then lists the other mappings under `alternatives`, and its confidence is 1 divided by their number. Compare `bond_changes` with the known mechanism whichever mapper you use.
+The fewest bonds do not always decide the mechanism: in an ester hydrolysis, the water oxygen can end in the acid or in the alcohol. `mcs` then lists the other mappings under `alternatives`, and its confidence is 1 divided by their number. Compare `bond_changes` with the known mechanism whichever mapper you use. To use another mapping, pass its `mapped_rxn`:
+
+```bash
+pairzyme map -r '<mapped reaction SMILES>' --mapper given -o mapping.json
+```
 
 ## Output
 

@@ -317,6 +317,20 @@ def test_tether_with_the_cofactor_in_the_reaction(system):
     assert [len(e["components"]) for e in report["endpoints"].values()] == [2, 2]
 
 
+def test_reacting_atom_when_the_group_comes_from_outside(system):
+    """O-methylation written without the methyl donor: the oxygen is found from the map."""
+    (system.dir / "rec.pdb").write_text("\n".join(
+        [*alanine("A", 5, 6.0), "TER", atom(9, "CE", "SAM", "B", 1, (0.0, 4.5, 0.0), "C", "HETATM"), "END"]) + "\n")
+    sdf("CCOC", system.dir / "P.sdf")
+    block = {"cofactor_resname": "SAM", "cofactor_atom_name": "CE", "n_seeds": 1, "nac_threshold_aa": 9.0}
+    result = run(system, reaction="CCO>>CCOC", coupled={"seed_state": "R", "multipass": block})
+    assert result.exit_code == 0, result.output
+    data = json.loads((system.dir / "run/map/mapping.json").read_text())
+    assert [b["kind"] for b in data["bond_changes"]] == ["forming"]
+    rows = json.loads((system.dir / "run/build/_multipass/multipass_histogram.json").read_text())["acceptor_source_rows"]
+    assert rows == [2]
+
+
 def test_pair_prepare_writes_the_pool(system):
     (system.dir / "rec.pdb").write_text("\n".join(
         [*alanine("A", 5, 6.0), "TER", atom(9, "CE", "SAM", "B", 1, (0.0, 3.5, 0.0), "C", "HETATM"), "END"]) + "\n")

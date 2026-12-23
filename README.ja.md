@@ -9,15 +9,14 @@
 R/P の組は**1 つのコマンド**で作成・検証できます。
 
 ```bash
-pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
-    --build-yaml build.yaml --out out_dir/
+pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ```
 
 反応 SMILES と、受容体・ポケット・各状態のリガンド SDF を指定した build YAML から、このコマンドは次を実行します。
 
 **原子の対応付け → ポケットへの R のドッキング → R からの P の配置 → 検証**
 
-結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`SESSION_LOG.md`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は mdflow で実行します。
+結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は mdflow で実行します。
 
 ## 機能
 
@@ -47,7 +46,7 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 
 | サブコマンド | 役割 | ドキュメント |
 |---|---|---|
-| `run` | map → predict → build → validate を 1 つのコマンドで実行 | [workflow](docs/workflow.md) |
+| `run` | map → build → validate を 1 つのコマンドで実行 | [workflow](docs/workflow.md) |
 | `map` | 反応 SMILES からの原子の対応付けと結合の変化 | [atom mapping](docs/atom_mapping.md) |
 | `predict` | AF3 / Boltz による構造予測：prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
 | `curate` | 既存の構造からの受容体とポケット（`af3 / apo / analogue / homologue / product`） | [receptor modes](docs/receptor_modes.md) |

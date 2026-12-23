@@ -2,7 +2,7 @@
 
 <img src="figures/pairzyme-overview.svg" alt="PairZyme workflow" width="100%">
 
-PairZyme is a reaction-aware multistate initializer for enzyme complexes. It takes a protein source (AF3 / Boltz / Chai output, apo crystal, analogue-bound crystal, homologue, or product-only PDB) and a reaction SMILES (or one SMILES per state), and produces ranked R / IM / P complex PDBs. These are initial structures for MD in md-flow and for QM/MM, ML/MM, restrained scans, NEB, or GSM path searches. The path search itself, ΔG‡ prediction, and final protonation state assignment are outside its scope.
+PairZyme is a reaction-aware multistate initializer for enzyme complexes. It takes a protein source (AF3 / Boltz / Chai output, apo crystal, analogue-bound crystal, homologue, or product-only PDB) and a reaction SMILES (or one SMILES per state), and produces ranked R / IM / P complex PDBs. These are initial structures for MD in mdflow and for QM/MM, ML/MM, restrained scans, NEB, or GSM path searches. The path search itself, ΔG‡ prediction, and final protonation state assignment are outside its scope.
 
 ## Stages
 
@@ -36,4 +36,4 @@ pairzyme run \
 
 ## After `run`
 
-Package each complex you accept with `pairzyme handoff` ([Validation and handoff](validation_and_handoff.md)). md-flow then runs MD on the `candidate_for_review` complex.
+Package each complex you accept with `pairzyme handoff` ([Validation and handoff](validation_and_handoff.md)). mdflow then runs MD on the `candidate_for_review` complex.

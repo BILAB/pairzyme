@@ -188,7 +188,7 @@ def test_placement_needs_citation(tmp_path):
 
 
 def test_restraints_resolved_after_prepare(tmp_path):
-    """md-flow moves the system, puts ions before waters and may print hybrid-36 residue numbers."""
+    """mdflow moves the system, puts ions before waters and may print hybrid-36 residue numbers."""
     lig = _ligand_atoms("CCO", "ETH", "X", 1)
     wat = Atom("HETATM", "O", "WAT", "W", 1, "", "", np.array([8.0, 6.0, 3.0]), "O")
     placed = {"source": "water.pdb", "citation": "test", "fit_radius": 50.0,

@@ -2,9 +2,9 @@
 
 [ドキュメント](docs/index.ja.md) | [English](README.md)
 
-<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme のワークフロー：原子の対応付け、受容体とポケット、R のドッキングと R からの P の配置、検証、md-flow への受け渡し" width="100%">
+<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme のワークフロー：原子の対応付け、受容体とポケット、R のドッキングと R からの P の配置、検証、mdflow への受け渡し" width="100%">
 
-`pairzyme` は、**反応 SMILES** とタンパク質の構造（予測構造または既存の構造）から、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を md-flow の MD に渡す Python の CLI です。
+`pairzyme` は、**反応 SMILES** とタンパク質の構造（予測構造または既存の構造）から、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を mdflow の MD に渡す Python の CLI です。
 
 R/P の組は**1 つのコマンド**で作成・検証できます。
 
@@ -17,7 +17,7 @@ pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
 
 **原子の対応付け → ポケットへの R のドッキング → R からの P の配置 → 検証**
 
-結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`SESSION_LOG.md`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は md-flow で実行します。
+結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`SESSION_LOG.md`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は mdflow で実行します。
 
 ## 機能
 
@@ -53,7 +53,7 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 | `curate` | 既存の構造からの受容体とポケット（`af3 / apo / analogue / homologue / product`） | [receptor modes](docs/receptor_modes.md) |
 | `build` | build YAML からの R のドッキングと P の配置 | [docking](docs/docking.md) |
 | `validate` | 複合体 1 つの化学的・構造的な検査 | [validation and handoff](docs/validation_and_handoff.md) |
-| `handoff` | md-flow の前に確認する、複合体 1 つの受け渡し用ファイル一式 | [validation and handoff](docs/validation_and_handoff.md) |
+| `handoff` | mdflow の前に確認する、複合体 1 つの受け渡し用ファイル一式 | [validation and handoff](docs/validation_and_handoff.md) |
 | `add-ligand-conect` | PDB へのリガンドの CONECT レコードの書き込み | [validation and handoff](docs/validation_and_handoff.md) |
 | `preflight` | 依存関係と path の読み取り専用の検査 | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | 姿勢の集合と、診断用の R/P の組み合わせ | [pair diagnostics](docs/pair_diagnostics.md) |
@@ -72,7 +72,7 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 
 ## 次の段階：MD
 
-`candidate_for_review` と判定された複合体が md-flow の入力になり、md-flow が MD の実行とトラジェクトリの解析を行います。
+`candidate_for_review` と判定された複合体が mdflow の入力になり、mdflow が MD の実行とトラジェクトリの解析を行います。
 
 ## ライセンス
 

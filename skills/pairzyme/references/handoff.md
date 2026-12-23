@@ -1,4 +1,4 @@
-# Candidate bundle for md-flow
+# Candidate bundle for mdflow
 
 Run on the original or final docked complex, with one ligand on a dedicated
 chain. Include the atom-mapped reaction, input SDF/config and run log as
@@ -42,7 +42,7 @@ The cofactor closest-distance option is informational.
 Use the report template to show every candidate and failed control, then
 record the user's selection and remaining chemical decisions. Pass the
 selected original complex, mapping, full component inventory and provenance
-to `md-flow`. That skill owns parameterization, MD setup/execution and
+to `mdflow`. That skill owns parameterization, MD setup/execution and
 trajectory analyses. Keep atom correspondence across any downstream rename.
 
 ## From multiseed poses to one complex
@@ -62,9 +62,9 @@ read it directly. `add-ligand-conect` uses the same SMILES matching, so close
 non-bonded pairs such as the two P of a diphosphate (about 2.8 Å) are not
 written as bonds.
 
-## From the reviewed bundle to md-flow input
+## From the reviewed bundle to mdflow input
 
-`pairzyme mdflow-input` writes the md-flow input from the selected
+`pairzyme mdflow-input` writes the mdflow input from the selected
 `candidate.pdb` and a spec. Each component is given the SMILES of its
 intended state (charges, protonation, stereo); bond orders and charges come
 from that SMILES, hydrogens are added, heavy-atom names are kept and every
@@ -81,7 +81,7 @@ that coordinates the metal but is not named stops the command. Protein residues 
 CYM); tleap then adds the hydrogens of that state. Restraints are written in
 the complex's own `CHAIN:RESSEQ@NAME` terms, or `CHAIN:RESSEQ@smarts:<SMARTS>`
 for a component atom (the SMARTS's first atom, which must be unique) when the
-ligand atom names are set only by docking; md-flow numbers residues only when
+ligand atom names are set only by docking; mdflow numbers residues only when
 it builds the topology and puts ions before waters, so they are resolved
 after `prepare`.
 
@@ -128,13 +128,13 @@ mdflow run -c system.yaml -w run --from minimize
 `--parameterize` runs antechamber (GAFF2, ABCG2 unless `charge_method` is
 set) and parmchk2, moves the rounding residual onto one atom so the net
 charge is an integer, and reports ATTN lines and the largest penalty. The
-parameters are not validated; follow md-flow's ligand-parameter guidance.
+parameters are not validated; follow mdflow's ligand-parameter guidance.
 Without it, give `prep:` and `frcmod:` per component. With restraints, the
-written `system.yaml` switches off md-flow's restrained NPT (`rest_pr`) and
-release ladder (`pre_pr`), which md-flow otherwise adds whenever distance
+written `system.yaml` switches off mdflow's restrained NPT (`rest_pr`) and
+release ladder (`pre_pr`), which mdflow otherwise adds whenever distance
 restraints are set.
 
-## Before passing a docked complex to md-flow
+## Before passing a docked complex to mdflow
 
 These checks come from the BezA (7FBO, SAM + GPP) run, where each one
 caused a wrong value or a lost step.

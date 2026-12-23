@@ -2,9 +2,9 @@
 
 [Documentation](docs/index.md) | [日本語](README.ja.md)
 
-<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme workflow: atom map, receptor and pocket, R docked and P placed from R, validation, handoff to md-flow" width="100%">
+<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme workflow: atom map, receptor and pocket, R docked and P placed from R, validation, handoff to mdflow" width="100%">
 
-`pairzyme` is a Python CLI that builds the **reactant (R)** and **product (P)** complexes of an enzyme reaction from a **reaction SMILES** and a protein structure source, checks their chemistry, and hands the reviewed complexes to md-flow for MD.
+`pairzyme` is a Python CLI that builds the **reactant (R)** and **product (P)** complexes of an enzyme reaction from a **reaction SMILES** and a protein structure source, checks their chemistry, and hands the reviewed complexes to mdflow for MD.
 
 You can build and check an R/P pair with a **single command**:
 
@@ -17,7 +17,7 @@ Starting from the reaction SMILES and a build YAML that names the receptor, pock
 
 **Atom mapping → R docking in the pocket → P placement from R → Validation**
 
-Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LOG.md`, `REPORT.md`). `pairzyme handoff` then packages a passing complex for review; MD itself runs in md-flow.
+Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LOG.md`, `REPORT.md`). `pairzyme handoff` then packages a passing complex for review; MD itself runs in mdflow.
 
 ## Features
 
@@ -53,7 +53,7 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 | `curate` | Receptor and pocket from an existing structure (`af3 / apo / analogue / homologue / product`) | [receptor modes](docs/receptor_modes.md) |
 | `build` | R docking and P placement from a build YAML | [docking](docs/docking.md) |
 | `validate` | Chemical and structural checks of one complex | [validation and handoff](docs/validation_and_handoff.md) |
-| `handoff` | Review package of one complex before md-flow | [validation and handoff](docs/validation_and_handoff.md) |
+| `handoff` | Review package of one complex before mdflow | [validation and handoff](docs/validation_and_handoff.md) |
 | `add-ligand-conect` | Ligand CONECT records written into a PDB | [validation and handoff](docs/validation_and_handoff.md) |
 | `preflight` | Read-only dependency and path checks | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | Pose pool and diagnostic R/P pairing | [pair diagnostics](docs/pair_diagnostics.md) |
@@ -72,7 +72,7 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 
 ## Next Step: MD
 
-A complex marked `candidate_for_review` is the input to md-flow, which runs MD and analyses the trajectories.
+A complex marked `candidate_for_review` is the input to mdflow, which runs MD and analyses the trajectories.
 
 ## License
 

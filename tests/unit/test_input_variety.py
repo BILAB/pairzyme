@@ -381,7 +381,7 @@ def test_handoff_checks_the_atom_table(tmp_path):
     assert prepare_handoff(pdb, None, tmp_path / "bad", components=table)["status"] == "rejected"
 
 
-# ---------------------------------------------------------------- md-flow input
+# ---------------------------------------------------------------- mdflow input
 
 
 def _md(tmp_path, text, components, chains=("A",), out="md"):

@@ -67,7 +67,7 @@ def preflight_cli(mode: str, run_config: Path | None) -> None:
 def handoff_cli(complex_pdb: Path, smiles: str | None, ligand_chain: str, ligand_resseq: str | None,
                 components: Path | None, state: str | None,
                 sources: tuple[Path, ...], out_dir: Path) -> None:
-    """Package a validated complex, mapping and provenance for review before md-flow."""
+    """Package a validated complex, mapping and provenance for review before mdflow."""
     from .handoff import prepare_handoff
 
     if (smiles is None) == (components is None):
@@ -97,7 +97,7 @@ def handoff_cli(complex_pdb: Path, smiles: str | None, ligand_chain: str, ligand
 @click.option("--amber-bin", type=click.Path(path_type=Path, exists=True, file_okay=False), default=None,
               help="Directory holding antechamber/parmchk2 when they are not on PATH.")
 def mdflow_input_cli(spec_path: Path, out_dir: Path, parameterize: bool, amber_bin: Path | None) -> None:
-    """Write md-flow input (complex PDB, components with H, placed atoms, system.yaml) from a reviewed complex."""
+    """Write mdflow input (complex PDB, components with H, placed atoms, system.yaml) from a reviewed complex."""
     from .mdflow_input import build_mdflow_input
 
     try:
@@ -113,11 +113,11 @@ def mdflow_input_cli(spec_path: Path, out_dir: Path, parameterize: bool, amber_b
 @click.option("--input", "input_dir", type=click.Path(path_type=Path, exists=True, file_okay=False),
               required=True, help="Directory written by `pairzyme mdflow-input`.")
 @click.option("--prepared", type=click.Path(path_type=Path, exists=True), required=True,
-              help="md-flow's prepared PDB (run/a_top/complex.pdb).")
+              help="mdflow's prepared PDB (run/a_top/complex.pdb).")
 @click.option("--config", type=click.Path(path_type=Path, exists=True), default=None,
-              help="md-flow config to update (default: INPUT/system.yaml).")
+              help="mdflow config to update (default: INPUT/system.yaml).")
 def mdflow_restraints_cli(input_dir: Path, prepared: Path, config: Path | None) -> None:
-    """Resolve requested restraint atoms to md-flow topology residue numbers and write them into system.yaml."""
+    """Resolve requested restraint atoms to mdflow topology residue numbers and write them into system.yaml."""
     from .mdflow_input import resolve_restraints
 
     try:

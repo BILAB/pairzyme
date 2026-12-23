@@ -33,7 +33,7 @@ It stops if a SMILES does not match its residue. `--distance-bonds` writes singl
 pairzyme handoff --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --source mapping.json --out candidate_bundle
 ```
 
-`handoff` validates one existing complex and packages coordinates, atom mapping, hashes, and sources for review before md-flow. It emits `candidate.pdb`, `validation.json`, `atom_mapping.json`, `handoff.json`, copied source files, and `REPORT.md`.
+`handoff` validates one existing complex and packages coordinates, atom mapping, hashes, and sources for review before mdflow. It emits `candidate.pdb`, `validation.json`, `atom_mapping.json`, `handoff.json`, copied source files, and `REPORT.md`.
 
 - A passed candidate is marked `candidate_for_review`.
 - A failed candidate is retained with status `rejected` and exit code 1.

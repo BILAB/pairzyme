@@ -1,4 +1,4 @@
-"""Turn a reviewed complex into md-flow input: charge state, placed metals/waters, system.yaml.
+"""Turn a reviewed complex into mdflow input: charge state, placed metals/waters, system.yaml.
 
 `build_mdflow_input` reads a spec (YAML) that names, for one docked or curated
 complex, the protein chains to keep, every non-protein component with the SMILES
@@ -8,14 +8,14 @@ coordinating waters) copied from a cited structure. It writes:
   complex_md.pdb          protein heavy atoms + components with H + placed atoms
   components/RES.pdb      each component with H and unique atom names
   components/RES.prep, frcmod.RES   only with ``parameterize`` (GAFF2, antechamber)
-  system.yaml             md-flow config skeleton (input, custom parameters, overrides)
+  system.yaml             mdflow config skeleton (input, custom parameters, overrides)
   restraints.request.json restraint atoms with their coordinates in complex_md.pdb
   mdflow_input.json       charges, stereo check, placement report, hashes, next steps
 
 Every residue of the complex must be a component or listed under ``omit``;
 disulfides are carried over as SSBOND records.
 
-md-flow numbers residues of its tleap topology sequentially and places ions
+mdflow numbers residues of its tleap topology sequentially and places ions
 before solvent, so a water's residue number is known only after ``mdflow run
 --to prepare``. ``resolve_restraints`` therefore matches every requested atom
 by coordinates in the prepared PDB and writes the restraints into system.yaml.
@@ -713,7 +713,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             if same["record"].get("parameters"):
                 rec["parameters"] = {**same["record"]["parameters"], "shared_with": same["record"]["pdb"]}
         elif len(c_atoms) == 1:
-            # monatomic ion or water: the residue and its parameters come with the md-flow force field
+            # monatomic ion or water: the residue and its parameters come with the mdflow force field
             rec["parameters"] = {"force_field_water" if water else "force_field_ion": True}
         elif parameterize_components:
             rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin,
@@ -779,11 +779,11 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     if preps:
         cfg["forcefield"] = {"custom_prep": preps, "custom_frcmod": frcmods}
     if req and not spec.get("restrained_production", False):
-        # md-flow adds restrained NPT (rest_pr) and a release ladder (pre_pr) whenever distance
+        # mdflow adds restrained NPT (rest_pr) and a release ladder (pre_pr) whenever distance
         # restraints are set; restraints meant for min/eq only must switch both off.
         cfg["md"] = {"rest_pr": {"enabled": False}, "pre_pr": {"enabled": False}}
     cfg = _merge(cfg, spec.get("mdflow") or {})
-    header = ("# md-flow config written by `pairzyme mdflow-input`.\n"
+    header = ("# mdflow config written by `pairzyme mdflow-input`.\n"
               + ("# Restraints are added by `pairzyme mdflow-restraints` after `mdflow run --to prepare`.\n"
                  if req else ""))
     (out_dir / "system.yaml").write_text(header + yaml.safe_dump(cfg, sort_keys=False))
@@ -838,7 +838,7 @@ def _merge(a: dict, b: dict) -> dict:
 
 def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None = None,
                        tol: float = 0.05) -> dict:
-    """Find each requested atom in md-flow's prepared PDB and write `restraints.distance` into system.yaml."""
+    """Find each requested atom in mdflow's prepared PDB and write `restraints.distance` into system.yaml."""
     input_dir = Path(input_dir)
     req = json.loads((input_dir / "restraints.request.json").read_text())
     if not req:

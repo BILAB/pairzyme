@@ -30,7 +30,7 @@ pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 
 ## インストール
 
-要件：Python 3.11 以降と RDKit、ドッキングには Open Babel（どちらも conda-forge）。gnina、AF3 または Boltz、モデルのパラメータ、データベースは別途インストールします。
+要件：Python 3.11 以降と RDKit。ドッキングには Open Babel も必要です（RDKit と Open Babel は conda-forge から導入）。gnina、AF3 または Boltz、モデルのパラメータ、データベースは別途インストールします。
 
 ```bash
 conda create -n <env_name> -c conda-forge python=3.11 pip rdkit openbabel
@@ -54,10 +54,10 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 | `validate` | 複合体 1 つの化学構造と配置の検査。残基は `CHAIN:RESSEQ` で指定 | [validation and handoff](docs/validation_and_handoff.md) |
 | `handoff` | mdflow の前に確認する、複合体 1 つの受け渡し用ファイル一式 | [validation and handoff](docs/validation_and_handoff.md) |
 | `add-ligand-conect` | PDB へのリガンドの CONECT レコードの書き込み | [validation and handoff](docs/validation_and_handoff.md) |
-| `preflight` | 依存関係の確認。AF3 では設定した実行環境を使用 | [installation](docs/installation.md) |
+| `preflight` | 依存関係の確認。AF3 については、設定した実行環境の中で確認 | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | 姿勢の集合と、診断用の R/P の組み合わせ | [pair diagnostics](docs/pair_diagnostics.md) |
 | `build-rp` / `project-curated` | 反応座標に沿った R → P の射影 | [pair diagnostics](docs/pair_diagnostics.md) |
-| `validate-oracle` | 反応に関わる水を含め、反応中心を QM/MM の参照構造と比較 | [pair diagnostics](docs/pair_diagnostics.md) |
+| `validate-oracle` | 反応中心（反応に関わる水も含む）を QM/MM の参照構造と比較 | [pair diagnostics](docs/pair_diagnostics.md) |
 
 すべてのオプションは `pairzyme <subcommand> --help` で表示されます。
 

@@ -11,27 +11,56 @@ from .validation.structure_check import validate_complex, validate_component
 
 
 def _check_atom_table(complex_pdb: Path, components: list[dict], checks: list[dict]) -> None:
-    """The atom table must name every heavy atom of its residue once, and every map number once."""
-    from .validation.qmmm_oracle import _guess_element, residue_id
+    """Compare the atom table with the residue and the mapped SMILES graph."""
+    from collections import Counter
 
-    present: dict[str, set[str]] = {}
-    for line in complex_pdb.read_text().splitlines():
-        if line.startswith(("ATOM  ", "HETATM")):
-            name = line[12:16].strip()
-            if (line[76:78].strip() or _guess_element(name)).upper() not in {"H", "D"}:
-                present.setdefault(residue_id(line), set()).add(name)
-    numbers = [a["map"] for c in components for a in c["atoms"]]
+    from rdkit import Chem
+
+    from .validation.structure_check import _load_mol_from_pdb
+
+    mol = _load_mol_from_pdb(complex_pdb, proximityBonding=False)
+    present: dict[str, dict] = {}
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() == 1:
+            continue
+        info = atom.GetPDBResidueInfo()
+        key = f"{info.GetChainId().strip()}:{info.GetResidueNumber()}{info.GetInsertionCode().strip()}"
+        present.setdefault(key, {})[info.GetName().strip()] = atom
+    numbers = Counter(a["map"] for c in components for a in c["atoms"])
     for c, check in zip(components, checks):
-        names = [a["name"] for a in c["atoms"]]
-        heavy = present.get(residue_id_text(c["residue"]), set())
+        names = {a["name"]: a["map"] for a in c["atoms"]}
+        heavy = present.get(residue_id_text(c["residue"]), {})
+        ref = Chem.MolFromSmiles(c.get("mapped_smiles", c["smiles"]))
+        ref_numbers = [a.GetAtomMapNum() for a in ref.GetAtoms() if a.GetAtomicNum() > 1] if ref else []
+        by_index = {a.GetIdx(): names[name] for name, a in heavy.items() if name in names}
+        expected = {}
+        if ref:
+            for a in ref.GetAtoms():
+                if a.GetAtomicNum() > 1:
+                    expected[a.GetAtomMapNum()] = (a.GetAtomicNum(), {
+                        n.GetAtomMapNum() for n in a.GetNeighbors() if n.GetAtomicNum() > 1
+                    })
         problem = {}
-        if set(names) != heavy or len(set(names)) != len(names):
-            problem["names"] = sorted(set(names) ^ heavy) or "repeated"
-        if any(numbers.count(a["map"]) > 1 for a in c["atoms"]):
-            problem["map_numbers"] = "repeated"
+        if names.keys() != heavy.keys() or len(names) != len(c["atoms"]):
+            problem["names"] = sorted(names.keys() ^ heavy.keys()) or "repeated"
+        if (any(not isinstance(n, int) or n < 1 or numbers[n] != 1 for n in names.values())
+                or (any(ref_numbers) and set(names.values()) != set(ref_numbers))):
+            problem["map_numbers"] = "use each heavy-atom map in the SMILES once"
+        mismatched = []
+        for name, atom in heavy.items():
+            if name not in names:
+                continue
+            actual = (atom.GetAtomicNum(), {
+                by_index[n.GetIdx()] for n in atom.GetNeighbors() if n.GetIdx() in by_index
+            })
+            if any(ref_numbers) and actual != expected.get(names[name]):
+                mismatched.append(name)
+        if mismatched:
+            problem["element_or_neighbours"] = sorted(mismatched)
+        check["mapped_graph_checked"] = any(ref_numbers)
         if problem:
             check["ok"] = False
-            check["failed"]["atom_table"] = {"error": "the component table does not describe this residue", **problem}
+            check["failed"]["atom_table"] = {"error": "the atom table does not match the mapped SMILES", **problem}
 
 
 def residue_id_text(value: str) -> str:

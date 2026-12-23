@@ -220,13 +220,16 @@ def _xyz(line: str) -> np.ndarray:
 
 def receptor_atom(rec_lines: list[str], spec: str) -> np.ndarray:
     """``RESNAME:ATOM`` (or ``CHAIN:RESSEQ:ATOM``) -> coordinates; must be unique."""
+    from .validation.qmmm_oracle import parse_residue_id, residue_id
+
     parts = spec.split(":")
     if len(parts) == 2:
         hits = [ln for ln in rec_lines
                 if ln[17:20].strip() == parts[0] and ln[12:16].strip() == parts[1]]
     elif len(parts) == 3:
-        hits = [ln for ln in rec_lines if ln[21].strip() == parts[0]
-                and ln[22:26].strip() == parts[1] and ln[12:16].strip() == parts[2]]
+        chain, number, icode = parse_residue_id(":".join(parts[:2]))
+        label = f"{chain}:{number}{icode}"
+        hits = [ln for ln in rec_lines if residue_id(ln) == label and ln[12:16].strip() == parts[2]]
     else:
         raise ValueError(f"atom spec must be RES:ATOM or CHAIN:RESSEQ:ATOM, got {spec!r}")
     if len(hits) != 1:
@@ -242,7 +245,7 @@ def _angle(a, b, c) -> float:
 def scan_poses(
     pose_files: list[str], receptor_pdb: Path, receptor_spec: str, ligand_smarts: str,
     angle_spec: str | None = None, angle_ligand_index: int | None = None,
-) -> tuple[list[dict], dict[tuple[int, int], Pose]]:
+) -> tuple[list[dict], dict[tuple[str, int, int], Pose]]:
     """Measure every pose. Row keys: seed, mode, affinity, distance, angle, clearance.
 
     The angle is ``angle_spec`` atom - receptor atom ... ligand atom (vertex on
@@ -252,12 +255,17 @@ def scan_poses(
     """
     if angle_spec and angle_ligand_index is not None:
         raise ValueError("give either a receptor angle atom or a ligand angle index, not both")
-    rec = [ln for ln in receptor_pdb.read_text().splitlines() if ln.startswith(("ATOM", "HETATM"))]
+    from .receptor.curator import _resolve_altlocs
+    from .validation.structure_check import METAL_CLASH_A, is_metal_donor_pair
+    from .validation.structure_io import pdb_element, read_as_pdb_text
+
+    rec = [ln for ln in _resolve_altlocs(read_as_pdb_text(receptor_pdb))[0].splitlines()
+           if ln.startswith(("ATOM", "HETATM")) and pdb_element(ln) not in {"H", "D"}]
     r_at = receptor_atom(rec, receptor_spec)
     a_at = receptor_atom(rec, angle_spec) if angle_spec else None
-    # clearance counts every receptor heavy atom (protein, cofactors, metal
-    # ions), as validate's clash check does
-    prot = np.array([_xyz(ln) for ln in rec if ln[76:78].strip().upper() != "H"])
+    prot = np.array([_xyz(ln) for ln in rec])
+    receptor_elements = np.array([pdb_element(ln) for ln in rec])
+    masks = {el: receptor_elements == el for el in set(receptor_elements)}
     patt = Chem.MolFromSmarts(ligand_smarts)
     if patt is None:
         raise ValueError(f"cannot parse SMARTS {ligand_smarts!r}")
@@ -282,24 +290,36 @@ def scan_poses(
                 angle = max(_angle(r_at, lig, pos[h[angle_ligand_index]]) for h in hits if h[0] == i_lig)
             else:
                 angle = None
+            distances = np.linalg.norm(pos[:, None] - prot[None], axis=2)
+            donor_pairs = np.zeros(distances.shape, dtype=bool)
+            for i, atom in enumerate(p.mol.GetAtoms()):
+                for el, mask in masks.items():
+                    if is_metal_donor_pair(atom.GetSymbol().upper(), el):
+                        donor_pairs[i] |= mask
+            other = distances[~donor_pairs]
             rows.append({
+                "file": str(p.path),
                 "seed": p.seed, "mode": p.mode, "affinity": p.affinity,
                 "distance": float(np.linalg.norm(lig - r_at)),
                 "angle": angle,
-                "clearance": float(np.min(np.linalg.norm(pos[:, None] - prot[None], axis=2))),
+                "clearance": float(distances.min()),
+                "noncoordination_clearance": float(other.min()) if other.size else None,
+                "coordination_clash": bool(np.any(distances[donor_pairs] <= METAL_CLASH_A)),
             })
-            by_key[(p.seed, p.mode)] = p
+            by_key[(str(p.path), p.seed, p.mode)] = p
     return rows, by_key
 
 
 def keep(r: dict, max_distance: float, min_clearance: float, max_affinity: float) -> bool:
-    return (r["distance"] <= max_distance and r["clearance"] >= min_clearance
+    clearance = r.get("noncoordination_clearance", r["clearance"])
+    return (r["distance"] <= max_distance and not r.get("coordination_clash")
+            and (clearance is None or clearance > min_clearance)
             and r["affinity"] <= max_affinity)
 
 
 def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: str,
            max_affinity: float = 0.0) -> dict | None:
-    """Among poses within ``max_distance``, with clearance >= ``min_clearance``
+    """Among poses within ``max_distance``, with clearance above ``min_clearance``
     and gnina affinity <= ``max_affinity`` (0: drop poses scored as repulsive).
 
     rank: ``angle`` (largest angle first), ``distance`` (shortest first) or
@@ -340,7 +360,10 @@ def write_complex(
         if a.GetIdx() >= pose.mol.GetNumAtoms():
             nh += 1
             names[a.GetIdx()] = f"H{nh}"
-    text = receptor_pdb.read_text().splitlines()
+    from .receptor.curator import _resolve_altlocs
+    from .validation.structure_io import read_as_pdb_text
+
+    text = _resolve_altlocs(read_as_pdb_text(receptor_pdb))[0].splitlines()
     rec = [ln for ln in text if ln.startswith(("ATOM", "HETATM"))]
     if any(ln[21:22] == chain for ln in rec):
         raise ValueError(f"receptor already has a chain {chain!r}; pass another --chain for the ligand")

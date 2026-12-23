@@ -13,10 +13,10 @@ pairzyme validate --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --ou
 | `bond_length` | Heavy–heavy bonds within 0.9–2.0 Å, heavy–H bonds within 0.7–1.3 Å |
 | `valence` | Heavy-atom graph, charges, hydrogen counts and 3D stereochemistry match the SMILES |
 | `ring_closure` | Every SMILES ring is closed in the PDB |
-| `clash` | Count of receptor–ligand heavy-atom pairs closer than 2.0 Å (metal to O, N or S: 1.7 Å) |
+| `clash` | Count of receptor–ligand heavy-atom pairs at or below 2.0 Å (metal to O, N or S: 1.7 Å) |
 | `nac_distance` | Closest ligand–cofactor distances; reported only, with `--cofactor-resname` / `--cofactor-atom-name` |
 
-It also writes a SMILES↔complex atom-mapping table (`--atom-mapping-out`). The ligand needs explicit CONECT bond orders; missing bonds are not inferred from proximity. If the chain holds several molecules, select one with `--ligand-resseq`.
+It also writes a SMILES↔complex atom-mapping table (`--atom-mapping-out`). The ligand needs explicit CONECT bond orders; missing bonds are not inferred from proximity. Select one ligand residue with `--ligand-resseq CHAIN:RESSEQ`. Use `--cofactor-resseq CHAIN:RESSEQ` for the distance probe when more than one partner atom matches. Include any insertion code, as in `A:124B`.
 
 `pairzyme add-ligand-conect` writes the CONECT records and formal charges of named residues from their SMILES, for every residue of that name:
 
@@ -25,7 +25,7 @@ pairzyme add-ligand-conect --pdb-in complex.pdb --pdb-out complex_conect.pdb \
     --residue 'DMA:CC(C)=CCOP(=O)([O-])OP(=O)([O-])[O-]' --residue 'MG:[Mg+2]'
 ```
 
-It stops if a SMILES does not match its residue. `--distance-bonds` writes single bonds from distances instead, for display only.
+The default stops if a SMILES does not match its residue. `--distance-bonds` uses distances to write single bonds for display and leaves formal charges unchanged.
 
 ## `handoff`
 
@@ -46,7 +46,26 @@ pairzyme handoff --complex-pdb out/final_candidate_R_complex.pdb \
     --components out/components.json --state R --out candidate_R
 ```
 
-Validation requires explicit ligand CONECT bond orders and compares the full heavy-atom graph, charge, hydrogen count, and stereochemistry; missing chemistry is not inferred from proximity. The optional closest-distance probe is informational.
+When a component supplies a mapped SMILES, the atom table must match each atom's element and bonded neighbours. Validation requires explicit ligand CONECT bond orders and compares the full heavy-atom graph, charge, hydrogen count, and stereochemistry; missing chemistry is not inferred from proximity. The optional closest-distance probe is informational.
+
+## Cofactor state and stereochemistry
+
+Select a residue for `cofactor-state` or `check-stereo` with `--resseq CHAIN:RESSEQ`. A plain residue number
+is accepted if it selects one residue. `cofactor-state` writes the target SMILES charges, bond orders and
+hydrogens and preserves links to other residues. `check-stereo` reports matches, differences and unspecified
+stereochemistry for atom centres and double bonds.
+
+## MD input
+
+`mdflow-input` preserves PDB hybrid-36 residue numbers above 9999. Use `CHAIN:RESSEQ` keys in
+`protein.protonation`, including insertion codes. Use the same form in `components.from` to select an exact residue.
+Supplied prep and frcmod files with different contents
+get distinct names when their source names coincide.
+
+The manifest counts protein, nucleic acid and other heavy atoms separately. To retain a DNA or RNA chain,
+include it in `protein.chains` and set `mdflow.forcefield.general` to its leaprc name, such as `DNA.OL15`
+or `RNA.OL3`. For mixed DNA/RNA, prepare the topology with both force fields. List nucleic acid residues
+in `omit` when they are intentionally excluded.
 
 ## Report templates
 

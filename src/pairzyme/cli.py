@@ -57,7 +57,7 @@ def preflight_cli(mode: str, run_config: Path | None) -> None:
 @click.option("--smiles", default=None, help="reference SMILES of the ligand")
 @click.option("--ligand-chain", default="X", show_default=True)
 @click.option("--ligand-resseq", default=None,
-              help="residue number (with insertion code) of the ligand, when its chain holds several molecules")
+              help="ligand residue as CHAIN:RESSEQ, including its insertion code")
 @click.option("--components", type=click.Path(path_type=Path, exists=True), default=None,
               help="components.json of a build with several molecules; checks every one (instead of --smiles)")
 @click.option("--state", default=None, help="state of --components that the complex shows, e.g. R")
@@ -374,67 +374,19 @@ def _predict_run(loaded: dict, chosen: str, out_dir: Path,
 
 
 def _predict_collect(out_dir: Path, inputs: tuple[Path, ...],
-                     ligand_resname: str | None) -> dict:
-    from .receptor.curator import curate_receptor
+                     ligand_resname: str | None, backend: str) -> dict:
+    from .backends import get_backend
 
-    collect_in: list[Path]
-    if inputs:
-        collect_in = list(inputs)
-    else:
-        # default: collect from the run step's output
-        run_dir = out_dir / "runs"
-        if not run_dir.exists():
-            raise click.UsageError(
-                f"--steps=collect needs either positional INPUTS or {run_dir} (output of run step)."
-            )
-        collect_in = [run_dir]
-    receptors_dir = out_dir / "receptors"
-    receptors_dir.mkdir(parents=True, exist_ok=True)
-
-    files: list[tuple[Path, Path]] = []
-    for entry in collect_in:
-        if entry.is_dir():
-            for ext in ("*.cif", "*.mmcif", "*.pdb", "*.ent"):
-                for f in sorted(entry.rglob(ext)):
-                    files.append((f, entry))
-        else:
-            files.append((entry, entry.parent))
-    if not files:
-        raise click.ClickException("no PDB / CIF files found")
-
+    collect_in = list(inputs) if inputs else [out_dir / "runs"]
+    if not all(path.exists() for path in collect_in):
+        raise click.UsageError("--steps=collect needs positional INPUTS or the runs directory from predict.")
+    into_dir = out_dir / "receptors"
     rows: list[dict] = []
-    used_targets: set[str] = set()
-    for src, anchor in files:
-        try:
-            rel = src.relative_to(anchor).with_suffix("")
-            stem = "_".join(rel.parts) if rel.parts else src.stem
-        except ValueError:
-            stem = src.stem
-        target_name = stem
-        i = 2
-        while target_name in used_targets:
-            target_name = f"{stem}_{i}"
-            i += 1
-        used_targets.add(target_name)
-        target = receptors_dir / target_name
-        try:
-            cur = curate_receptor(
-                src,
-                target,
-                source_mode="af3",
-                ligand_resnames=[ligand_resname] if ligand_resname else None,
-            )
-        except ValueError as e:
-            rows.append({"input": str(src), "error": str(e)})
-            continue
-        rows.append({
-            "input": str(src),
-            "receptor": str(cur.receptor_pdb),
-            "pocket_center": cur.pocket_center,
-            "ligand_resname": cur.ligand_resname,
-            "static_entities_kept": cur.static_entities_kept,
-        })
-    return {"receptors_dir": str(receptors_dir), "curated": rows}
+    cfg = {"ligand_resname": ligand_resname, "rows": rows, "used_targets": set()}
+    collector = get_backend(backend)
+    n_collected = sum(len(collector.collect(path, into_dir, cfg)) for path in collect_in)
+    click.echo(f"Collected {n_collected} of {len(rows)} models.", err=True)
+    return {"receptors_dir": str(into_dir), "curated": rows, "n_collected": n_collected, "n_models": len(rows)}
 
 
 @cli.command()
@@ -549,9 +501,14 @@ def predict(
             loaded, chosen, out_dir, run_config_path, timeout,
         )
     if "collect" in requested:
-        summary["collect"] = _predict_collect(out_dir, extra_inputs, ligand_resname)
+        if chosen is None:
+            chosen = (backend or (load_config(config_path)["backend"] if config_path else "af3")).lower()
+            summary["backend"] = chosen
+        summary["collect"] = collection = _predict_collect(out_dir, extra_inputs, ligand_resname, chosen)
 
     click.echo(json.dumps(summary, indent=2))
+    if "collect" in requested and collection["n_collected"] == 0:
+        raise SystemExit(1)
 
 
 @cli.command("build")
@@ -663,10 +620,7 @@ def _build(config_path: Path, out_dir: Path, *, reactive_dock: str | None = None
 @click.option(
     "--verify-smiles",
     default=None,
-    help="optional canonical SMILES; if set, substructure-match the in-PDB "
-         "ligand against this SMILES and emit `verify_atom_order` block in "
-         "the JSON output (use in `--mode product` to confirm the existing "
-         "ligand pose lines up with the SMILES the pipeline assumes).",
+    help="match the retained product ligand to this SMILES and report its atom order",
 )
 @click.option("--keep-waters", is_flag=True, help="Retain ordered waters; review their role before docking or MD.")
 @click.option("--chain", default=None, help="keep only this chain")
@@ -692,9 +646,8 @@ def curate(
 ) -> None:
     """Curate any receptor PDB and emit receptor.pdb + pocket.json.
 
-    Supports AF3-skip mode for apo / analogue / homologue / product PDBs.
-    With `--verify-smiles`, additionally substructure-match the in-PDB ligand
-    against the given SMILES and append a `verify_atom_order` block.
+    With `--verify-smiles`, match the retained product ligand and append
+    its atom order to the report.
     """
     from .receptor.curator import curate_receptor
 
@@ -704,19 +657,24 @@ def curate(
         if len(parts) != 3:
             raise click.BadParameter("--pocket-center expects 'x,y,z'")
         center = (parts[0], parts[1], parts[2])
-    res = curate_receptor(
-        pdb,
-        out_dir,
-        source_mode=mode,
-        ligand_resnames=[ligand_resname] if ligand_resname else None,
-        pocket_center=center,
-        keep_waters=keep_waters,
-        chain=chain,
-        ligand_residue=ligand_residue,
-        drop_resnames=list(drop_resnames),
-        keep_static=(None if not keep_resnames else
-                     [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
-    )
+    if verify_smiles and mode != "product":
+        raise click.BadParameter("Use --mode product to keep the ligand checked by --verify-smiles.")
+    try:
+        res = curate_receptor(
+            pdb,
+            out_dir,
+            source_mode=mode,
+            ligand_resnames=[ligand_resname] if ligand_resname else None,
+            pocket_center=center,
+            keep_waters=keep_waters,
+            chain=chain,
+            ligand_residue=ligand_residue,
+            drop_resnames=list(drop_resnames),
+            keep_static=(None if not keep_resnames else
+                         [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     payload: dict = {
         "receptor_pdb": str(res.receptor_pdb),
         "stripped_pdb": str(res.stripped_pdb),
@@ -743,7 +701,21 @@ def curate(
                 "--verify-smiles requires --ligand (or an auto-detected "
                 "ligand resname) to identify which residue to match."
             )
-        v = verify_ligand_atom_order(pdb, v_lig, verify_smiles)
+        from .validation.qmmm_oracle import parse_residue_id, residue_id
+
+        candidates = {residue_id(line) for line in res.receptor_pdb.read_text().splitlines()
+                      if line.startswith(("ATOM  ", "HETATM")) and line[17:20].strip() == v_lig}
+        if ligand_residue is not None:
+            ch, number, icode = parse_residue_id(ligand_residue)
+            candidates &= {f"{ch}:{number}{icode}"}
+        if len(candidates) != 1:
+            raise click.BadParameter("--verify-smiles needs one retained ligand. "
+                                     "Use --ligand-residue CHAIN:RESSEQ. "
+                                     f"Matching residues: {', '.join(sorted(candidates)) or 'none'}.")
+        try:
+            v = verify_ligand_atom_order(res.receptor_pdb, candidates.pop(), verify_smiles)
+        except ValueError as exc:
+            raise click.ClickException(f"--verify-smiles: {exc}") from exc
         payload["verify_atom_order"] = {
             "matched": v.matched,
             "n_atoms_pdb": v.n_atoms_mol,
@@ -751,6 +723,8 @@ def curate(
             "map_pdb_to_smiles": v.map_pdb_to_smiles,
         }
     click.echo(json.dumps(payload, indent=2))
+    if verify_smiles and not v.matched:
+        raise SystemExit(1)
 
 
 @cli.command()
@@ -775,7 +749,7 @@ def curate(
 @click.option(
     "--ligand-resseq",
     default=None,
-    help="residue number (with insertion code) of the ligand, when its chain holds several molecules",
+    help="ligand residue as CHAIN:RESSEQ, including its insertion code",
 )
 @click.option(
     "--cofactor-resname",
@@ -789,10 +763,8 @@ def curate(
 )
 @click.option(
     "--cofactor-resseq",
-    type=int,
     default=None,
-    help="residue number of the NAC partner; needed when it is a protein residue "
-         "(e.g. --cofactor-resname ASP --cofactor-atom-name OD2 --cofactor-resseq 124)",
+    help="NAC partner residue as CHAIN:RESSEQ, including the insertion code (e.g. A:124B)",
 )
 @click.option(
     "--cofactor-chain",
@@ -819,7 +791,7 @@ def validate(
     ligand_resseq: str | None,
     cofactor_resname: str | None,
     cofactor_atom_name: str | None,
-    cofactor_resseq: int | None,
+    cofactor_resseq: str | None,
     cofactor_chain: str | None,
     out_path: Path | None,
     atom_mapping_out: Path | None,
@@ -833,16 +805,19 @@ def validate(
     """
     from .validation.structure_check import validate_complex
 
-    res = validate_complex(
-        complex_pdb,
-        smiles,
-        ligand_chain=ligand_chain,
-        ligand_resseq=ligand_resseq,
-        cofactor_resname=cofactor_resname,
-        cofactor_atom_name=cofactor_atom_name,
-        cofactor_resseq=cofactor_resseq,
-        cofactor_chain=cofactor_chain,
-    )
+    try:
+        res = validate_complex(
+            complex_pdb,
+            smiles,
+            ligand_chain=ligand_chain,
+            ligand_resseq=ligand_resseq,
+            cofactor_resname=cofactor_resname,
+            cofactor_atom_name=cofactor_atom_name,
+            cofactor_resseq=cofactor_resseq,
+            cofactor_chain=cofactor_chain,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     payload = res.to_json()
     if atom_mapping_out is not None:
         atom_mapping_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1729,9 +1704,7 @@ def project_curated_cli(r_pdb: Path, spec: Path, out_pdb: Path,
 @click.option("--bond-multiplier", type=float, default=1.30, show_default=True,
               help="distance cutoff = (cov_radius_i + cov_radius_j) * this, for candidate bonds")
 @click.option("--distance-bonds", is_flag=True,
-              help="if a SMILES does not match, write single bonds from distances instead of "
-                   "stopping (for display only: orders and charges are missing, and close "
-                   "contacts may be bonded)")
+              help="write single bonds from distances, for display only")
 def add_ligand_conect_cli(
     pdb_in: Path, pdb_out: Path,
     residues: tuple[str, ...], cross_bonds: tuple[str, ...],
@@ -1740,7 +1713,7 @@ def add_ligand_conect_cli(
     """Write CONECT records and formal charges of ligand residues from their SMILES.
 
     Bonds between residues are written only for ``--cross-bond``. A SMILES that
-    does not match its residue stops the command.
+    does not match its residue stops the command unless --distance-bonds is set.
 
     Example::
 
@@ -1762,8 +1735,8 @@ def add_ligand_conect_cli(
 @cli.command("cofactor-state")
 @click.option("--pdb", "pdb_in", type=click.Path(exists=True, path_type=Path), required=True,
               help="PDB containing the cofactor residue (e.g. a crystal receptor).")
-@click.option("--chain", required=True, help="chain ID of the residue")
-@click.option("--resseq", type=int, required=True, help="residue number of the residue")
+@click.option("--chain", default=None, help="chain ID when --resseq is a plain number")
+@click.option("--resseq", required=True, help="residue as CHAIN:RESSEQ, including its insertion code")
 @click.option("--resname", required=True, help="residue name in the PDB (e.g. SAH)")
 @click.option("--smiles", required=True,
               help="target state as SMILES with explicit stereo (e.g. SAM)")
@@ -1778,7 +1751,7 @@ def add_ligand_conect_cli(
               help="minimum MCS size as a fraction of the larger heavy-atom count")
 @click.option("--out", "out_pdb", type=click.Path(path_type=Path), required=True,
               help="output PDB")
-def cofactor_state_cli(pdb_in: Path, chain: str, resseq: int, resname: str, smiles: str,
+def cofactor_state_cli(pdb_in: Path, chain: str | None, resseq: str, resname: str, smiles: str,
                        out_resname: str, map_csv: Path | None, new_atom_names: str | None,
                        any_element: bool, min_mcs_fraction: float, out_pdb: Path) -> None:
     """Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM).
@@ -1808,15 +1781,15 @@ def cofactor_state_cli(pdb_in: Path, chain: str, resseq: int, resname: str, smil
 @click.option("--resname", required=True, help="residue name to check")
 @click.option("--smiles", required=True, help="reference SMILES with explicit stereo")
 @click.option("--chain", default=None, help="limit to this chain")
-@click.option("--resseq", type=int, default=None, help="limit to this residue number")
+@click.option("--resseq", default=None, help="residue as CHAIN:RESSEQ, including its insertion code")
 @click.option("--map", "map_csv", type=click.Path(exists=True, path_type=Path), default=None,
               help="CSV crystal_atom,target_index; replaces the MCS mapping")
 @click.option("--any-element", is_flag=True, help="let the MCS match any element")
 def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
-                     resseq: int | None, map_csv: Path | None, any_element: bool) -> None:
-    """Compare the 3D CIP label (rdCIPLabeler) of every stereocentre with the SMILES.
+                     resseq: str | None, map_csv: Path | None, any_element: bool) -> None:
+    """Compare 3D stereocentres and double bonds with the SMILES.
 
-    Exit status 1 on any mismatch or unassigned centre.
+    Exit status 1 when specified stereo differs or cannot be assigned.
     """
     from .receptor.cofactor_state import check_stereo
 
@@ -1848,14 +1821,13 @@ def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
 @click.option("--max-distance", type=float, default=5.0, show_default=True,
               help="keep poses with reactive distance <= this (A)")
 @click.option("--min-clearance", type=float, default=2.0, show_default=True,
-              help="keep poses whose closest ligand-receptor heavy-atom distance (protein, "
-                   "cofactors, metals; as validate's clash check) is >= this (A)")
+              help="minimum clearance (A) for heavy atoms. Metal-donor pairs use validate's cutoff.")
 @click.option("--max-affinity", type=float, default=0.0, show_default=True,
               help="keep poses whose gnina affinity (kcal/mol) is <= this")
 @click.option("--rank", type=click.Choice(["angle", "distance", "affinity"]),
               default=None, help="order among kept poses (default: angle if --angle-atom, else distance)")
 @click.option("--pose", "pose_key", default=None,
-              help='write this pose instead of the ranked best, "SEED:MODE"')
+              help='write a pose by "FILE:SEED:MODE", or "SEED:MODE" if unique')
 @click.option("--resname", default="LIG", show_default=True, help="ligand residue name in the output")
 @click.option("--chain", default="X", show_default=True, help="ligand chain ID in the output")
 @click.option("--out", type=click.Path(path_type=Path), required=True, help="output dir")
@@ -1883,22 +1855,33 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
         raise click.ClickException(f"no _multipass/multipass_seed*.pdbqt under {docked}")
     if angle_atom and angle_ligand_index is not None:
         raise click.ClickException("give --angle-atom or --angle-ligand-index, not both")
-    rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom,
-                              angle_ligand_index)
+    try:
+        rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom,
+                                  angle_ligand_index)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     out.mkdir(parents=True, exist_ok=True)
     (out / "poses.json").write_text(json.dumps(rows, indent=1))
     if rank is None:
         rank = "angle" if (angle_atom or angle_ligand_index is not None) else "distance"
     if pose_key:
-        seed, mode = (int(t) for t in pose_key.split(":"))
-        pick = next((r for r in rows if (r["seed"], r["mode"]) == (seed, mode)), None)
-        if pick is None:
-            raise click.ClickException(f"pose {pose_key} not found")
+        parts = pose_key.rsplit(":", 2)
+        try:
+            seed, mode = (int(t) for t in parts[-2:])
+        except ValueError as exc:
+            raise click.BadParameter("Use FILE:SEED:MODE or SEED:MODE.", param_hint="--pose") from exc
+        hits = [r for r in rows if (r["seed"], r["mode"]) == (seed, mode)
+                and (len(parts) == 2 or Path(r["file"]).resolve() == Path(parts[0]).resolve())]
+        if len(hits) != 1:
+            choices = ", ".join(f"{r['file']}:{seed}:{mode}" for r in hits)
+            raise click.BadParameter(f"Use one FILE:SEED:MODE from poses.json. Matches: {choices or 'none'}.",
+                                     param_hint="--pose")
+        pick = hits[0]
     else:
         pick = choose(rows, max_distance, min_clearance, rank, max_affinity)
     n_ok = sum(1 for r in rows if keep(r, max_distance, min_clearance, max_affinity))
     click.echo(f"select-pose: {len(rows)} poses from {len(files)} files; {n_ok} within "
-               f"{max_distance} A, clearance >= {min_clearance} A, affinity <= {max_affinity}")
+               f"{max_distance} A, non-coordination clearance > {min_clearance} A, affinity <= {max_affinity}")
     sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance,
            "min_clearance": min_clearance, "max_affinity": max_affinity,
            "receptor_atom": receptor_atom,
@@ -1908,7 +1891,7 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
         (out / "selection.json").write_text(json.dumps(sel, indent=1))
         click.echo("  no pose passes the filters", err=True)
         sys.exit(1)
-    info = write_complex(by_key[(pick["seed"], pick["mode"])], receptor, out / "complex.pdb",
+    info = write_complex(by_key[(pick["file"], pick["seed"], pick["mode"])], receptor, out / "complex.pdb",
                          resname=resname, chain=chain)
     sel.update(info)
     (out / "selection.json").write_text(json.dumps(sel, indent=1))

@@ -37,8 +37,9 @@ with `--keep-resname` or `--drop-resname`.
 
 To turn a crystal cofactor into another state (e.g. SAH into SAM), give the
 target as SMILES with explicit stereo to `pairzyme cofactor-state`. Matched
-atoms (MCS, or a `--map` CSV) keep their crystal coordinates; only missing atoms
-are placed, and the written residue is checked with `pairzyme check-stereo`
+atoms (MCS, or a `--map` CSV) keep their crystal coordinates. The output has
+the target charges, bond orders and hydrogens. Check atom centres and double
+bonds with `pairzyme check-stereo`
 (rdCIPLabeler; the legacy RDKit `_CIPCode` can invert the SAM sulfonium).
 Review the reported contacts of the added atoms.
 

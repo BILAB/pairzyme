@@ -713,8 +713,10 @@ def component_record(mol, mapped, complex_pdb: Path, chain: str, label: str) -> 
         row_of = {}             # a molecule that the mapped SMILES does not contain
     atoms = sorted((mapped.GetAtomWithIdx(i).GetAtomMapNum(), name[row]) for i, row in row_of.items()
                    if mapped.GetAtomWithIdx(i).GetAtomMapNum())
+    smiles = Chem.MolToSmiles(Chem.RemoveHs(mol))
     return {"residue": f"{chain}:{int(lines[0][22:26])}", "resname": lines[0][17:20].strip(),
-            "smiles": Chem.MolToSmiles(Chem.RemoveHs(mol)), "source": label, "part_of_protein": False,
+            "smiles": smiles, "mapped_smiles": Chem.MolToSmiles(Chem.RemoveHs(mapped)) if atoms else smiles,
+            "source": label, "part_of_protein": False,
             "atoms": [{"name": n, "map": m} for m, n in atoms]}
 
 

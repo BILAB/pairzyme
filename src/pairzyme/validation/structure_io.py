@@ -82,3 +82,52 @@ def write_as_pdb(path: Path | str, out_path: Path | str) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(read_as_pdb_text(path))
     return out_path
+
+
+def decode_pdb_number(field: str) -> int:
+    """Read a serial or residue number, decimal or hybrid-36 (``A000`` is 10000)."""
+    try:
+        if field[:1].isalpha():
+            if not (field.isupper() or field.islower()):
+                raise ValueError
+            width = len(field)
+            value = int(field, 36) - 10 * 36 ** (width - 1) + 10 ** width
+            return value + (26 * 36 ** (width - 1) if field[0].islower() else 0)
+        return int(field)
+    except ValueError:
+        raise ValueError(f"{field!r} is not a decimal or hybrid-36 PDB number") from None
+
+
+def encode_pdb_number(number: int, width: int) -> str:
+    """Write a decimal or hybrid-36 PDB identifier."""
+    if -(10 ** (width - 1)) < number < 10 ** width:
+        return f"{number:>{width}}"
+    value = number - 10 ** width
+    block = 26 * 36 ** (width - 1)
+    if not 0 <= value < 2 * block:
+        raise ValueError("identifier is outside the PDB range; use mmCIF")
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if value >= block:
+        value -= block
+        alphabet = alphabet.lower()
+    value += 10 * 36 ** (width - 1)
+    digits = []
+    for _ in range(width):
+        value, digit = divmod(value, 36)
+        digits.append(alphabet[digit])
+    return "".join(reversed(digits))
+
+
+def pdb_element(line: str) -> str:
+    """Read the element, using PDB atom name alignment when the field is empty."""
+    import gemmi
+
+    element = line[76:78].strip()
+    if element:
+        return element.upper()
+    name = line[12:16]
+    if name[:1].isalpha() and name[1:2].isalpha():
+        element = gemmi.Element(name[:2])
+        if element.atomic_number:
+            return element.name.upper()
+    return name.strip().lstrip("0123456789")[:1].upper()

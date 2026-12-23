@@ -54,9 +54,7 @@ receptor atom; or `--angle-ligand-index k`, vertex on the ligand atom, with
 atom `k` of the same SMARTS match as the third atom, e.g. `--ligand-smarts
 '[CX4]Cl' --angle-ligand-index 1` for Asp OD2···C–Cl) and the closest
 ligand-protein distance for every pose, keeps poses within `--max-distance`
-(5 Å) and with clearance ≥ `--min-clearance` (2.0 Å), and ranks them by the
-largest angle (or `--rank distance|affinity`); `--pose SEED:MODE` writes a
-chosen pose instead; poses scored as repulsive (affinity > `--max-affinity`, 0) are dropped and the clearance counts cofactors and metals as validate does. The complex has RDKit hydrogens and CONECT records whose
+(5 Å) and with clearance above `--min-clearance` (2.0 Å). Metal–donor contacts use the same cutoff as `validate`. The command ranks eligible poses by angle or `--rank distance|affinity` and drops poses with affinity above `--max-affinity` (0). To write a specific model, use `--pose FILE:SEED:MODE`, or `SEED:MODE` if unique. The complex has RDKit hydrogens and CONECT records whose
 bonds and bond orders come from the SMILES graph, so `validate` and `handoff`
 read it directly. `add-ligand-conect` uses the same SMILES matching, so close
 non-bonded pairs such as the two P of a diphosphate (about 2.8 Å) are not
@@ -77,8 +75,7 @@ solvent model. Disulfides are passed on as SSBOND records. Metals
 and waters absent from the structure are copied from a cited model by a local
 backbone fit and can be moved to a target distance from named donors; an atom
 that coordinates the metal but is not named stops the command. Protein residues can be given an AMBER protonation state
-(`protein.protonation`, e.g. `{"A:345": LYN}`; ASH, GLH, LYN, HID/HIE/HIP,
-CYM); tleap then adds the hydrogens of that state. Restraints are written in
+(`protein.protonation`, e.g. `{"A:345B": "LYN"}`), and tleap adds the hydrogens of that state. For DNA or RNA chains, set `mdflow.forcefield.general` to the matching leaprc name. Restraints are written in
 the complex's own `CHAIN:RESSEQ@NAME` terms, or `CHAIN:RESSEQ@smarts:<SMARTS>`
 for a component atom (the SMARTS's first atom, which must be unique) when the
 ligand atom names are set only by docking; mdflow numbers residues only when

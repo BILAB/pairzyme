@@ -15,7 +15,7 @@ from typing import Iterable, Iterator
 
 import numpy as np
 
-from ..validation.qmmm_oracle import decode_pdb_number
+from ..validation.structure_io import decode_pdb_number
 
 
 @dataclass

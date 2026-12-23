@@ -17,7 +17,7 @@ PairZyme builds the reactant (R) and product (P) complexes of an enzyme reaction
 2. [Structure prediction](structure_prediction.md): `predict` with AF3 or Boltz.
 3. [Receptor source modes](receptor_modes.md): `curate` from an existing structure.
 4. [Docking](docking.md): `build`, R docking, P placement from R, and the settings of the build YAML.
-5. [Validation and handoff](validation_and_handoff.md): `validate`, `handoff`, `add-ligand-conect` and the report templates.
+5. [Validation and handoff](validation_and_handoff.md): `validate`, `handoff`, `add-ligand-conect`, cofactor states, MD input and the report templates.
 
 ## Diagnostics and reference
 

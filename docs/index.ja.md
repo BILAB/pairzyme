@@ -19,7 +19,7 @@ PairZyme は、反応 SMILES とタンパク質の構造（予測構造または
 2. [Structure prediction](structure_prediction.md)：AF3 または Boltz による `predict`。
 3. [Receptor source modes](receptor_modes.md)：既存の構造からの `curate`。
 4. [Docking](docking.md)：`build`、R のドッキング、R からの P の配置、build YAML の設定。
-5. [Validation and handoff](validation_and_handoff.md)：`validate`、`handoff`、`add-ligand-conect`、報告書の雛形。
+5. [Validation and handoff](validation_and_handoff.md)：`validate`、`handoff`、`add-ligand-conect`、補因子の状態、MD の入力、報告書の雛形。
 
 ## 診断と参考
 

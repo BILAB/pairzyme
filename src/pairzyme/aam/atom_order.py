@@ -20,7 +20,7 @@ class AtomOrderResult:
 
 
 def _ligand_mol_from_pdb(
-    pdb_path: Path | str, ligand_resname: str
+    pdb_path: Path | str, ligand_resname: str, residue: str | None = None
 ):  # pragma: no cover - rdkit branch
     from rdkit import Chem
 
@@ -100,6 +100,7 @@ def verify_ligand_atom_order(
     pdb_path: Path | str,
     ligand_resname: str,
     canonical_smiles: str,
+    *, residue: str | None = None,
 ) -> AtomOrderResult:
     """Match the heavy-atom skeleton of the in-PDB ligand against the
     canonical SMILES and return a per-atom mapping.
@@ -109,7 +110,7 @@ def verify_ligand_atom_order(
     """
     from rdkit import Chem
 
-    mol = _ligand_mol_from_pdb(pdb_path, ligand_resname)
+    mol = _ligand_mol_from_pdb(pdb_path, ligand_resname, residue)
     template = Chem.MolFromSmiles(canonical_smiles)
     if template is None:
         raise ValueError(f"failed to parse SMILES: {canonical_smiles!r}")

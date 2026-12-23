@@ -86,52 +86,27 @@ class BoltzBackend:
             subprocess.run(cmd, check=True)
 
     def collect(self, out_dir: Path, into_dir: Path, cfg: dict) -> list[Path]:
-        from ..receptor.curator import curate_receptor
+        from .base import collect_models
 
-        into_dir.mkdir(parents=True, exist_ok=True)
-        created: list[Path] = []
-        for cif in sorted(out_dir.rglob("*.cif")):
-            target = into_dir / "_".join(cif.relative_to(out_dir).with_suffix("").parts)
-            cs = _find_boltz_confidence_score(cif)
-            try:
-                curate_receptor(
-                    cif,
-                    target,
-                    source_mode="af3",
-                    ranking_score=cs,
-                    ranking_score_source=(
-                        "boltz/confidence_model_0.json" if cs is not None else None
-                    ),
-                    ranking_score_direction=("higher_better" if cs is not None else None),
-                )
-                created.append(target)
-            except ValueError as e:
-                log.warning("BoltzBackend.collect: skipped %s: %s", cif, e)
-        return created
+        def score(model):
+            value = _find_boltz_confidence_score(model)
+            return value, f"boltz/confidence_{model.stem}.json" if value is not None else None
+
+        return collect_models(out_dir, into_dir, cfg, score)
 
 
 def _find_boltz_confidence_score(cif: Path) -> float | None:
-    """Look up Boltz ``confidence_*_model_0.json::confidence_score`` next to ``cif``.
+    """Read the confidence score for this model, if present."""
+    import json
+    from math import isfinite
 
-    Boltz emits one ``confidence_<input>_model_<k>.json`` per sample alongside
-    the ``*.cif`` it scores. Returns ``None`` if the json is absent or its
-    ``confidence_score`` field cannot be parsed.
-    """
-    import json as _json
-
-    for sibling in cif.parent.glob("confidence_*_model_*.json"):
-        try:
-            data = _json.loads(sibling.read_text())
-        except (OSError, _json.JSONDecodeError):
-            continue
-        score = data.get("confidence_score")
-        if score is None:
-            continue
-        try:
-            return float(score)
-        except (TypeError, ValueError):
-            continue
-    return None
+    sibling = cif.with_name(f"confidence_{cif.stem}.json")
+    try:
+        data = json.loads(sibling.read_text())
+        score = float(data["confidence_score"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return score if isfinite(score) else None
 
 
 def build_boltz_yaml(

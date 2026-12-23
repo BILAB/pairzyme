@@ -181,7 +181,7 @@ def test_adp_to_atp(adp_pdb: Path, tmp_path: Path):
     assert all(1.4 < b["distance_A"] < 1.75 for b in pg["bonded_to"])
     # the gamma-P sits on one of the three terminal beta-O; the choice is reported
     assert any("crystal-residue symmetry" in w for w in rep["warnings"])
-    assert rep["stereo"]["ok"] and len(rep["stereo"]["centres"]) == 4
+    assert rep["stereo"]["ok"] and sum(c["status"] == "matches" for c in rep["stereo"]["centres"]) == 4
     assert all(a["closest_protein_heavy"] is None for a in added)
     assert check_stereo(out, ATP, "ATP")[0]["ok"]
 

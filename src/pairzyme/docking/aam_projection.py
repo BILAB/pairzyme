@@ -645,8 +645,8 @@ class _PdbAtom:
 
 
 def _parse_pdb(path: Path) -> tuple[list[_PdbAtom], list[str]]:
-    from ..validation.qmmm_oracle import _guess_element, decode_pdb_number
-    from ..validation.structure_io import read_with_chain_names, require_single_model
+    from ..validation.qmmm_oracle import _guess_element
+    from ..validation.structure_io import decode_pdb_number, read_with_chain_names, require_single_model
 
     text, renamed = read_with_chain_names(path)
     require_single_model(text, Path(path).name)
@@ -1527,7 +1527,8 @@ def place_metals(
     """Position each metal at the centroid of its specified or inferred donors."""
     import gemmi
 
-    from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES, decode_pdb_number
+    from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES
+    from ..validation.structure_io import decode_pdb_number, encode_pdb_number
 
     cx_atoms, cx_raw = _parse_pdb(complex_pdb)
     cx_donor: dict[tuple[str, str], list] = {}
@@ -1591,7 +1592,6 @@ def place_metals(
     report = {"placed": 0, "metals": []}
     new_lines: list[str] = []
     serial = max((decode_pdb_number(cx_raw[a.line_idx][6:11]) for a in cx_atoms), default=0)
-    from ..validation.qmmm_oracle import encode_pdb_number
 
     occupied = {a.residue_key for a in cx_atoms}
     residue_number = 1

@@ -34,8 +34,12 @@ import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import gemmi
 import numpy as np
 import yaml
+
+from .validation.qmmm_oracle import parse_residue_id
+from .validation.structure_io import decode_pdb_number, encode_pdb_number, pdb_element, read_as_pdb_text
 
 METALS = {"LI", "NA", "K", "MG", "CA", "MN", "FE", "CO", "NI", "CU", "ZN", "CD"}
 COORDINATION_A = 2.6  # as the default of `within` for atoms near a metal
@@ -64,39 +68,25 @@ class Atom:
     altloc: str
     xyz: np.ndarray
     element: str
-    reskey: str = ""  # columns 18-27 as written (resseq may be hybrid-36 in large solvated files)
+    reskey: str = ""  # PDB columns 18-27
+    charge: int = 0
 
     @property
     def is_h(self) -> bool:
         return self.element.upper() in ("H", "D")
 
 
-def _element(line: str) -> str:
-    el = line[76:78].strip() if len(line) >= 78 else ""
-    if el:
-        return el.capitalize()
-    name = line[12:16].strip().lstrip("0123456789")
-    return name[:1].upper() if name else ""
-
-
-def _resseq(field: str) -> int:
-    try:
-        return int(field)
-    except ValueError:
-        return -1  # hybrid-36 or other non-decimal numbering; residues are then told apart by reskey
-
-
 def read_pdb(path: Path, *, text: str | None = None) -> list[Atom]:
     atoms: list[Atom] = []
-    for line in (Path(path).read_text() if text is None else text).splitlines():
+    for line in (read_as_pdb_text(path) if text is None else text).splitlines():
         if not line.startswith(("ATOM", "HETATM")):
             continue
         atoms.append(Atom(
             record=line[:6].strip(), name=line[12:16].strip(), resname=line[17:20].strip(),
-            chain=line[21:22].strip(), resseq=_resseq(line[22:26]), icode=line[26:27].strip(),
+            chain=line[21:22].strip(), resseq=decode_pdb_number(line[22:26]), icode=line[26:27].strip(),
             altloc=line[16:17].strip(),
             xyz=np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])]),
-            element=_element(line), reskey=line[17:27]))
+            element=pdb_element(line).capitalize(), reskey=line[17:27]))
     return atoms
 
 
@@ -107,9 +97,10 @@ def _fmt_name(name: str, element: str) -> str:
 
 
 def pdb_line(serial: int, a: Atom) -> str:
+    charge = f"{abs(a.charge)}{'+' if a.charge > 0 else '-'}" if a.charge else ""
     return (f"{a.record:<6s}{serial % 100000:5d} {_fmt_name(a.name, a.element)} {a.resname:>3s} "
-            f"{a.chain or ' '}{a.resseq:4d}{a.icode or ' '}   "
-            f"{a.xyz[0]:8.3f}{a.xyz[1]:8.3f}{a.xyz[2]:8.3f}  1.00  0.00          {a.element:>2s}\n")
+            f"{a.chain or ' '}{encode_pdb_number(a.resseq, 4)}{a.icode or ' '}   "
+            f"{a.xyz[0]:8.3f}{a.xyz[1]:8.3f}{a.xyz[2]:8.3f}  1.00  0.00          {a.element:>2s}{charge}\n")
 
 
 def _select(atoms: list[Atom], sel: dict) -> list[Atom]:
@@ -126,8 +117,6 @@ def _select(atoms: list[Atom], sel: dict) -> list[Atom]:
         if "name" in sel and a.name != str(sel["name"]):
             continue
         out.append(a)
-    if "resseq" in sel and "icode" not in sel and any(not a.icode for a in out):
-        out = [a for a in out if not a.icode]       # 52 is 52 and not 52A, unless there is only 52A
     return out
 
 
@@ -189,22 +178,32 @@ def _build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, r
     names = [a.name for a in heavy]
     if len(set(names)) != len(names):
         raise ValueError(f"component {resname}: duplicate heavy-atom names {names}")
-    block = "".join(pdb_line(i + 1, Atom("HETATM", a.name, "LIG", "X", 1, "", "", a.xyz, a.element))
-                    for i, a in enumerate(heavy)) + "END\n"
-    mol = Chem.MolFromPDBBlock(block, removeHs=False, sanitize=False, proximityBonding=True)
-    if mol is None:
-        raise ValueError(f"component {resname}: RDKit could not read the residue")
     tmpl = Chem.MolFromSmiles(smiles)
     if tmpl is None:
         raise ValueError(f"component {resname}: invalid SMILES {smiles!r}")
     tmpl_heavy = Chem.RemoveHs(tmpl)
-    if tmpl_heavy.GetNumAtoms() != mol.GetNumAtoms():
-        raise ValueError(f"component {resname}: {mol.GetNumAtoms()} heavy atoms in the structure, "
+    if tmpl_heavy.GetNumAtoms() != len(heavy):
+        raise ValueError(f"component {resname}: {len(heavy)} heavy atoms in the structure, "
                          f"{tmpl_heavy.GetNumAtoms()} in the SMILES")
-    try:
-        mol = AllChem.AssignBondOrdersFromTemplate(tmpl_heavy, mol)
-    except ValueError as exc:
-        raise ValueError(f"component {resname}: structure does not match the SMILES graph ({exc})") from exc
+    if len(heavy) == 1:
+        element = tmpl_heavy.GetAtomWithIdx(0).GetSymbol()
+        if heavy[0].element.upper() != element.upper():
+            raise ValueError(f"component {resname}: structure has {heavy[0].element}, SMILES has {element}")
+        mol = Chem.Mol(tmpl_heavy)
+        conf = Chem.Conformer(1)
+        conf.SetAtomPosition(0, tuple(heavy[0].xyz))
+        mol.AddConformer(conf)
+    else:
+        block = "".join(pdb_line(i + 1, replace(a, record="HETATM", resname="LIG", chain="X",
+                                                resseq=1, icode=""))
+                        for i, a in enumerate(heavy)) + "END\n"
+        mol = Chem.MolFromPDBBlock(block, removeHs=False, sanitize=False, proximityBonding=True)
+        if mol is None:
+            raise ValueError(f"component {resname}: RDKit could not read the residue")
+        try:
+            mol = AllChem.AssignBondOrdersFromTemplate(tmpl_heavy, mol)
+        except ValueError as exc:
+            raise ValueError(f"component {resname}: structure does not match the SMILES graph ({exc})") from exc
     Chem.SanitizeMol(mol)  # bond orders, formal charges and H counts come from the template
     match = mol.GetSubstructMatch(tmpl_heavy)
     molh = Chem.AddHs(mol, addCoords=True)
@@ -246,7 +245,8 @@ def _build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, r
             n_h += 1
             nm, el = f"H{n_h}", "H"
         p = conf.GetAtomPosition(i)
-        out.append(Atom("HETATM", nm, resname, chain, resseq, "", "", np.array([p.x, p.y, p.z]), el))
+        out.append(Atom("HETATM", nm, resname, chain, resseq, "", "", np.array([p.x, p.y, p.z]), el,
+                        charge=atom.GetFormalCharge()))
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in molh.GetBonds()]
     return out, bonds, Chem.GetFormalCharge(molh), stereo, molh
 
@@ -302,7 +302,7 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
             raise ValueError(f"placed atom {entry['select']}: {len(cand)} atoms selected in the source, need 1")
         picked.append((entry, cand[0]))
     centre = np.mean([a.xyz for _, a in picked], axis=0)
-    prot = {(a.chain, a.resseq, a.name): a.xyz for a in complex_atoms if a.record == "ATOM"}
+    prot = {(a.chain, a.resseq, a.icode, a.name): a.xyz for a in complex_atoms if a.record == "ATOM"}
     prot_chains = sorted({a.chain for a in complex_atoms if a.record == "ATOM"})
     amino = {(a.chain, a.resseq) for a in src if a.name == "CA" and a.resname not in WATER_NAMES}
     pairs = []
@@ -314,7 +314,7 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
         chain = chain_map.get(a.chain, a.chain)
         if not chain and len(prot_chains) == 1:
             chain = prot_chains[0]  # source without chain IDs, complex with one protein chain
-        key = (chain, a.resseq - offset, a.name)
+        key = (chain, a.resseq - offset, a.icode, a.name)
         if key in prot:
             pairs.append((a.xyz, prot[key]))
     if len(pairs) < 12:
@@ -503,7 +503,8 @@ def _disulfides(text: str, protein: list[Atom]) -> list[tuple[Atom, Atom]]:
             ends = _ssbond_residues(line)
             if ends is None:
                 raise ValueError(f"SSBOND record does not join two Cys: {line.strip()}")
-            found = [sulfur.get((c.strip(), r)) for c, r in ends]
+            found = [sulfur.get((c.strip(), f"{decode_pdb_number(line[i:i+4])}{line[i+4:i+5].strip()}"))
+                     for (c, _), i in zip(ends, (17, 31))]
             if all(found):
                 pairs.append((found[0], found[1]))
             elif any(found):
@@ -519,8 +520,8 @@ def _disulfides(text: str, protein: list[Atom]) -> list[tuple[Atom, Atom]]:
 
 
 def _ssbond_line(k: int, a: Atom, b: Atom) -> str:
-    return (f"SSBOND {k:3d} CYS {a.chain or ' '} {a.resseq:4d}{a.icode or ' '}   "
-            f"CYS {b.chain or ' '} {b.resseq:4d}{b.icode or ' '}\n")
+    return (f"SSBOND {k:3d} CYS {a.chain or ' '} {encode_pdb_number(a.resseq, 4)}{a.icode or ' '}   "
+            f"CYS {b.chain or ' '} {encode_pdb_number(b.resseq, 4)}{b.icode or ' '}\n")
 
 
 def _in_chain(residue: list[Atom], atoms: list[Atom]) -> bool:
@@ -530,15 +531,15 @@ def _in_chain(residue: list[Atom], atoms: list[Atom]) -> bool:
     own = {(a.chain, a.resseq, a.icode) for a in residue}
     return any({a.name, b.name} == {"N", "C"} and np.linalg.norm(a.xyz - b.xyz) < PEPTIDE_BOND_A
                for a in residue if a.name in {"N", "C"}
-               for b in atoms if b.name in {"N", "C"} and (b.chain, b.resseq, b.icode) not in own)
+               for b in atoms if b.name in {"N", "C"} and b.chain == a.chain and (b.chain, b.resseq, b.icode) not in own)
 
 
 def _modified_residues(spec: dict, atoms: list[Atom], chains: list[str]) -> list[dict]:
     """``protein.modified`` entries with their atoms: residues of the chain with their own parameters."""
     out = []
     for entry in (spec.get("protein") or {}).get("modified") or []:
-        chain, _, resseq = str(entry.get("residue", "")).partition(":")
-        hits = [a for a in atoms if a.chain == chain and f"{a.resseq}{a.icode}" == resseq]
+        chain, resseq, icode = parse_residue_id(entry.get("residue", ""))
+        hits = [a for a in atoms if (a.chain, a.resseq, a.icode) == (chain, resseq, icode)]
         if not hits or chain not in chains:
             raise ValueError(f"protein.modified: no residue {entry.get('residue')!r} in protein.chains")
         if not _in_chain(hits, atoms):
@@ -591,6 +592,25 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def _copy_parameters(entry: dict, base: Path, output: Path, shared: dict) -> dict:
+    names = {}
+    for kind in ("prep", "frcmod"):
+        source = base / entry[kind]
+        if not source.is_file():
+            raise ValueError(f"{kind}: {source.name} was not found. Give an existing parameter file.")
+        key = kind, _sha(source)
+        if key not in shared:
+            name = f"supplied_{source.name}"
+            suffix = 2
+            while (output / name).exists():
+                name = f"supplied_{suffix}_{source.name}"
+                suffix += 1
+            shutil.copyfile(source, output / name)
+            shared[key] = name
+        names[kind] = shared[key]
+    return names
+
+
 def apply_protonation(protein: list[Atom], states: dict) -> list[dict]:
     """Rename protein residues to AMBER protonation-state names, e.g. ``{"A:345": "LYN"}``.
 
@@ -598,12 +618,13 @@ def apply_protonation(protein: list[Atom], states: dict) -> list[dict]:
     """
     out = []
     for key, new in states.items():
-        chain, _, resseq = str(key).partition(":")
-        if not resseq:
-            raise ValueError(f"protonation key must be CHAIN:RESSEQ, got {key!r}")
-        res = [a for a in protein if a.chain == chain and a.resseq == int(resseq)]
-        if not res:
-            raise ValueError(f"protonation: no protein residue {key}")
+        try:
+            chain, resseq, icode = parse_residue_id(key)
+        except ValueError as exc:
+            raise ValueError(f"protein.protonation: {exc}") from exc
+        res = [a for a in protein if (a.chain, a.resseq, a.icode) == (chain, resseq, icode)]
+        if len({a.resname for a in res}) != 1:
+            raise ValueError(f"protein.protonation: {key} must match one protein residue. Use CHAIN:RESSEQ.")
         old = res[0].resname
         new = str(new).upper()
         if new not in PROTONATION_STATES.get(old, set()):
@@ -626,44 +647,63 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     from .receptor.curator import _resolve_altlocs
     from .validation.structure_io import require_single_model
 
-    text = complex_path.read_text()
+    text = read_as_pdb_text(complex_path)
     require_single_model(text, str(complex_path))
     text, altlocs = _resolve_altlocs(text)
     atoms = read_pdb(complex_path, text=text)
     chains = [str(c) for c in spec.get("protein", {}).get("chains", [])]
     if not chains:
         raise ValueError("protein.chains is required")
-    protein = [a for a in atoms if a.record == "ATOM" and a.chain in chains
-               and not a.is_h]
-    if not protein:
-        raise ValueError(f"no protein atoms in chains {chains}")
     modified = _modified_residues(spec, atoms, chains)
-    if modified:
-        names = {(a.chain, a.resseq, a.icode, a.resname) for a in atoms if a.record == "ATOM"
-                 or any(a is b for m in modified for b in m["atoms"])}
-        keep_h = {id(a) for m in modified for a in m["atoms"]}
-        protein = [a for a in atoms if a.chain in chains and (a.chain, a.resseq, a.icode, a.resname) in names
-                   and (a.record == "ATOM" and not a.is_h or id(a) in keep_h)]
+    custom_atoms = {id(a) for m in modified for a in m["atoms"]}
+    residue_info = {a.resname: gemmi.find_tabulated_residue(a.resname) for a in atoms}
+    protein = [a for a in atoms if id(a) in custom_atoms or
+               (a.chain in chains and a.record == "ATOM" and not a.is_h
+                and (residue_info[a.resname].is_amino_acid() or a.resname in PROTONATION_STATES
+                     or a.resname in {"CYX", "ACE", "NME", "NHE"}))]
+    if not protein:
+        raise ValueError(f"no protein atoms in protein.chains {chains}. Select a protein chain.")
+    omit = spec.get("omit") or []
+    nucleic = [a for a in atoms if a.chain in chains and not a.is_h
+               and residue_info[a.resname].is_nucleic_acid()
+               and not any(_select([a], sel) for sel in omit)]
+    nucleic_types = {residue_info[a.resname].kind.name for a in nucleic}
+    forcefield = (spec.get("mdflow") or {}).get("forcefield") or {}
+    general = str(forcefield.get("general", ""))
+    if nucleic_types and not (len(nucleic_types) == 1 and general.startswith(next(iter(nucleic_types)) + ".")):
+        types = " and ".join(sorted(nucleic_types))
+        raise ValueError(f"protein.chains keeps {types} residues. Set mdflow.forcefield.general to a matching "
+                         "leaprc name (e.g. DNA.OL15 or RNA.OL3). For mixed DNA/RNA, prepare the topology "
+                         "with both force fields. Use omit for nucleic acids you intend to remove.")
     disulfides = _disulfides(text, protein)
     protonation = apply_protonation(protein, spec.get("protein", {}).get("protonation") or {})
-    used = {(a.chain, a.resseq, a.icode, a.resname) for a in protein}
+    keep_ids = {id(a) for a in protein + nucleic}
+    polymer = [a for a in atoms if id(a) in keep_ids]
+    used = {(a.chain, a.resseq, a.icode, a.resname) for a in polymer}
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "components").mkdir()
-    out_atoms: list[Atom] = list(protein)
-    blocks: list[list[Atom]] = [list(protein)]
+    out_atoms: list[Atom] = list(polymer)
+    blocks: list[list[Atom]] = [polymer]
     comps = []
     comp_mols: dict = {}
     by_resname: dict[str, dict] = {}
+    supplied: dict[tuple[str, str], str] = {}
     aliases: dict[str, str] = {}        # atoms renamed for the force field: selector -> selector
     for entry in spec.get("components") or []:
         sel = entry["from"]
+        if isinstance(sel, str):
+            try:
+                chain, number, icode = parse_residue_id(sel)
+            except ValueError as exc:
+                raise ValueError(f"components.from: {exc}") from exc
+            sel = {"chain": chain, "resseq": number, "icode": icode}
         res_atoms = [a for a in _select(atoms, sel) if a.record in ("ATOM", "HETATM")]
         if _in_chain(res_atoms, protein):
             raise ValueError(f"component selection {sel} is a residue of the protein chain; list it under "
                              "protein.modified with its prep and frcmod")
-        keys = {(a.chain, a.resseq, a.resname) for a in res_atoms}
+        keys = {(a.chain, a.resseq, a.icode, a.resname) for a in res_atoms}
         if len(keys) != 1:
-            raise ValueError(f"component selection {sel} matches {len(keys)} residues, need exactly 1")
+            raise ValueError(f"components.from {sel} matches {len(keys)} residues. Use CHAIN:RESSEQ for one residue.")
         whole = [a for a in atoms if (a.chain, a.resseq, a.icode, a.resname)
                  == (res_atoms[0].chain, res_atoms[0].resseq, res_atoms[0].icode, res_atoms[0].resname)]
         if len(whole) != len(res_atoms):
@@ -710,8 +750,16 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                "net_charge": charge, "n_atoms": len(c_atoms), "n_h_added": sum(a.is_h for a in c_atoms),
                "stereo": stereo, "stereo_ok": all(s["ok"] for s in stereo), "pdb": f"components/{comp_pdb.name}"}
         if same is not None:
-            if same["record"].get("parameters"):
-                rec["parameters"] = {**same["record"]["parameters"], "shared_with": same["record"]["pdb"]}
+            parameters = same["record"].get("parameters", {})
+            if entry.get("prep") and entry.get("frcmod") and not parameterize_components:
+                for kind in ("prep", "frcmod"):
+                    source = base / entry[kind]
+                    if (kind not in parameters or not source.is_file()
+                            or _sha(source) != _sha(out_dir / "components" / parameters[kind])):
+                        raise ValueError(f"components for {resname} need one shared {kind} file. "
+                                         "Give the same files on the first copy or rename one residue.")
+            if parameters:
+                rec["parameters"] = {**parameters, "shared_with": same["record"]["pdb"]}
         elif len(c_atoms) == 1:
             # monatomic ion or water: the residue and its parameters come with the mdflow force field
             rec["parameters"] = {"force_field_water" if water else "force_field_ion": True}
@@ -719,11 +767,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin,
                                              str(entry.get("charge_method", "abcg2")))
         elif entry.get("prep") and entry.get("frcmod"):
-            for key in ("prep", "frcmod"):
-                src = (base / entry[key]).resolve()
-                shutil.copyfile(src, out_dir / "components" / src.name)
-            rec["parameters"] = {"prep": Path(entry["prep"]).name, "frcmod": Path(entry["frcmod"]).name,
-                                 "supplied": True}
+            rec["parameters"] = {
+                **_copy_parameters(entry, base, out_dir / "components", supplied),
+                "supplied": True,
+            }
         if icode:
             rec["icode"] = icode
         by_resname.setdefault(resname, {"signature": signature, "place": place, "record": rec})
@@ -771,9 +818,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     cfg: dict = {"replicas": 1, "input": {"pdb": "complex_md.pdb"}}
     own = [c["parameters"] for c in comps if "prep" in (c.get("parameters") or {})]
     for m in modified:
-        for key in ("prep", "frcmod"):
-            shutil.copyfile((base / m[key]).resolve(), out_dir / "components" / Path(m[key]).name)
-        own.append({key: Path(m[key]).name for key in ("prep", "frcmod")})
+        own.append(_copy_parameters(m, base, out_dir / "components", supplied))
     preps = list(dict.fromkeys(f"components/{p['prep']}" for p in own))
     frcmods = list(dict.fromkeys(f"components/{p['frcmod']}" for p in own))
     if preps:
@@ -801,7 +846,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     manifest = {
         "schema_version": 1, "spec": str(spec_path.resolve()), "complex": str(complex_path),
         "complex_sha256": _sha(complex_path), "protein_chains": chains,
-        "protein_heavy_atoms": sum(not a.is_h for a in protein), "protonation": protonation,
+        "protein_heavy_atoms": sum(not a.is_h for a in protein),
+        "nucleic_acid_heavy_atoms": len(nucleic),
+        "other_heavy_atoms": sum(not a.is_h for a in out_atoms) - sum(not a.is_h for a in polymer),
+        "protonation": protonation,
         "modified_residues": [{"residue": m["residue"], "resname": m["resname"]} for m in modified],
         "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],
         "altloc_residues_resolved": altlocs, **inventory,

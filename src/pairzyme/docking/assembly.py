@@ -1166,8 +1166,17 @@ def _keep_names(seed: list[Component], other: list[Component]) -> None:
             comp.names = _names(comp.mol, given)
 
 
+def _mapped_smiles(comp: Component) -> str:
+    from rdkit import Chem
+
+    mol = _plain(comp.mol)
+    for number, row in comp.maps.items():
+        mol.GetAtomWithIdx(row).SetAtomMapNum(number)
+    return Chem.MolToSmiles(Chem.RemoveHs(mol))
+
+
 def _component_table(components: list[Component]) -> list[dict]:
-    return [{"residue": c.residue, "resname": c.resname, "smiles": c.smiles,
+    return [{"residue": c.residue, "resname": c.resname, "smiles": c.smiles, "mapped_smiles": _mapped_smiles(c),
              "source": c.label, "part_of_protein": c.linked,
              "atoms": [{"name": c.names[row], "map": m} for m, row in sorted(c.maps.items())]}
             for c in components]

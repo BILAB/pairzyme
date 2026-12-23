@@ -97,10 +97,12 @@ def test_multipass_acceptor_smarts_is_read():
 
 
 def test_curate_selects_chain_drops_residues_and_accepts_metal_links(tmp_path):
-    from pairzyme.receptor.curator import _is_metal_link, _select_pdb
+    from pairzyme.receptor.curator import _is_metal_link, _link_atoms, _select_pdb
     link_mg = "LINK         OD1 ASP A 141                MG    MG A 300     1555   1555  2.10  "
     link_cov = "LINK         SG  CYS A 152                S2  BME A 401     1555   1555  2.03  "
-    assert _is_metal_link(link_mg) and not _is_metal_link(link_cov)
+    atoms = {key: f"{element:>78s}" for link, elements in ((link_mg, ("O", "MG")), (link_cov, ("S", "S")))
+             for key, element in zip(_link_atoms(link), elements)}
+    assert _is_metal_link(link_mg, atoms) and not _is_metal_link(link_cov, atoms)
     src = tmp_path / "in.pdb"
     src.write_text("\n".join([
         link_mg, link_cov,

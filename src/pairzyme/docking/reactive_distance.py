@@ -21,20 +21,20 @@ def receptor_atom(pdb_path: Path, resname: str, atom_name: str, residue: str | i
     number. Several matches are an error that lists them: the first of two
     subunits is not the one that was meant more often than by chance.
     """
-    from ..validation.qmmm_oracle import parse_residue_id
+    from ..validation.qmmm_oracle import parse_residue_id, residue_id
 
     found = {}
     for ln in Path(pdb_path).read_text().splitlines():
         if not ln.startswith(("ATOM  ", "HETATM")) or ln[17:20].strip().upper() != resname.strip().upper() \
                 or ln[12:16].strip().upper() != atom_name.strip().upper():
             continue
-        place = f"{ln[21:22].strip()}:{ln[22:27].replace(' ', '')}"
+        place = residue_id(ln)
         if residue is not None:
             if ":" in str(residue):
                 chain, number, icode = parse_residue_id(str(residue))
                 if place != f"{chain}:{number}{icode}":
                     continue
-            elif ln[22:27].replace(" ", "") != str(residue):
+            elif place.split(":")[1] != str(residue):
                 continue
         found.setdefault(ln[17:27], (place, np.array([float(ln[k:k + 8]) for k in (30, 38, 46)])))
     if len(found) != 1:

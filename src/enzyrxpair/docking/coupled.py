@@ -1190,22 +1190,10 @@ def run_coupled(
 
 
 def _read_sdf_explicit_h(sdf_path: Path):
-    """Read one Mol from ``sdf_path`` and return it with explicit Hs.
+    """Read the one molecule of ``sdf_path`` and return it with explicit Hs.
 
-    Multi-fragment Mols (= multi-entity ligand merged via
-    ``docking/multi_entity.combine_entities_to_sdf``) are auto-reduced to
-    a single connected fragment.
-
-    Variant A v2 (2026-05-12): the **first fragment** in atom-index order
-    is kept as primary, which equals the yaml `states: R: [primary, ...]`
-    order because :func:`docking.multi_entity.combine_entities_to_sdf`
-    appends entities in yaml-listed order. This honors user intent (= the
-    first SDF in the yaml is the docking target). The previous "largest
-    fragment" heuristic silently swapped substrate for cofactor when the
-    cofactor was bigger (e.g. SAM 27 heavy > GPP 19 heavy for bezA), which
-    is the wrong physics — the docked ligand is the substrate, not the
-    cofactor (cofactor stays as receptor HETATM via byproducts or via
-    AF3-predicted receptor preservation with strip=False).
+    A state with several molecules is a list of SDF files and is built by
+    ``docking/assembly.py``; no molecule of an SDF is dropped here.
     """
     from rdkit import Chem
 
@@ -1213,18 +1201,9 @@ def _read_sdf_explicit_h(sdf_path: Path):
     if not len(suppl) or suppl[0] is None:
         raise ValueError(f"_read_sdf_explicit_h: cannot read {sdf_path}")
     mol = suppl[0]
-    # Multi-fragment auto-split: pick the FIRST connected component (= yaml order).
-    frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=False)
-    if len(frags) > 1:
-        first = frags[0]
-        log.info(
-            "_read_sdf_explicit_h(%s): multi-fragment input (%d fragments); "
-            "picked first (%d heavy atoms) per yaml entity order",
-            sdf_path.name,
-            len(frags),
-            first.GetNumHeavyAtoms(),
-        )
-        mol = first
+    if len(suppl) > 1 or len(Chem.GetMolFrags(mol)) > 1:
+        raise ValueError(f"{sdf_path} holds several molecules; write one SDF per molecule and list "
+                         "them under the state")
     # If the SDF lacks Hs, add them now (caller must guarantee 3D coords).
     n_h = sum(1 for a in mol.GetAtoms() if a.GetSymbol() == "H")
     if n_h == 0:

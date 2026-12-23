@@ -236,3 +236,16 @@ def test_receptor_pdb_to_pdbqt_no_strip_passes_through(tmp_path: Path, monkeypat
 
     receptor_prep.receptor_pdb_to_pdbqt(src, tmp_path / "rec.pdbqt", strip=False)
     assert captured["in_pdb"] == str(src)
+
+
+def test_empty_gnina_output_reports_the_message_of_gnina(tmp_path, monkeypatch):
+    """gnina exits 0 without writing a pose if Open Babel does not find its plugins."""
+    from enzyrxpair.docking import gnina
+
+    tool = tmp_path / "gnina"
+    tool.write_text('#!/bin/sh\nfor a; do case "$p" in -o) : > "$a";; esac; p="$a"; done\n'
+                    'echo "Unable to find OpenBabel plugins" >&2\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    with pytest.raises(RuntimeError, match="Unable to find OpenBabel plugins"):
+        gnina.run_gnina("r.pdbqt", "l.pdbqt", tmp_path / "out.pdbqt", center=(0, 0, 0), size=(10, 10, 10))

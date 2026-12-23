@@ -1,0 +1,26 @@
+# Atom Mapping
+
+`enzyrxpair map` assigns each reactant atom to a product atom and lists the bonds that break and form. Later stages use this map to place P on the R pose and to name the reactive atoms.
+
+```bash
+enzyrxpair map -r 'CCO>>CC=O' --mapper rxnmapper -o mapping.json
+```
+
+## Mappers (`--mapper`)
+
+| Mapper | Method |
+|---|---|
+| `rxnmapper` (default) | Transformer model (RXNMapper, Schwaller 2021). Needs the `mapping` extra. |
+| `slap` | Deterministic graph matching (SLAPMapper, Koda 2025). |
+| `mcs` | Deterministic. Compares the two sides of the reaction as a whole and takes the mapping that breaks and forms the fewest bonds between heavy atoms (maximum common edge subgraph, RDKit RascalMCES); ties are decided by the change in hydrogens, bond orders and charges. |
+| `auto` | Runs the three mappers in two modes, checks their consistency, and votes. When they disagree, every distinct mapping is reported with a warning. |
+
+Write a balanced reaction, with leaving groups and waters. `mcs` reports heavy atoms that have no partner.
+
+The fewest bonds do not always decide the mechanism: in an ester hydrolysis, the water oxygen can end in the acid or in the alcohol. `mcs` then lists the other mappings under `alternatives`, and its confidence is 1 divided by their number. Compare `bond_changes` with the known mechanism whichever mapper you use.
+
+## Output
+
+The JSON holds the mapped reaction, the mapped SMILES of each side (`R`, `P`), a confidence, and `bond_changes` (pairs of map numbers with their change). With `--analyzer atom-flow` (default), each atom is also classified as stationary, migrating, leaving, arriving or untracked. With `--mapper auto`, the JSON adds the ensemble status and the list of distinct mappings.
+
+Methods, primary references and default-value rationale: [`skills/enzy-rx-pair/references/methods_and_defaults.md`](../skills/enzy-rx-pair/references/methods_and_defaults.md).

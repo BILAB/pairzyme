@@ -379,7 +379,7 @@ def test_receptor_align_implemented(tmp_path: Path) -> None:
     receptor_align.apply_transform_to_pdb(mobile, r, t, transformed)
     assert transformed.exists()
     # Recovered coords should match anchor within float precision
-    moved = receptor_align._read_ca_xyz(transformed)
+    moved = receptor_align._chains(transformed)["A"][1]
     # PDB %8.3f format gives 1e-3 precision, so allow that
     for i, p in enumerate(moved):
         for j in range(3):

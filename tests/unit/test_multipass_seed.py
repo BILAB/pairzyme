@@ -437,3 +437,63 @@ def test_run_multipass_angle_filter_all_rejected_raises(tmp_path: Path, monkeypa
             1: (-9.0, (0.0, 3.0, 0.0)),
             2: (-8.0, (2.5, 2.5, 0.0)),
         }, nac_angle_min_deg=150.0)
+
+
+def test_multipass_substrate_side_angle(tmp_path: Path, monkeypatch) -> None:
+    """acceptor_leaving_index: angle CE···C–Cl with the vertex on the substrate (SN2 at the substrate)."""
+    from rdkit import Chem
+
+    from enzyrxpair.docking import coupled
+
+    with pytest.raises(ValueError, match="requires acceptor_smarts"):
+        MultipassSpec(enabled=True, acceptor_leaving_index=1)
+    assert resolve_multipass_yaml({"enabled": True, "acceptor_smarts": "[CX4]Cl",
+                                   "acceptor_leaving_index": 1}).acceptor_leaving_index == 1
+    lig = Chem.MolFromSmiles("ClCCCl")  # rows 0 Cl, 1 C, 2 C, 3 Cl
+
+    def pose(affinity, rows):
+        lines = ["MODEL 1", f"REMARK VINA RESULT: {affinity:.3f} 0.000 0.000"]
+        for i, (x, y, z) in enumerate(rows):
+            lines.append(f"HETATM{i + 1:5d}  C   UNL X   1    {x:8.3f}{y:8.3f}{z:8.3f}"
+                         f"  1.00  0.00     0.000 C ")
+        return "\n".join([*lines, "ENDMDL", ""])
+
+    far = (30.0, 30.0, 30.0)
+    poses = {1: pose(-9.0, [(3.0, 1.8, 0.0), (3.0, 0.0, 0.0), far, (31.0, 30.0, 30.0)]),  # 90°
+             2: pose(-6.0, [(4.8, 0.0, 0.0), (3.0, 0.0, 0.0), far, (31.0, 30.0, 30.0)])}  # 180°
+    monkeypatch.setattr(coupled, "_pdbqt_smiles_map", lambda block: (None, {}))
+    monkeypatch.setattr(coupled, "_pdbqt_coordinates_by_source",
+                        lambda source, ref, block: _pdbqt_heavy_xyz(block))
+    ligand_path = tmp_path / "lig.pdbqt"
+    ligand_path.write_text(poses[1])
+
+    def fake_gnina(receptor, ligand, out, *, seed, **kwargs):
+        Path(out).write_text(poses[seed])
+        return Path(out)
+
+    spec = MultipassSpec(enabled=True, n_seeds=2, nac_threshold_aa=5.0, return_top_k=3,
+                         acceptor_smarts="[CX4]Cl", acceptor_leaving_index=1,
+                         nac_angle_min_deg=150.0)
+    summary = run_multipass_seed_dock(
+        receptor_pdbqt=tmp_path / "fake.pdbqt", receptor_pdb=_sam_receptor(tmp_path),
+        ligand_pdbqt=ligand_path, ligand_mol=lig, out_pdbqt=tmp_path / "seed_dock.pdbqt",
+        spec=spec, pocket_center=(0.0, 0.0, 0.0), pocket_size=(20.0, 20.0, 20.0),
+        map_json_path=tmp_path / "unused.json", num_modes=1, exhaustiveness=1, cpu=1,
+        run_gnina_fn=fake_gnina,
+    )
+    assert summary["n_passed_distance"] == 2 and summary["n_passed"] == 1
+    (top,) = summary["top_k"]
+    assert top["seed"] == 2 and top["nac_angle_deg"] == pytest.approx(180.0, abs=0.1)
+    assert summary["spec"]["acceptor_leaving_index"] == 1
+
+    strict = MultipassSpec(enabled=True, n_seeds=2, nac_threshold_aa=5.0, return_top_k=3,
+                           acceptor_smarts="[CX4]Cl", acceptor_leaving_index=1,
+                           nac_angle_min_deg=181.0)
+    with pytest.raises(RuntimeError, match=r"acceptor-ligand\[1\]"):
+        run_multipass_seed_dock(
+            receptor_pdbqt=tmp_path / "fake.pdbqt", receptor_pdb=_sam_receptor(tmp_path),
+            ligand_pdbqt=ligand_path, ligand_mol=lig, out_pdbqt=tmp_path / "seed_dock2.pdbqt",
+            spec=strict, pocket_center=(0.0, 0.0, 0.0), pocket_size=(20.0, 20.0, 20.0),
+            map_json_path=tmp_path / "unused.json", num_modes=1, exhaustiveness=1, cpu=1,
+            run_gnina_fn=fake_gnina,
+        )

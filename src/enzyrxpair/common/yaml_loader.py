@@ -28,8 +28,9 @@ The yaml schema (see plan/boltz_backend_v4.md §1 and plan/coupled_dock_v3.md §
     pocket_json: <path>               # gnina box source
     pocket_center: [x, y, z]          # fallback when pocket_json absent
     pocket_size: [sx, sy, sz]
-    states:                           # per-state ligand SDF
-      <state>: <path>
+    states:                           # per-state ligand SDF, or a list with every molecule
+      <state>: <path>                 # list items: <path>, receptor:<chain>:<resseq>, or
+                                      # {sdf: <path>, residue: <chain>:<resseq>, resname: <name>}
     maps:                             # AAM map(s) between state pairs
       - sides: [<state_a>, <state_b>]
         path: <path>
@@ -85,7 +86,8 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset(
 
 class LoadedConfig(TypedDict, total=False):
     backend: str
-    inputs: RunInputs
+    case: str
+    inputs: RunInputs | None   # None when the YAML only builds from a prepared receptor
     cfg: dict
     yaml_path: Path
     raw: dict
@@ -108,13 +110,24 @@ def load_config(
     raw = yaml.safe_load(yaml_path.read_text()) or {}
     base = yaml_path.parent
 
+    coupled = _parse_coupled_block(raw, base)
+    case = str(raw.get("case", "")).strip()
+    prediction = ("backend", "protein_fasta", "ligand_entities", "state_composition", "seeds")
+    if coupled and any(coupled.get(k) for k in ("receptor", "receptors", "receptors_pool")) \
+            and not any(raw.get(k) for k in prediction):
+        # `build` from a prepared receptor: nothing is predicted
+        if not case:
+            raise ValueError("yaml `case:` must be non-empty")
+        _warn_unknown(raw, yaml_path)
+        return {"backend": "", "case": case, "inputs": None, "cfg": {}, "yaml_path": yaml_path,
+                "raw": raw, "coupled": coupled}
+
     backend = str(raw.get("backend", "")).strip()
     if backend not in ("af3", "boltz"):
         raise ValueError(
             f"yaml `backend:` must be one of af3|boltz, got {backend!r}"
         )
 
-    case = str(raw.get("case", "")).strip()
     protein_fasta = _resolve(raw.get("protein_fasta"), base)
     seeds = list(raw.get("seeds") or [])
     if not isinstance(seeds, list) or not all(isinstance(s, int) for s in seeds):
@@ -146,6 +159,20 @@ def load_config(
     )
     cfg = dict(raw.get(backend) or {})
 
+    _warn_unknown(raw, yaml_path)
+
+    return {
+        "backend": backend,
+        "case": case,
+        "inputs": inputs,
+        "cfg": cfg,
+        "yaml_path": yaml_path,
+        "raw": raw,
+        "coupled": coupled,
+    }
+
+
+def _warn_unknown(raw: dict, yaml_path: Path) -> None:
     unknown = sorted(set(raw) - _KNOWN_TOP_LEVEL_KEYS)
     if unknown:
         log.warning(
@@ -156,17 +183,6 @@ def load_config(
             unknown,
             sorted(_KNOWN_TOP_LEVEL_KEYS),
         )
-
-    coupled = _parse_coupled_block(raw, base)
-
-    return {
-        "backend": backend,
-        "inputs": inputs,
-        "cfg": cfg,
-        "yaml_path": yaml_path,
-        "raw": raw,
-        "coupled": coupled,
-    }
 
 
 def _parse_coupled_block(raw: dict, base: Path) -> dict | None:
@@ -227,15 +243,14 @@ def _parse_coupled_block(raw: dict, base: Path) -> dict | None:
     if pocket_size is not None:
         out["pocket_size"] = [float(v) for v in pocket_size]
     if states is not None:
-        # Multi-entity support (v3.1): a state's value can be a list of SDF
-        # paths (e.g. R: [dmapp.sdf, indole.sdf]) for multi-entity reactions.
-        # We resolve every path under the yaml's base dir but keep the list
-        # shape; the cli layer applies Chem.CombineMols before run_coupled.
+        # A list names every molecule of the state (docking/assembly.py).
+        from ..docking.assembly import parse_entry
+
         resolved_states: dict[str, object] = {}
         for s, p in states.items():
             key = str(s)
             if isinstance(p, list):
-                resolved_states[key] = [_resolve(item, base) for item in p]
+                resolved_states[key] = [parse_entry(item, base) for item in p]
             else:
                 resolved_states[key] = _resolve(p, base)
         out["states"] = resolved_states

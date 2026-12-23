@@ -9,6 +9,7 @@ two snapshots, restricted to heavy atoms of the substrate / cofactor block
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -93,6 +94,48 @@ def parse_pdb(path: Path | str) -> Structure:
             continue
         atoms.append(Atom(serial, name, resname, chain, resseq, element, x, y, z))
     return Structure(atoms=atoms)
+
+
+_RESIDUE_ID = re.compile(r"\s*([^:\s]?)\s*:\s*(-?\d+)([A-Za-z]?)\s*")
+
+
+def parse_residue_id(value: str) -> tuple[str, int, str]:
+    """``CHAIN:RESSEQ`` with an optional insertion code (``A:52A``); the chain may be blank (``:-7``)."""
+    m = _RESIDUE_ID.fullmatch(str(value))
+    if m is None:
+        raise ValueError(f"residue must be CHAIN:RESSEQ (with the insertion code, if any), got {value!r}")
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
+def residue_id(line: str) -> str:
+    """``CHAIN:RESSEQ`` plus insertion code of a PDB atom line."""
+    return f"{line[21:22].strip()}:{line[22:26].strip()}{line[26:27].strip()}"
+
+
+PEPTIDE_BOND_A = 1.7
+
+
+def chain_residues(lines: list[str]) -> set[str]:
+    """Columns 18-27 of the residues that a peptide bond joins to another residue.
+
+    Atom names do not tell: SAM, SAH and free amino acids also have N, CA and C.
+    ``lines`` are ATOM / HETATM records.
+    """
+    ends: dict[str, list[tuple[str, np.ndarray]]] = {"N": [], "C": []}
+    for line in lines:
+        name = line[12:16].strip()
+        if name in ends and line[16:17] in {" ", "A", ""}:
+            ends[name].append((line[17:27], np.array([float(line[i:i + 8]) for i in (30, 38, 46)])))
+    if not ends["N"] or not ends["C"]:
+        return set()
+    carbon = np.array([p for _, p in ends["C"]])
+    out = set()
+    for key, p in ends["N"]:
+        d = np.linalg.norm(carbon - p, axis=1)
+        for k in np.nonzero(d < PEPTIDE_BOND_A)[0]:
+            if ends["C"][k][0] != key:
+                out |= {key, ends["C"][k][0]}
+    return out
 
 
 def _guess_element(atom_name: str) -> str:

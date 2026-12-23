@@ -98,6 +98,8 @@ def merge_receptor_and_top_pose(
                 except ValueError:
                     continue
                 new_serial = old_serial + serial_offset
+                if new_serial > 99999 or ligand_resseq > 9999:
+                    raise ValueError("PDB serial/residue field overflow; renumber the receptor first")
                 padded = line.ljust(80).rstrip("\n").ljust(80)
                 rewritten = (
                     "HETATM"
@@ -111,14 +113,13 @@ def merge_receptor_and_top_pose(
                 )
                 ligand_hetatm.append(rewritten.rstrip() + "\n")
             elif line.startswith("CONECT"):
-                tokens = line.split()
-                try:
-                    shifted = [str(int(t) + serial_offset) for t in tokens[1:]]
-                except ValueError:
-                    continue
                 # PDB CONECT format: cols 1-6 "CONECT", then 5-wide fields
-                # for each atom serial. Keep up to 4 partners (PDB spec).
-                fields = "".join(f"{s:>5s}" for s in shifted[:5])
+                # (they touch from serial 10000 on, so never split on spaces).
+                shifted = [int(line[i:i + 5]) + serial_offset
+                           for i in range(6, len(line.rstrip()), 5) if line[i:i + 5].strip()]
+                if max(shifted, default=0) > 99999:
+                    raise ValueError("PDB atom serial overflow; renumber the receptor first")
+                fields = "".join(f"{s:5d}" for s in shifted[:5])
                 conect_lines.append(f"CONECT{fields}\n")
 
     with open(out_pdb, "w") as wf:

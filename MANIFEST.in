@@ -1,5 +1,9 @@
 include plugin.json
+include README.ja.md
+graft docs
+graft examples
 include .claude-plugin/plugin.json
 include .codex-plugin/plugin.json
 recursive-include skills *.md *.html *.yaml *.py
+global-exclude *.py[cod]
 recursive-include tests *.py

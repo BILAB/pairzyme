@@ -52,10 +52,10 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 | `predict` | AF3 / Boltz による構造予測：prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
 | `curate` | 既存の構造からの受容体とポケット（`af3 / apo / analogue / homologue / product`） | [receptor modes](docs/receptor_modes.md) |
 | `build` | build YAML からの R のドッキングと P の配置 | [docking](docs/docking.md) |
-| `validate` | 複合体 1 つの化学的・構造的な検査 | [validation and handoff](docs/validation_and_handoff.md) |
+| `validate` | 複合体 1 つの化学構造と配置の検査。残基は `CHAIN:RESSEQ` で指定 | [validation and handoff](docs/validation_and_handoff.md) |
 | `handoff` | mdflow の前に確認する、複合体 1 つの受け渡し用ファイル一式 | [validation and handoff](docs/validation_and_handoff.md) |
 | `add-ligand-conect` | PDB へのリガンドの CONECT レコードの書き込み | [validation and handoff](docs/validation_and_handoff.md) |
-| `preflight` | 依存関係と path の読み取り専用の検査 | [installation](docs/installation.md) |
+| `preflight` | 依存関係の確認。AF3 では設定した実行環境を使用 | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | 姿勢の集合と、診断用の R/P の組み合わせ | [pair diagnostics](docs/pair_diagnostics.md) |
 | `build-rp` / `project-curated` | 反応座標に沿った R → P の射影 | [pair diagnostics](docs/pair_diagnostics.md) |
 | `validate-oracle` | QM/MM の参照構造との反応中心の比較 | [pair diagnostics](docs/pair_diagnostics.md) |

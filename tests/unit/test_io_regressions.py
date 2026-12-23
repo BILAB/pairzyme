@@ -1,0 +1,381 @@
+"""Regression tests for structure I/O, prediction collection and MD handoff."""
+
+from pathlib import Path
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+
+from click.testing import CliRunner
+import gemmi
+import pytest
+import yaml
+from rdkit import Chem
+
+from pairzyme.backends.boltz import BoltzBackend
+from pairzyme.cli import cli
+from pairzyme.handoff import prepare_handoff
+from pairzyme.ligand_conect import add_ligand_conect
+from pairzyme.mdflow_input import build_mdflow_input
+from pairzyme.pose_select import receptor_atom
+from pairzyme.preflight import preflight
+from pairzyme.receptor.cofactor_state import build_cofactor_state, check_stereo
+from pairzyme.receptor.curator import curate_receptor
+from pairzyme.validation.structure_check import validate_component, validate_complex
+
+
+def atom(i, name, res, chain, number, x, el, *, y=0, icode=" ", charge="", het=True):
+    record = "HETATM" if het else "ATOM  "
+    field = f"{name:<4}" if len(el) == 2 else f" {name:<3}"
+    return (f"{record}{i:5d} {field} {res:>3} {chain}{number:4d}{icode}   "
+            f"{x:8.3f}{y:8.3f}{0:8.3f}  1.00  0.00          {el:>2}{charge}\n")
+
+
+def put(root, name, text):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def invoke(*args):
+    return CliRunner().invoke(cli, list(map(str, args)))
+
+
+def cif_from(pdb, destination):
+    gemmi.read_structure(str(pdb)).make_mmcif_document().write_file(str(destination))
+    return destination
+
+
+PROTEIN = atom(1, "CA", "ALA", "A", 1, 20, "C", het=False)
+WATER = atom(2, "O", "LIG", "X", 10, 0, "O")
+LINK_GLY = (
+    atom(2, "N", "GLY", "A", 20, 0, "N", het=False)
+    + atom(3, "CA", "GLY", "A", 20, 0, "C", y=1.4, het=False)
+    + atom(4, "C", "GLY", "A", 20, 1.4, "C", y=1.4, het=False)
+    + atom(5, "O", "GLY", "A", 20, 2, "O", y=2.4, het=False)
+)
+GLY_BONDS = "CONECT    2    3\nCONECT    3    4\nCONECT    4    5    5\n"
+ALDEHYDE = (atom(2, "C1", "LIG", "X", 1, 0, "C") + atom(3, "C2", "LIG", "X", 1, 1.49, "C")
+            + atom(4, "O1", "LIG", "X", 1, 2.10, "O", y=1.06))
+
+
+def spec(root, pdb, **overrides):
+    return put(root, "spec.yaml", yaml.safe_dump({
+        "complex": str(pdb), "protein": {"chains": ["A"]}, **overrides,
+    }))
+
+
+def test_cofactor_writes_target_charge_bonds_and_hydrogens(tmp_path):
+    formate = atom(2, "O1", "FMT", "X", 10, 0, "O") + atom(3, "C1", "FMT", "X", 10, 1.22, "C")
+    formate += atom(4, "O2", "FMT", "X", 10, 1.85, "O", y=1.14, charge="1-")
+    metal = atom(5, "ZN", "ZN", "M", 1, -2.2, "ZN")
+    link = "LINK         O1  FMT X  10                ZN    ZN M   1     1555   1555  2.20\n"
+    inp = put(tmp_path, "source.pdb", link + PROTEIN + formate + metal
+              + "CONECT    3    2    2    4    4\nCONECT    5    2\nEND\n")
+    table = put(tmp_path, "map.csv", "crystal_atom,target_index\nO1,0\nC1,1\nO2,2\n")
+    out = tmp_path / "out.pdb"
+    build_cofactor_state(inp, "X", 10, "FMT", "O=CO", out, "FMA", mapping_csv=table)
+    lines = out.read_text().splitlines()
+    residue = [line for line in lines if line.startswith("HETATM") and line[21] == "X"]
+    assert len(residue) == 5 and all(not line[78:80].strip() for line in residue)
+    assert "CONECT    5    2" in lines and any(line.startswith("LINK") and "FMA" in line for line in lines)
+    assert validate_complex(out, "O=CO", ligand_chain="X").overall_ok
+
+
+def test_check_stereo_reports_double_bond(tmp_path):
+    para = [
+        atom(1, "F1", "LIG", "X", 1, -.69, "F", y=1.15),
+        atom(2, "C1", "LIG", "X", 1, 0, "C"),
+        atom(3, "C2", "LIG", "X", 1, 1.32, "C"),
+        atom(4, "F2", "LIG", "X", 1, 2.01, "F", y=-1.15),
+    ]
+    pdb = put(tmp_path, "trans.pdb", "".join(para) + "END\n")
+    for smiles, status in (("F/C=C/F", "matches"), ("F/C=C\\F", "differs"), ("FC=CF", "not specified")):
+        result, = check_stereo(pdb, smiles, "LIG")
+        assert result["bonds"][0]["status"] == status
+        assert result["ok"] == (status != "differs")
+
+
+def test_curate_verifies_only_retained_ligand(tmp_path):
+    second = atom(3, "C", "LIG", "B", 10, 10, "C")
+    receptor = atom(1, "CA", "GLY", "B", 1, 20, "C", het=False)
+    pdb = put(tmp_path, "two.pdb", receptor + WATER + second + "END\n")
+    args = ("curate", "--pdb", pdb, "--mode", "product", "--ligand", "LIG")
+    fail = invoke(*args, "--chain", "B", "--verify-smiles", "O", "--out", tmp_path / "fail")
+    assert fail.exit_code == 1 and not json.loads(fail.stdout)["verify_atom_order"]["matched"]
+    ambiguous = invoke(*args, "--verify-smiles", "O", "--out", tmp_path / "ambiguous")
+    assert ambiguous.exit_code != 0 and "--ligand-residue" in ambiguous.output
+    good = invoke(*args, "--verify-smiles", "C", "--ligand-residue", "B:10", "--out", tmp_path / "good")
+    assert good.exit_code == 0 and json.loads(good.stdout)["verify_atom_order"]["n_atoms_pdb"] == 1
+
+
+def test_prediction_keeps_each_entity_copy(tmp_path):
+    fasta = put(tmp_path, "protein.fasta", ">p\nAGV\n")
+    sdf = tmp_path / "ligand.sdf"
+    with Chem.SDWriter(str(sdf)) as writer:
+        writer.write(Chem.MolFromSmiles("CCO"))
+    for backend in ("af3", "boltz"):
+        config = put(tmp_path, backend + ".yaml", yaml.safe_dump({
+            "case": "test", "backend": backend, "protein_fasta": str(fasta), "seeds": [1],
+            "ligand_entities": {"s": {"sdf": str(sdf)}, "mg": {"ccd": "MG"}},
+            "state_composition": {"R": ["s", "mg", "mg"], "P": ["s", "mg"]},
+        }))
+        out = tmp_path / backend
+        result = invoke("predict", "--config", config, "--steps", "prepare", "--out", out)
+        assert result.exit_code == 0, result.output
+        for state, count in (("R", 2), ("P", 1)):
+            job, = (out / "prepared").glob(f"*_{state}_seed1.*")
+            ligands = [entry["ligand"] for entry in yaml.safe_load(job.read_text())["sequences"]
+                       if "ligand" in entry]
+            assert sum(row.get("ccdCodes") == ["MG"] or row.get("ccd") == "MG" for row in ligands) == count
+            assert len({row["id"] for row in ligands}) == count + 1
+
+
+def test_boltz_confidence_matches_model_name(tmp_path):
+    pdb = put(tmp_path, "source.pdb", PROTEIN + WATER + "END\n")
+    source = tmp_path / "models"
+    source.mkdir()
+    for index, score in enumerate((.97, .51, None)):
+        cif_from(pdb, source / f"sample_model_{index}.cif")
+        if score is not None:
+            put(source, f"confidence_sample_model_{index}.json", json.dumps({"confidence_score": score}))
+    collected = BoltzBackend().collect(source, tmp_path / "out", {})
+    assert [json.loads((p / "pocket.json").read_text()).get("ranking_score") for p in collected] == [.97, .51, None]
+
+
+def pdbqt(root, file, x, el="C"):
+    return put(root, f"_multipass/{file}",
+               f"MODEL 1\nREMARK minimizedAffinity -5\nREMARK SMILES {el}\nREMARK SMILES IDX 1 1\n"
+               + atom(1, el, "LIG", "X", 1, x, el) + "ENDMDL\n")
+
+
+def test_select_pose_writes_the_ranked_file(tmp_path):
+    receptor = put(tmp_path, "rec.pdb", PROTEIN + "END\n")
+    first = pdbqt(tmp_path, "multipass_seed7.pdbqt", 23)
+    second = pdbqt(tmp_path, "multipass_seed7_repeat.pdbqt", 28)
+    args = ("select-pose", "--docked", tmp_path, "--receptor", receptor,
+            "--receptor-atom", "A:1:CA", "--ligand-smarts", "C")
+    out = tmp_path / "out"
+    result = invoke(*args, "--out", out)
+    assert result.exit_code == 0, result.output
+    chosen = json.loads((out / "selection.json").read_text())["chosen"]
+    output = next(line for line in (out / "complex.pdb").read_text().splitlines()
+                  if line.startswith("HETATM") and line[76:78].strip() == "C")
+    assert float(output[30:38]) == 23 and Path(chosen["file"]) == first
+    ambiguous = invoke(*args, "--pose", "7:1", "--out", tmp_path / "ambiguous")
+    assert ambiguous.exit_code != 0 and first.name in ambiguous.output and second.name in ambiguous.output
+    explicit = invoke(*args, "--pose", f"{second}:7:1", "--out", tmp_path / "explicit")
+    assert explicit.exit_code == 0 and second.name in (tmp_path / "explicit/selection.json").read_text()
+
+
+def test_handoff_matches_elements_and_neighbours_for_each_map(tmp_path):
+    pdb = put(tmp_path, "gly.pdb", LINK_GLY + GLY_BONDS + "END\n")
+    component = {"residue": "A:20", "resname": "GLY", "part_of_protein": True,
+                 "smiles": "[NH2:1][CH2:2][CH:3]=[O:4]"}
+    for name, maps, status in (("right", (1, 2, 3, 4), "candidate_for_review"),
+                               ("elements", (4, 2, 3, 1), "rejected"),
+                               ("neighbours", (1, 3, 2, 4), "rejected")):
+        component["atoms"] = [{"name": n, "map": m} for n, m in zip(("N", "CA", "C", "O"), maps)]
+        result = prepare_handoff(pdb, None, tmp_path / name, components=[component])
+        assert result["status"] == status
+
+
+def test_curate_to_mdflow_preserves_hybrid36_residue_numbers(tmp_path):
+    path = put(tmp_path, "seed.pdb", PROTEIN + atom(2, "CA", "HIS", "A", 2, 0, "C", icode="B", het=False)
+               + atom(3, "CA", "HIS", "A", -7, 5, "C", het=False) + "END\n")
+    structure = gemmi.read_structure(str(path))
+    residues = list(structure[0][0])
+    for residue in residues:
+        if residue.seqid.num > 0:
+            residue.seqid = gemmi.SeqId(9999 + residue.seqid.num, residue.seqid.icode)
+    cif = tmp_path / "large.cif"
+    structure.make_mmcif_document().write_file(str(cif))
+    curated = curate_receptor(cif, tmp_path / "curated", source_mode="apo")
+    out = tmp_path / "md"
+    build_mdflow_input(spec(tmp_path, curated.receptor_pdb), out)
+    written = gemmi.read_structure(str(out / "complex_md.pdb"))
+    assert {str(res.seqid) for res in written[0][0]} == {"10000", "10001B", "-7"}
+
+
+def test_protonation_selects_exact_insertion_code(tmp_path):
+    pdb = put(tmp_path, "his.pdb", atom(1, "CA", "HIS", "A", 7, 0, "C", het=False)
+              + atom(2, "CA", "HIS", "A", 7, 4, "C", icode="A", het=False) + "END\n")
+    config = spec(tmp_path, pdb, protein={"chains": ["A"], "protonation": {"A:7": "HIE", "A:7A": "HIP"}})
+    build_mdflow_input(config, tmp_path / "out")
+    assert [(ln[17:20], ln[22:27]) for ln in (tmp_path / "out/complex_md.pdb").read_text().splitlines()
+            if ln.startswith("ATOM")] == [("HIE", "   7 "), ("HIP", "   7A")]
+
+
+def test_supplied_parameter_files_keep_distinct_content(tmp_path):
+    second = (atom(5, "C1", "SUB", "Y", 1, 8, "C") + atom(6, "C2", "SUB", "Y", 1, 9.49, "C")
+              + atom(7, "O1", "SUB", "Y", 1, 10.10, "O", y=1.06))
+    pdb = put(tmp_path, "input.pdb", PROTEIN + ALDEHYDE + second + "END\n")
+    for chain, prep in (("X", "first"), ("Y", "second")):
+        put(tmp_path, f"{chain}/params.prepi", prep)
+        put(tmp_path, f"{chain}/params.frcmod", "same")
+    entries = [{"from": {"chain": c}, "smiles": "CC=O", "prep": f"{c}/params.prepi",
+                "frcmod": f"{c}/params.frcmod"} for c in ("X", "Y")]
+    out = tmp_path / "md"
+    build_mdflow_input(spec(tmp_path, pdb, components=entries), out)
+    ff = yaml.safe_load((out / "system.yaml").read_text())["forcefield"]
+    assert [(out / name).read_text() for name in ff["custom_prep"]] == ["first", "second"]
+    assert [(out / name).read_text() for name in ff["custom_frcmod"]] == ["same"]
+
+
+def test_curation_uses_link_atom_elements_in_pdb_and_cif(tmp_path):
+    asp = atom(1, "OD1", "ASP", "A", 141, 0, "O", het=False)
+    heme = atom(2, "FE", "HEM", "A", 300, 2.1, "FE")
+    link = f"LINK        {asp[12:27]}{'':15}{heme[12:27]}     1555   1555  2.10\n"
+    pdb = put(tmp_path, "heme.pdb", link + asp + heme + "END\n")
+    cif = cif_from(pdb, tmp_path / "heme.cif")
+    for source in (pdb, cif):
+        out = curate_receptor(source, tmp_path / source.suffix[1:], source_mode="apo", keep_static=["HEM"])
+        assert sum(ln.startswith("LINK") for ln in out.receptor_pdb.read_text().splitlines()) == 1
+
+
+def test_mdflow_accepts_manganese_and_halide_by_element_and_charge(tmp_path):
+    pdb = put(tmp_path, "ions.pdb", PROTEIN + atom(2, "MN", "MNY", "M", 10, 0, "MN")
+              + atom(3, "BR", "BRX", "M", 11, 8, "BR") + "END\n")
+    ions = [{"from": {"chain": "M", "resseq": n}, "smiles": s} for n, s in ((10, "[Mn+2]"), (11, "[Br-]"))]
+    result = build_mdflow_input(spec(tmp_path, pdb, components=ions), tmp_path / "out")
+    assert [row["net_charge"] for row in result["components"]] == [2, -1]
+
+
+def test_cofactor_commands_accept_insertion_code_selector(tmp_path):
+    pdb = put(tmp_path, "waters.pdb", PROTEIN + WATER + atom(3, "O", "LIG", "X", 10, 5, "O", icode="A")
+              + "END\n")
+    args = ("--pdb", pdb, "--resname", "LIG", "--smiles", "O")
+    check = invoke("check-stereo", *args, "--resseq", "X:10A")
+    assert check.exit_code == 0 and json.loads(check.stdout)[0]["residue"] == "LIG X:10A"
+    assert invoke("check-stereo", *args, "--chain", "X", "--resseq", "10").exit_code != 0
+    out = tmp_path / "state.pdb"
+    result = invoke("cofactor-state", *args, "--resseq", "X:10A", "--out-resname", "HOH", "--out", out)
+    assert result.exit_code == 0 and "HOH X  10A" in out.read_text() and WATER in out.read_text()
+
+
+def test_select_pose_accepts_atom_on_insertion_code():
+    lines = [atom(1, "OD2", "ASP", "A", -7, 0, "O", het=False),
+             atom(2, "OD2", "ASP", "A", -7, 5, "O", icode="A", het=False)]
+    assert list(receptor_atom(lines, "A:-7A:OD2")) == [5, 0, 0]
+
+
+def test_metal_donor_clearance_matches_validate(tmp_path):
+    receptor = put(tmp_path, "receptor.pdb", PROTEIN + atom(2, "MG", "MG", "M", 1, 0, "MG") + "END\n")
+    for x, exit_code in ((1.90, 0), (1.60, 1)):
+        pdbqt(tmp_path, "multipass_seed7.pdbqt", x, "O")
+        out = tmp_path / str(x)
+        result = invoke("select-pose", "--receptor", receptor, "--docked", tmp_path, "--receptor-atom", "MG:MG",
+                        "--ligand-smarts", "O", "--out", out)
+        assert result.exit_code == exit_code, result.output
+        complex_pdb = put(tmp_path, "combined.pdb", receptor.read_text().removesuffix("END\n")
+                          + atom(3, "O", "LIG", "X", 1, x, "O") + "END\n")
+        assert validate_complex(complex_pdb, "O").overall_ok == (exit_code == 0)
+
+
+def test_linked_validation_uses_peptide_bond_not_residue_number(tmp_path):
+    flank = atom(6, "N", "GLY", "A", 40, 2.7, "N", y=1.4, het=False)
+    pdb = put(tmp_path, "gap.pdb", LINK_GLY + flank + GLY_BONDS + "END\n")
+    assert validate_component(pdb, "NCC=O", "A:20", linked=True)["ok"]
+    impostor = atom(6, "O", "GLY", "A", 21, 2.7, "O", y=1.4, het=False)
+    pdb = put(tmp_path, "number_only.pdb", LINK_GLY + impostor + GLY_BONDS + "END\n")
+    assert "clash" in validate_component(pdb, "NCC=O", "A:20", linked=True)["failed"]
+
+
+def test_predict_collect_counts_failures_and_preserves_scores(tmp_path):
+    bad = put(tmp_path, "apo.pdb", PROTEIN + "END\n")
+    out = tmp_path / "only_bad"
+    bad_result = invoke("predict", "--steps", "collect", "--out", out, bad)
+    assert bad_result.exit_code == 1 and "0 of 1" in bad_result.output
+    pdb = put(tmp_path, "holo.pdb", PROTEIN + WATER + "END\n")
+    job = tmp_path / "job"
+    model_dir = job / "seed-1_sample-0"
+    model_dir.mkdir(parents=True)
+    cif_from(pdb, model_dir / "job_model.cif")
+    put(job, "ranking_scores.csv", "seed,sample,ranking_score\n1,0,0.87\n")
+    cif_from(pdb, job / "job_model.cif")
+    put(job, "job_summary_confidences.json", '{"ranking_score": 0.91}')
+    out = tmp_path / "mixed"
+    result = invoke("predict", "--steps", "collect", "--backend", "af3", "--out", out, job, bad)
+    assert result.exit_code == 0 and "2 of 3" in result.output
+    scores = {p.parent.name: json.loads(p.read_text())["ranking_score"]
+              for p in (out / "receptors").glob("*/pocket.json")}
+    assert scores == {"job_model": .91, "seed-1_sample-0_job_model": .87}
+
+
+def test_preflight_resolves_python_after_runner_environment(tmp_path):
+    put(tmp_path, "app/run_alphafold.py", "")
+    put(tmp_path, "app/models/weights", "fixture")
+    put(tmp_path, "db/database", "fixture")
+    for exe in ("jackhmmer", "nhmmer", "hmmalign", "hmmsearch", "hmmbuild"):
+        put(tmp_path, f"hmmer/{exe}", "#!/bin/sh\nexit 0\n").chmod(0o755)
+    executable = put(tmp_path, "bin/af3_test_python", "#!/bin/sh\nexit 7\n")
+    executable.chmod(0o755)
+    config = put(tmp_path, "af3.yaml", yaml.safe_dump({
+        "af3_dir": "app", "db_dir": "db", "hmmer_bindir": "hmmer", "python": executable.name,
+        "preflight": f'cd "{tmp_path}"\nexport PATH="{executable.parent}:$PATH"',
+    }))
+    checks = preflight("af3", config)
+    assert checks["ok"] and next(c["path"] for c in checks["checks"] if c["name"] == "af3_python") == str(executable)
+
+
+def test_distance_bonds_always_writes_single_bonds(tmp_path):
+    path = put(tmp_path, "aldehyde.pdb", ALDEHYDE + "END\n")
+    for use_distances, orders in ((True, [1, 1]), (False, [1, 2])):
+        out = tmp_path / "ligand.pdb"
+        add_ligand_conect(path, out, ["LIG:CC=O"], distance_bonds=use_distances)
+        mol = Chem.MolFromPDBFile(str(out), sanitize=False, proximityBonding=False)
+        assert sorted(b.GetBondTypeAsDouble() for b in mol.GetBonds()) == orders
+
+
+def test_sdist_contains_local_documentation_targets(tmp_path):
+    origin = Path.cwd()
+    copy = tmp_path / "tree"
+    shutil.copytree(origin, copy, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.egg-info", "dist", "build"))
+    subprocess.run([sys.executable, "-c",
+                    "from setuptools.build_meta import build_sdist; build_sdist('dist')"],
+                   cwd=copy, capture_output=True, check=True, timeout=4)
+    archive, = (copy / "dist").glob("*.tar.gz")
+    with tarfile.open(archive) as tf:
+        files = {name.split("/", 1)[1] for name in tf.getnames() if "/" in name}
+    expected = {"README.md", "README.ja.md", "docs/figures/pairzyme-overview.svg"}
+    for path in [*origin.glob("README*.md"), *origin.glob("docs/**/*.md"), *origin.glob("skills/**/*.md")]:
+        expected.add(str(path.relative_to(origin)))
+        text = path.read_text()
+        links = re.findall(r"\]\(([^)\s]+)\)", text) + re.findall(r'(?:src|href)="([^"]+)"', text)
+        for markdown_link in links:
+            link = markdown_link.split("#")[0]
+            if link and "://" not in link:
+                target = (path.parent / link).resolve()
+                if target.is_file() and target.is_relative_to(origin):
+                    expected.add(str(target.relative_to(origin)))
+    assert not expected - files, sorted(expected - files)
+
+
+def test_mdflow_counts_nucleic_acid_separately_and_requires_force_field(tmp_path):
+    dna = atom(2, "P", "DA", "D", 5, 3, "P", het=False)
+    pdb = put(tmp_path, "enzyme.pdb", PROTEIN + dna + "END\n")
+    options = {"protein": {"chains": ["A", "D"]}}
+    with pytest.raises(ValueError, match="mdflow.forcefield.general"):
+        build_mdflow_input(spec(tmp_path, pdb, **options), tmp_path / "missing")
+    cfg = spec(tmp_path, pdb, **options, mdflow={"forcefield": {"general": "DNA.OL15"}})
+    out = tmp_path / "out"
+    result = build_mdflow_input(cfg, out)
+    assert (result["protein_heavy_atoms"], result["nucleic_acid_heavy_atoms"], result["other_heavy_atoms"]) == (1, 1, 0)
+    assert yaml.safe_load((out / "system.yaml").read_text())["forcefield"]["general"] == "DNA.OL15"
+
+
+def test_validate_cofactor_accepts_chain_number_and_insertion_code(tmp_path):
+    pdb = put(tmp_path, "complex.pdb", PROTEIN + WATER
+              + atom(3, "O", "COF", "A", 7, 3, "O")
+              + atom(4, "O", "COF", "A", 7, 7, "O", icode="A") + "END\n")
+    args = ("validate", "--complex-pdb", pdb, "--smiles", "O", "--cofactor-resname", "COF",
+            "--cofactor-atom-name", "O")
+    for selector, distance in (("A:7A", 7), ("A:7", 3)):
+        result = invoke(*args, "--cofactor-resseq", selector)
+        assert result.exit_code == 0, result.output
+        check = next(c for c in json.loads(result.stdout)["checks"] if c["name"] == "nac_distance")
+        assert check["details"]["closest_3_aa"] == [distance]
+    assert invoke(*args, "--cofactor-resseq", "7").exit_code == 1

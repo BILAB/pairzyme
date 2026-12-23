@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from .structure_io import decode_resseq, pdb_element, read_as_pdb_text
 
 STANDARD_AMINO_ACIDS = frozenset({
     "ALA", "ARG", "ASN", "ASP", "CYS",
@@ -46,6 +47,7 @@ class Atom:
     x: float
     y: float
     z: float
+    icode: str = ""
 
     @property
     def coord(self) -> np.ndarray:
@@ -53,7 +55,7 @@ class Atom:
 
     @property
     def is_heavy(self) -> bool:
-        return self.element.strip().upper() != "H"
+        return self.element.strip().upper() not in {"H", "D"}
 
 
 @dataclass
@@ -66,33 +68,32 @@ class Structure:
         return np.array([self.atoms[i].coord for i in indices], dtype=np.float64)
 
 
-def parse_pdb(path: Path | str) -> Structure:
+def parse_pdb(path: Path | str, *, text: str | None = None) -> Structure:
     """Parse ATOM / HETATM records from a PDB or CIF file.
 
     For CIF inputs the file is converted to PDB text via gemmi before
     parsing (see `validation.structure_io.read_as_pdb_text`). The output
     Structure carries no HETATM/ATOM distinction.
     """
-    from .structure_io import read_as_pdb_text
-
     atoms: list[Atom] = []
-    text = read_as_pdb_text(path)
+    if text is None:
+        text = read_as_pdb_text(path)
     for line in text.splitlines():
         if not (line.startswith("ATOM") or line.startswith("HETATM")):
             continue
+        resseq = decode_resseq(line[22:26])
         try:
             serial = int(line[6:11])
             name = line[12:16].strip()
             resname = line[17:20].strip()
             chain = line[21:22].strip()
-            resseq = int(line[22:26])
             x = float(line[30:38])
             y = float(line[38:46])
             z = float(line[46:54])
-            element = line[76:78].strip() or _guess_element(name)
+            element = pdb_element(line)
         except ValueError:
             continue
-        atoms.append(Atom(serial, name, resname, chain, resseq, element, x, y, z))
+        atoms.append(Atom(serial, name, resname, chain, resseq, element, x, y, z, line[26:27].strip()))
     return Structure(atoms=atoms)
 
 
@@ -109,7 +110,7 @@ def parse_residue_id(value: str) -> tuple[str, int, str]:
 
 def residue_id(line: str) -> str:
     """``CHAIN:RESSEQ`` plus insertion code of a PDB atom line."""
-    return f"{line[21:22].strip()}:{line[22:26].strip()}{line[26:27].strip()}"
+    return f"{line[21:22].strip()}:{decode_resseq(line[22:26])}{line[26:27].strip()}"
 
 
 PEPTIDE_BOND_A = 1.7

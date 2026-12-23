@@ -52,10 +52,10 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 | `predict` | AF3 / Boltz structure prediction: prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
 | `curate` | Receptor and pocket from an existing structure (`af3 / apo / analogue / homologue / product`) | [receptor modes](docs/receptor_modes.md) |
 | `build` | R docking and P placement from a build YAML | [docking](docs/docking.md) |
-| `validate` | Chemical and structural checks of one complex | [validation and handoff](docs/validation_and_handoff.md) |
+| `validate` | Chemical and structural checks of one complex, with residue selection by `CHAIN:RESSEQ` | [validation and handoff](docs/validation_and_handoff.md) |
 | `handoff` | Review package of one complex before mdflow | [validation and handoff](docs/validation_and_handoff.md) |
 | `add-ligand-conect` | Ligand CONECT records written into a PDB | [validation and handoff](docs/validation_and_handoff.md) |
-| `preflight` | Read-only dependency and path checks | [installation](docs/installation.md) |
+| `preflight` | Dependency checks, including the configured AF3 environment | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | Pose pool and diagnostic R/P pairing | [pair diagnostics](docs/pair_diagnostics.md) |
 | `build-rp` / `project-curated` | R → P projection onto a reaction coordinate | [pair diagnostics](docs/pair_diagnostics.md) |
 | `validate-oracle` | Reaction-centre comparison with a QM/MM reference | [pair diagnostics](docs/pair_diagnostics.md) |

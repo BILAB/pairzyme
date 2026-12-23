@@ -33,6 +33,6 @@ pairzyme preflight --mode docking                     # + Meeko, gnina, obabel
 pairzyme preflight --mode af3 --run-config af3.yaml   # + AF3 runner, models, databases, HMMER binaries
 ```
 
-It prints a JSON report and exits with code 1 when any check fails. The checks cover dependencies and paths only; AF3 GPU use, weights, database completeness and docking quality are not tested.
+In AF3 mode, it runs the `preflight` commands from the run config before checking the runner's Python and paths. It prints a JSON report and exits with code 1 when any check fails. The checks cover dependencies and paths only; AF3 GPU use, weights, database completeness and docking quality are not tested.
 
 See the `pairzyme` skill ([`skills/pairzyme/SKILL.md`](../skills/pairzyme/SKILL.md)) for prerequisites and limits.

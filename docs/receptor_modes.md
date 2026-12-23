@@ -26,4 +26,4 @@ pairzyme curate \
     --out receptors/my_complex/
 ```
 
-`--verify-smiles` runs an RDKit substructure match of the in-PDB ligand against the canonical SMILES. The JSON output then adds a `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` block.
+`--verify-smiles` compares the heavy atoms of the retained product ligand with the reference SMILES. If multiple copies remain, choose one with `--ligand-residue CHAIN:RESSEQ`. A mismatch gives exit code 1. The JSON output then adds a `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` block.

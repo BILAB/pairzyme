@@ -82,3 +82,44 @@ def write_as_pdb(path: Path | str, out_path: Path | str) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(read_as_pdb_text(path))
     return out_path
+
+
+def decode_resseq(field: str) -> int:
+    """Read a four-column decimal or hybrid-36 PDB residue number."""
+    if len(field) == 4 and field[0].isalpha():
+        if field.isascii() and field.isalnum() and (field.isupper() or field.islower()):
+            offset = 10000 if field.isupper() else 10000 + 26 * 36**3
+            return int(field, 36) - 10 * 36**3 + offset
+    else:
+        try:
+            return int(field)
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid PDB residue number {field!r}. Use decimal or hybrid-36 numbering.")
+
+
+def encode_resseq(number: int) -> str:
+    """Write a four-column PDB residue number, using hybrid-36 above 9999."""
+    if -999 <= number <= 9999:
+        return f"{number:4d}"
+    if 10000 <= number < 10000 + 52 * 36**3:
+        block, value = divmod(number - 10000, 26 * 36**3)
+        digits = "0123456789" + ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" if block == 0 else "abcdefghijklmnopqrstuvwxyz")
+        value += 10 * 36**3
+        return "".join(digits[value // 36**i % 36] for i in (3, 2, 1, 0))
+    raise ValueError(f"Residue number {number} cannot be written in PDB. Renumber the structure.")
+
+
+def pdb_element(line: str) -> str:
+    """Read the element, using PDB atom name alignment when the field is empty."""
+    import gemmi
+
+    element = line[76:78].strip()
+    if element:
+        return element.upper()
+    name = line[12:16]
+    if name[:1].isalpha() and name[1:2].isalpha():
+        element = gemmi.Element(name[:2])
+        if element.atomic_number:
+            return element.name.upper()
+    return name.strip().lstrip("0123456789")[:1].upper()

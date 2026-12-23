@@ -510,14 +510,16 @@ def test_part_of_a_residue_cannot_be_a_component(tmp_path):
 
 def test_insertion_codes_reach_mdflow(tmp_path):
     """Residues 7 and 7A are two molecules, and both keep their names."""
-    waters = [{"from": {"chain": "Q", "resseq": 7}, "smiles": "O"},
-              {"from": {"chain": "Q", "resseq": 7, "icode": "A"}, "smiles": "O"}]
+    waters = [{"from": "Q:7", "smiles": "O"}, {"from": "Q:7A", "smiles": "O"}]
     text = PROTEIN + atom(2, "O", "HOH", "Q", 7, (0, 0, 0), "O") + atom(3, "O", "HOH", "Q", 7, (5, 0, 0), "O", icode="A")
     assert _md(tmp_path, text + "END\n", waters)["status"] == "ready_for_mdflow_prepare"
     lines = [ln for ln in (tmp_path / "md/complex_md.pdb").read_text().splitlines() if ln[17:20] == "WAT"]
     assert [(ln[21:27], float(ln[30:38])) for ln in lines] == [("Q   7 ", 0.0), ("Q   7A", 5.0)]
     only = PROTEIN + atom(3, "O", "HOH", "Q", 7, (5, 0, 0), "O", icode="A") + "END\n"
-    _md(tmp_path, only, waters[:1], out="md2")          # the number alone is enough if there is no other
+    plain = [{"from": {"chain": "Q", "resseq": 7}, "smiles": "O"}]
+    _md(tmp_path, only, plain, out="md2")
+    with pytest.raises(ValueError, match="matches 2 residues"):
+        _md(tmp_path, text + "END\n", plain, out="ambiguous")
     assert "WAT Q   7A" in (tmp_path / "md2/complex_md.pdb").read_text()
 
 

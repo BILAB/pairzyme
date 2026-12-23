@@ -22,10 +22,10 @@ Top-level commands are flat; run `pairzyme --help` for the installed list.
 | `curate` | Source-mode-aware receptor curation + optional atom-order verify | `pairzyme curate --pdb COMPLEX.pdb --mode af3 --out OUT/` | `OUT/{receptor.pdb, stripped.pdb, pocket.json, receptor_meta.json}` |
 | `curate` (selection) | Keep one chain, add or drop residues | add `--chain A --keep-resname NAP --drop-resname BME` | Disulfides are kept and metal coordination is accepted; other bonds between residues stop curation. Removed residues and resolved alternate locations are listed in `pocket.json` |
 | `curate` (+ verify) | Curate + RDKit substruct match against canonical SMILES | add `--verify-smiles 'CCO...'` (and `--ligand RES` if not auto-detected) | JSON output also carries `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` |
-| `validate` | Structural check against explicit ligand chemistry and 3D stereo | `pairzyme validate --complex-pdb C.pdb --smiles 'CCO' --ligand-chain X --cofactor-resname SAM --cofactor-atom-name CE` (a protein partner: add `--cofactor-resseq 124`) | JSON checks + atom_mapping table; exit 1 on any defect; cofactor distances are informational |
+| `validate` | Structural check against explicit ligand chemistry and 3D stereo | `pairzyme validate --complex-pdb C.pdb --smiles 'CCO' --ligand-chain X --cofactor-resname SAM --cofactor-atom-name CE` (a protein partner: add `--cofactor-resseq A:124`) | JSON checks + atom_mapping table; exit 1 on any defect; cofactor distances are informational |
 | `run` | Map, then build/validate only with `--build-yaml` | `pairzyme run -r 'CCO>>CC=O' --protein-fasta P.fa --build-yaml build.yaml --out out/` | `out/{map/mapping.json, build/, validate/, SESSION_LOG.md, REPORT.md}` |
-| `cofactor-state` | Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM); MCS or `--map crystal_atom,target_index` CSV, matched atoms keep crystal coordinates, missing atoms placed with SMILES stereo | `pairzyme cofactor-state --pdb in.pdb --chain A --resseq 402 --resname SAH --smiles 'C[S@@+](CC[C@H](N)C(=O)O)C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O' --out-resname SAM --new-atom-names CE --out sam.pdb` | PDB with the residue renamed; JSON with mapping, added atoms and their closest protein atom (not moved), stereo check; exit 1 on stereo mismatch |
-| `check-stereo` | CIP label (rdCIPLabeler) of every SMILES stereocentre vs the 3D residue | `pairzyme check-stereo --pdb receptor.pdb --resname SAM --smiles '<SAM SMILES>'` | JSON per residue and centre; exit 1 on any mismatch or unassigned centre |
+| `cofactor-state` | Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM); MCS or `--map crystal_atom,target_index` CSV, matched atoms keep crystal coordinates, missing atoms placed with SMILES stereo | `pairzyme cofactor-state --pdb in.pdb --resseq A:402 --resname SAH --smiles 'C[S@@+](CC[C@H](N)C(=O)O)C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O' --out-resname SAM --new-atom-names CE --out sam.pdb` | PDB with target charges, bond orders and hydrogens; JSON with mapping, added atoms and their closest protein atom (not moved), stereo check; exit 1 on stereo mismatch |
+| `check-stereo` | 3D stereocentres and double bonds compared with the SMILES | `pairzyme check-stereo --pdb receptor.pdb --resname SAM --smiles '<SAM SMILES>'` | JSON with matches, differences and unspecified stereo. Exit 1 if specified stereo differs or cannot be assigned |
 
 ## Common flag conventions
 
@@ -42,7 +42,7 @@ Top-level commands are flat; run `pairzyme --help` for the installed list.
 | `--mode` | `curate`: `af3` / `apo` / `analogue` / `homologue` / `product` |
 | `--ligand` | 3-letter ligand resname; auto-detected when omitted (largest non-protein, non-water, non-static residue) |
 | `--pocket-center 'x,y,z'` | apo-mode pocket centre in Å; ignored otherwise |
-| `--verify-smiles 'SMILES'` | `curate` only: substruct-match the in-PDB ligand against this canonical SMILES; append `verify_atom_order` block |
+| `--verify-smiles 'SMILES'` | `curate` only: match the retained product ligand to this SMILES; append `verify_atom_order` block |
 | `--reactive-dock` | `build` / `run`: `gauss` / `multiseed` (default) / `tether`. `tether` honors `coupled.bridge_dock.{R,P}` sub-blocks for R/P pair |
 | `--gauss-strength` | Gaussian well depth (kcal/mol), `gauss` only. Default 0.5, sign forced negative |
 | `--relax / --no-relax` | Post-dock UFF clash relax; default OFF (k=50000 NEB hardcoded in OBabel is destructive on bezA) |

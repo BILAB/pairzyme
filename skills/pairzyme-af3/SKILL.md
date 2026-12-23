@@ -155,10 +155,10 @@ write_launcher("run_af3.sh", cfg)
 | `predict --steps prepare` rejects FASTA | invalid amino-acid characters, gaps or stop symbols; supply an ungapped sequence |
 | `predict --steps run` raises "missing required field" | YAML run-config lacks `af3_dir` / `db_dir` / `hmmer_bindir` |
 | AF3 immediately fails with "module not found" | `preflight` block missing the right `module load` / `conda activate`; check `bash -c "<preflight>; which python"` from a shell |
-| `predict --steps collect` returns `error: no atoms kept` | input file had nothing in the protein / static-entity bucket — verify the AF3 sub-directory contains at least one `.pdb` or `.cif` |
+| `predict --steps collect` exits with code 1 after collecting zero models | input file had nothing in the protein / static-entity bucket — verify the AF3 sub-directory contains at least one `.pdb` or `.cif` |
 | Curated `pocket_center` is far from expected pocket | ligand resname auto-detection picked a wrong residue; pass `--ligand-resname` explicitly |
 
-Run `pairzyme preflight --mode af3 --run-config af3.yaml` before inference.
+Run `pairzyme preflight --mode af3 --run-config af3.yaml` before inference. The check runs the configured environment commands before checking Python.
 The Python runner resumes only a matching successful run.json with a final
 model; incomplete outputs are refused. Read the public `pairzyme`
 skill's prediction reference for external prerequisites and provenance.

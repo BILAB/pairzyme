@@ -5,9 +5,11 @@ import re
 from pathlib import Path
 
 import numpy as np
+from rdkit import Chem
 
 from .pose_select import COV_R, BondAssignError, conect_lines, smiles_graph
-from .validation.qmmm_oracle import _guess_element
+from .validation.qmmm_oracle import parse_residue_id, residue_id
+from .validation.structure_io import pdb_element, read_as_pdb_text, require_single_model
 
 
 def _residues(lines: list[str]) -> dict[str, dict[str, list[dict]]]:
@@ -19,7 +21,7 @@ def _residues(lines: list[str]) -> dict[str, dict[str, list[dict]]]:
         name = line[12:16].strip()
         out.setdefault(line[17:20].strip(), {}).setdefault(line[17:27], []).append({
             "line": k, "serial": int(line[6:11]), "name": name,
-            "elem": (line[76:78].strip() or _guess_element(name)).upper(),
+            "elem": pdb_element(line), "residue": residue_id(line),
             "xyz": np.array([float(line[i:i + 8]) for i in (30, 38, 46)]),
         })
     return out
@@ -27,13 +29,16 @@ def _residues(lines: list[str]) -> dict[str, dict[str, list[dict]]]:
 
 def _by_distance(atoms: list[dict], multiplier: float) -> list[tuple[int, int, int]]:
     bonds = []
+    periodic = Chem.GetPeriodicTable()
+    radii = [COV_R[a["elem"]] if a["elem"] in COV_R else periodic.GetRcovalent(a["elem"].capitalize())
+             for a in atoms]
     for i, a in enumerate(atoms):
         for j in range(i + 1, len(atoms)):
             b = atoms[j]
-            if a["elem"] == b["elem"] == "H" or a["elem"] not in COV_R or b["elem"] not in COV_R:
+            if a["elem"] == b["elem"] == "H":
                 continue
             d = float(np.linalg.norm(a["xyz"] - b["xyz"]))
-            if 0.4 < d < (COV_R[a["elem"]] + COV_R[b["elem"]]) * multiplier:
+            if 0.4 < d < (radii[i] + radii[j]) * multiplier:
                 bonds.append((i, j, 1))
     return bonds
 
@@ -48,9 +53,10 @@ def _find_atom(residues: dict, spec: str) -> dict:
         hits = [a for atoms in residues.get(parts[0], {}).values()
                 for a in atoms if a["name"] == parts[1]]
     elif len(parts) == 3:
-        hits = [a for group in residues.values() for key, atoms in group.items() for a in atoms
-                if key[4:5].strip() == parts[0] and key[5:].strip() == parts[1]
-                and a["name"] == parts[2]]
+        chain, number, icode = parse_residue_id(":".join(parts[:2]))
+        label = f"{chain}:{number}{icode}"
+        hits = [a for group in residues.values() for atoms in group.values() for a in atoms
+                if a["residue"] == label and a["name"] == parts[2]]
     else:
         raise ValueError(f"cross-bond atom must be RES:ATOM or CHAIN:RESSEQ:ATOM, got {spec!r}")
     if len(hits) != 1:
@@ -71,7 +77,11 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
     Every residue of the name is matched on its own. CONECT records that are
     not inside a named residue are kept.
     """
-    lines = Path(pdb_in).read_text().splitlines()
+    from .receptor.curator import _resolve_altlocs
+
+    text = read_as_pdb_text(pdb_in)
+    require_single_model(text, Path(pdb_in).name)
+    lines = _resolve_altlocs(text)[0].splitlines()
     found = _residues(lines)
     messages: list[str] = []
     named: dict[int, str] = {}       # serial -> residue
@@ -86,19 +96,20 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
             raise ValueError(f"no residue {resname!r} in {pdb_in}")
         for key, atoms in found[resname].items():
             label = f"{resname} {key[4:].strip()}"
-            try:
-                bonds, charges = smiles_graph(
-                    [a["elem"] for a in atoms], np.array([a["xyz"] for a in atoms]), smiles,
-                    multiplier=bond_multiplier)
+            if distance_bonds:
+                bonds = _by_distance(atoms, bond_multiplier)
+                source = "distances, single bonds only"
+            else:
+                try:
+                    bonds, charges = smiles_graph(
+                        [a["elem"] for a in atoms], np.array([a["xyz"] for a in atoms]), smiles,
+                        multiplier=bond_multiplier)
+                except BondAssignError as exc:
+                    raise ValueError(f"{label}: the SMILES does not match ({exc})") from exc
                 source = "SMILES"
                 for i, atom in enumerate(atoms):
                     lines[atom["line"]] = _with_charge(lines[atom["line"]], atom["elem"],
                                                        charges.get(i, 0))
-            except BondAssignError as exc:
-                if not distance_bonds:
-                    raise ValueError(f"{label}: the SMILES does not match ({exc})") from exc
-                bonds = _by_distance(atoms, bond_multiplier)
-                source = "distances, single bonds only"
             named.update({a["serial"]: key for a in atoms})
             new_lines += conect_lines(bonds, [a["serial"] for a in atoms])
             n_bonds += len(bonds)

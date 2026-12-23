@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
+import gemmi
 import numpy as np
 
 from ..defaults import DEFAULT_KEEP_STATIC_ENTITIES
@@ -35,6 +36,8 @@ from ..validation.qmmm_oracle import (
     chain_residues,
     parse_pdb,
 )
+
+from ..validation.structure_io import decode_resseq, pdb_element
 
 log = logging.getLogger(__name__)
 
@@ -83,20 +86,22 @@ def _auto_detect_ligand(text: str, in_chain: set[str], keep_static: list[str]) -
     return max(sizes, key=lambda k: sizes[k])[:3].strip() if sizes else None
 
 
-_METAL_RES = {"MG", "ZN", "MN", "FE", "FE2", "CA", "CO", "CU", "NI", "K", "NA", "CD"}
 _BOND_ERROR = ('Curation cannot preserve the bond(s) between residues {bonds}. Remove one of the residues with '
                '--drop-resname if it is not part of the enzyme (a glycan, a crosslinker), or provide an '
                'independently prepared and bond-validated receptor. Do not delete connection records to bypass '
                'this check.')
 
 
-def _is_metal_link(line: str) -> bool:
-    """LINK between a metal ion and another atom (coordination)."""
-    return line[17:20].strip().upper() in _METAL_RES or line[47:50].strip().upper() in _METAL_RES
+def _link_atoms(line: str) -> tuple[tuple[str, str], tuple[str, str]]:
+    return ((line[12:16].strip(), line[17:27]), (line[42:46].strip(), line[47:57]))
+
+
+def _is_metal_link(line: str, atoms: dict) -> bool:
+    return any(_is_metal_atom(atoms[end]) for end in _link_atoms(line) if end in atoms)
 
 
 def _is_metal_atom(line: str) -> bool:
-    return line[17:20].strip().upper() in _METAL_RES or line[76:78].strip().upper() in _METAL_RES
+    return gemmi.Element(pdb_element(line)).is_metal
 
 
 def _is_cys_sulfur(line: str) -> bool:
@@ -147,6 +152,7 @@ def _bonds_between_residues(text: str) -> list[tuple[tuple[str, str], tuple[str,
     peptide bond: ((residue columns 18-27, atom), (residue, atom))."""
     lines = text.splitlines()
     atoms = {int(ln[6:11]): ln for ln in lines if ln.startswith(('ATOM  ', 'HETATM'))}
+    by_atom = {(ln[12:16].strip(), ln[17:27]): ln for ln in atoms.values()}
     order = {key: n for n, key in enumerate(dict.fromkeys(ln[17:27] for ln in atoms.values()))}
 
     def peptide(a, b):
@@ -155,7 +161,7 @@ def _bonds_between_residues(text: str) -> list[tuple[tuple[str, str], tuple[str,
         return (na, nb) == ('C', 'N') and ra[4] == rb[4] and order.get(rb, -9) - order.get(ra, -1) == 1
     pairs = []
     for ln in lines:
-        if ln.startswith('LINK') and not _is_metal_link(ln):
+        if ln.startswith('LINK') and not _is_metal_link(ln, by_atom):
             ln = ln.ljust(80)
             pairs.append(((ln[17:27], ln[12:16].strip()), (ln[47:57], ln[42:46].strip())))
         elif ln.startswith('SSBOND') and _ssbond_residues(ln) is None:
@@ -208,7 +214,7 @@ def _ligand_site(atoms: dict[str, list], names: list[str], chosen: str | None) -
     from ..validation.qmmm_oracle import parse_residue_id
 
     def label(key):
-        return f"{key[4].strip()}:{key[5:].replace(' ', '')}"
+        return f"{key[4].strip()}:{decode_resseq(key[5:9])}{key[9:].strip()}"
     if chosen is not None:
         chain, number, icode = parse_residue_id(chosen)
         start = next((k for k in atoms if label(k) == f"{chain}:{number}{icode}"), None)
@@ -271,10 +277,15 @@ def _with_connections(lines: list[str], records: list[tuple[int, ...]],
     """Atom lines plus the connection records whose atoms are all present."""
     serials = {int(line[6:11]) for line in lines}
     residues = {(line[21:22], line[22:27].strip()) for line in lines}
+    atoms = {(line[12:16].strip(), line[17:27]) for line in lines}
     kept_header = []
     for line in header:
-        ends = _ssbond_residues(line) if line.startswith('SSBOND') else _link_residues(line)
-        if ends and all(end in residues for end in ends):
+        if line.startswith("SSBOND"):
+            ends = _ssbond_residues(line)
+            keep = ends and all(end in residues for end in ends)
+        else:
+            keep = all(end in atoms for end in _link_atoms(line))
+        if keep:
             kept_header.append(line.rstrip() + '\n')
     connections = []
     for record in records:
@@ -310,13 +321,15 @@ def _resolve_altlocs(text: str) -> tuple[str, list[str]]:
         old = best.get(reskey[3:])
         if old is None or (-by_alt[alt], alt) < (-occ[old[0]][old[1]], old[1]):
             best[reskey[3:]] = (reskey, alt)
-    out, dropped = [], set()
+    out, dropped, chosen_atoms = [], set(), set()
     for line in text.splitlines():
         if line.startswith(('ATOM  ', 'HETATM', 'ANISOU')) and line[16:17].strip():
             if best.get(line[20:27]) != (line[17:27], line[16]):
                 if not line.startswith('ANISOU'):
                     dropped.add(int(line[6:11]))
                 continue
+            if not line.startswith('ANISOU'):
+                chosen_atoms.add((line[12:16].strip(), line[17:27], line[16]))
             line = line[:16] + ' ' + line[17:]
         out.append(line)
     final = []
@@ -327,6 +340,12 @@ def _resolve_altlocs(text: str) -> tuple[str, list[str]]:
             if serials[0] in dropped or not partners:
                 continue
             line = 'CONECT' + ''.join(f'{s:5d}' for s in (serials[0], *partners))
+        elif line.startswith('LINK'):
+            ends = _link_atoms(line)
+            if any(line[i:i + 1].strip() and (*end, line[i]) not in chosen_atoms
+                   for i, end in zip((16, 46), ends)):
+                continue
+            line = line[:16] + ' ' + line[17:46] + ' ' + line[47:]
         final.append(line)
     return '\n'.join(final) + '\n', sorted(f"{k[0].strip()} ({k[1]})" for k in best.values())
 
@@ -513,13 +532,16 @@ def curate_receptor(
                 f"residue {line[17:27].strip()} is a modified amino acid that curation would "
                 "remove from the chain; pass --keep-resname to keep it or --drop-resname to remove it")
         removed[resname] = removed.get(resname, 0) + 1
+    if source_mode != "apo" and not ligand_coords:
+        raise ValueError("No ligand atoms remain. Select a ligand present in the output chains with --ligand.")
     if not kept_lines:
         raise ValueError(f"no atoms kept from {in_pdb}")
     kept_residues = {ln[17:27] for ln in kept_lines}
     lost = [b for b in between if all(res in kept_residues for res, _ in b)]
     if lost:
         raise ValueError(_BOND_ERROR.format(bonds="; ".join(map(_bond_text, lost))))
-    header = [ln for ln in header if not (ln.startswith("LINK") and not _is_metal_link(ln))]
+    by_atom = {(ln[12:16].strip(), ln[17:27]): ln for ln in kept_lines}
+    header = [ln for ln in header if not ln.startswith("LINK") or _is_metal_link(ln, by_atom)]
     cut = [_bond_text(b) for b in between if any(res in kept_residues for res, _ in b)]
     if cut:
         log.warning("bonds to removed residues are gone, and the residue that stays is taken as free: %s", "; ".join(cut))

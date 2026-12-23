@@ -25,14 +25,27 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Optional
 
 from .. import __version__
+from .qmmm_oracle import PEPTIDE_BOND_A, parse_residue_id, residue_id
+from .structure_io import decode_resseq, read_as_pdb_text
 
 
+# Metal elements exposed for assembly.
 METALS = {"LI", "NA", "K", "MG", "CA", "MN", "FE", "CO", "NI", "CU", "ZN", "CD", "MO", "W", "V"}
-METAL_CLASH_A = 1.7  # coordination distances start at about 1.8 A
+METAL_CLASH_A = 1.7
+DONOR_ELEMENTS = {"O", "N", "S"}
+
+
+@cache
+def is_metal_donor_pair(first: str, second: str) -> bool:
+    import gemmi
+
+    return ((first in DONOR_ELEMENTS and gemmi.Element(second).is_metal)
+            or (second in DONOR_ELEMENTS and gemmi.Element(first).is_metal))
 
 
 @dataclass
@@ -76,13 +89,21 @@ def _load_mol_from_pdb(pdb: Path, *, proximityBonding: bool = True):
 
     from ..receptor.curator import _resolve_altlocs
 
-    # RDKit reads blank and A alternate locations only: keep one per residue, whatever its letter
-    mol = Chem.MolFromPDBBlock(
-        _resolve_altlocs(Path(pdb).read_text())[0], removeHs=False, sanitize=False,
-        proximityBonding=proximityBonding,
-    )
+    text = _resolve_altlocs(read_as_pdb_text(pdb))[0]
+    lines = text.splitlines()
+    extended = {}
+    for i, line in enumerate(lines):
+        if line.startswith(("ATOM  ", "HETATM")) and line[22:23].isalpha():
+            extended[int(line[6:11])] = decode_resseq(line[22:26])
+            lines[i] = line[:22] + "   0" + line[26:]
+    mol = Chem.MolFromPDBBlock("\n".join(lines) + "\n", removeHs=False, sanitize=False,
+                              proximityBonding=proximityBonding)
     if mol is None:
-        raise ValueError(f"could not parse {pdb}")
+        raise ValueError(f"could not parse {pdb.name}")
+    for atom in mol.GetAtoms():
+        info = atom.GetPDBResidueInfo()
+        if info and info.GetSerialNumber() in extended:
+            info.SetResidueNumber(extended[info.GetSerialNumber()])
     return mol
 
 
@@ -306,9 +327,7 @@ def _check_clash(mol_complex, ligand_chain: str, *, threshold: float = 2.0,
         for rx in rec_xyzs:
             dx, dy, dz = lx[0] - rx[0], lx[1] - rx[1], lx[2] - rx[2]
             d2 = dx * dx + dy * dy + dz * dz
-            # a donor may coordinate a metal closer than two other atoms may come
-            pair = {lx[3], rx[3]}
-            limit = METAL_CLASH_A if pair & METALS and pair & {"O", "N", "S"} else threshold
+            limit = METAL_CLASH_A if is_metal_donor_pair(lx[3], rx[3]) else threshold
             if d2 <= limit * limit:
                 n_clash += 1
                 if len(sample) < 10:
@@ -323,7 +342,7 @@ def _check_clash(mol_complex, ligand_chain: str, *, threshold: float = 2.0,
 
 def _check_nac(mol_complex, ligand_chain: str,
                cofactor_resname: Optional[str], cofactor_atom_name: Optional[str],
-               cofactor_resseq: Optional[int] = None,
+               cofactor_resseq: Optional[int | str] = None,
                cofactor_chain: Optional[str] = None,
                ligand_resseq: Optional[int | str] = None) -> CheckResult:
     """Closest 3 heavy-heavy distances between ligand chain and cofactor atom (when supplied).
@@ -331,13 +350,28 @@ def _check_nac(mol_complex, ligand_chain: str,
     The partner may be a protein residue atom (e.g. ASP/OD2); ``cofactor_resseq``
     (and ``cofactor_chain``) then pick the one residue.
     """
-    if bool(cofactor_resname) != bool(cofactor_atom_name):
+    if bool(cofactor_resname) != bool(cofactor_atom_name) or (
+            not cofactor_resname and (cofactor_resseq is not None or cofactor_chain is not None)):
         return CheckResult(name="nac_distance", ok=False,
-                           details={"error": "supply both cofactor resname and atom name"})
+                           details={"error": "supply both --cofactor-resname and --cofactor-atom-name"})
     if not cofactor_resname:
         return CheckResult(name="nac_distance", ok=True, details={"skipped": "cofactor not specified"})
+    exact = cofactor_resseq is not None and ":" in str(cofactor_resseq)
+    number, icode = None, ""
+    if cofactor_resseq is not None:
+        value = str(cofactor_resseq) if exact else f"{cofactor_chain or ''}:{cofactor_resseq}"
+        try:
+            chain, number, icode = parse_residue_id(value)
+        except ValueError as exc:
+            raise ValueError(f"--cofactor-resseq: {exc}") from exc
+        if exact:
+            if cofactor_chain is not None and cofactor_chain != chain:
+                raise ValueError("--cofactor-chain conflicts with --cofactor-resseq. Give one CHAIN:RESSEQ.")
+            cofactor_chain = chain
+        exact = exact or bool(icode)
     conf = mol_complex.GetConformer()
     cof_xyzs = []
+    cofactor_ids = []
     lig_xyzs = []
     for atom in mol_complex.GetAtoms():
         if atom.GetSymbol() == "H":
@@ -350,18 +384,19 @@ def _check_nac(mol_complex, ligand_chain: str,
             lig_xyzs.append((p.x, p.y, p.z))
         elif (info.GetResidueName().strip() == cofactor_resname and
               info.GetName().strip() == cofactor_atom_name and
-              (cofactor_resseq is None or info.GetResidueNumber() == cofactor_resseq) and
+              (number is None or info.GetResidueNumber() == number) and
+              (not exact or info.GetInsertionCode().strip() == icode) and
               (cofactor_chain is None or info.GetChainId().strip() == cofactor_chain)):
             cof_xyzs.append((p.x, p.y, p.z))
+            cofactor_ids.append(f"{info.GetChainId().strip()}:{info.GetResidueNumber()}"
+                                f"{info.GetInsertionCode().strip()}")
     if len(cof_xyzs) != 1:
         return CheckResult(name="nac_distance", ok=False,
-                           details={"error": f"cofactor atom {cofactor_resname}/{cofactor_atom_name} must match exactly once"
-                                    + ("" if cofactor_resseq is not None else " (pass the residue number for a protein residue)"),
-                                    "n_matches": len(cof_xyzs)})
+                           details={"error": f"cofactor atom {cofactor_resname}/{cofactor_atom_name} "
+                                             "must match once. Use --cofactor-resseq CHAIN:RESSEQ.",
+                                    "n_matches": len(cof_xyzs), "residues": sorted(set(cofactor_ids))})
     cof_xyz = cof_xyzs[0]
-    label = f"{cofactor_resname}/{cofactor_atom_name}"
-    if cofactor_resseq is not None:
-        label = f"{cofactor_chain + ':' if cofactor_chain else ''}{cofactor_resname}{cofactor_resseq}/{cofactor_atom_name}"
+    label = f"{cofactor_resname} {cofactor_ids[0]}@{cofactor_atom_name}"
     if not lig_xyzs:
         return CheckResult(name="nac_distance", ok=False,
                            details={"error": f"ligand chain {ligand_chain} empty"})
@@ -385,7 +420,7 @@ def validate_complex(
     ligand_resseq: Optional[int | str] = None,
     cofactor_resname: Optional[str] = None,
     cofactor_atom_name: Optional[str] = None,
-    cofactor_resseq: Optional[int] = None,
+    cofactor_resseq: Optional[int | str] = None,
     cofactor_chain: Optional[str] = None,
 ) -> StructureValidationResult:
     """Run all checks on one complex_pdb + reference SMILES.
@@ -398,12 +433,27 @@ def validate_complex(
     # Proximity bonding would invent covalent bonds from a clash or silently
     # replace absent chemistry. Validate the supplied CONECT graph instead.
     complex_pdb = Path(complex_pdb)
-    lines = complex_pdb.read_text().splitlines()
+    lines = read_as_pdb_text(complex_pdb).splitlines()
     if sum(line.startswith("MODEL ") for line in lines) > 1:
         raise ValueError("select a single model before validation")
+    if ligand_resseq is not None:
+        value = str(ligand_resseq)
+        exact = ":" in value
+        try:
+            ligand_chain, number, icode = parse_residue_id(value if exact else f"{ligand_chain}:{value}")
+        except ValueError as exc:
+            raise ValueError(f"--ligand-resseq: {exc}") from exc
+        if not exact and not icode:
+            candidates = {residue_id(line) for line in lines if line.startswith(("ATOM  ", "HETATM"))
+                          and line[21:22].strip() == ligand_chain and decode_resseq(line[22:26]) == number}
+            if len(candidates) > 1:
+                raise ValueError("--ligand-resseq matches several residues. Use CHAIN:RESSEQ.")
+            if candidates:
+                _, _, icode = parse_residue_id(candidates.pop())
+        ligand_resseq = f"{number}{icode}"
     selected = [line for line in lines if line.startswith(("ATOM  ", "HETATM"))
                 and line[21:22].strip() == ligand_chain.strip()
-                and (ligand_resseq is None or line[22:27].replace(" ", "") == str(ligand_resseq))]
+                and (ligand_resseq is None or residue_id(line) == f"{ligand_chain}:{ligand_resseq}")]
     identities = [(line[22:27], line[12:16]) for line in selected]
     if any(line[16:17] not in {"", " "} for line in selected) or len(set(identities)) != len(identities):
         raise ValueError("select unambiguous ligand atoms (no alternate locations or duplicate names)")
@@ -482,12 +532,10 @@ def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: 
     hydrogens. Its recorded bonds, bond orders and charges are compared with the
     SMILES, and contacts with the two neighbouring residues are not clashes.
     """
-    from .qmmm_oracle import parse_residue_id
-
     chain, number, icode = parse_residue_id(residue)
     record = {"residue": residue, "smiles": smiles}
     if not linked:
-        res = validate_complex(complex_pdb, smiles, ligand_chain=chain or " ", ligand_resseq=f"{number}{icode}")
+        res = validate_complex(complex_pdb, smiles, ligand_chain=chain or " ", ligand_resseq=f"{chain}:{number}{icode}")
         failed = {c.name: c.details for c in res.checks if not c.ok}
         return {**record, "ok": res.overall_ok, "failed": failed}
     from rdkit import Chem
@@ -522,12 +570,21 @@ def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: 
         if atom.GetAtomicNum() == 1 or info is None:
             continue
         p = conf.GetAtomPosition(atom.GetIdx())
-        if _is_ligand(info, chain, f"{number}{icode}"):
-            own.append((p.x, p.y, p.z))
-        elif atom.GetSymbol().upper() not in METALS and not (
-                info.GetChainId().strip() == chain and abs(info.GetResidueNumber() - number) <= 1):
-            others.append((p.x, p.y, p.z))
-    closest = min((math.dist(a, b) for a in own for b in others), default=None)
-    if closest is not None and closest <= 2.0:
+        key = (info.GetChainId().strip(), info.GetResidueNumber(), info.GetInsertionCode().strip())
+        entry = ((p.x, p.y, p.z), atom.GetSymbol().upper(), info.GetName().strip(), key)
+        if key == (chain, number, icode):
+            own.append(entry)
+        else:
+            others.append(entry)
+    peptide_neighbours = {
+        key for p, _, name, key in others if key[0] == chain and name in {"C", "N"}
+        and any({name, own_name} == {"C", "N"} and math.dist(p, q) < PEPTIDE_BOND_A
+                for q, _, own_name, _ in own)
+    }
+    closest = min((distance for p, element, _, key in others if key not in peptide_neighbours
+                   for q, own_element, _, _ in own
+                   if (distance := math.dist(p, q)) <=
+                   (METAL_CLASH_A if is_metal_donor_pair(element, own_element) else 2.0)), default=None)
+    if closest is not None:
         failed["clash"] = {"closest_A": round(closest, 3)}
     return {**record, "ok": not failed, "failed": failed}

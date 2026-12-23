@@ -30,7 +30,11 @@ from pathlib import Path
 
 import numpy as np
 
-from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, Atom, parse_pdb
+from ..ligand_conect import _with_charge
+from ..pose_select import conect_lines
+from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, Atom, parse_pdb, parse_residue_id
+from ..validation.structure_io import read_as_pdb_text, require_single_model
+from .curator import _conect_serials, _resolve_altlocs
 
 # A bond is drawn when the distance is below the sum of covalent radii + this.
 BOND_TOLERANCE_A = 0.45
@@ -221,18 +225,20 @@ def map_residue(atoms: list[Atom], smiles: str, mapping_csv: Path | str | None =
 
 
 def check_stereo_mapping(m: ResidueMapping) -> dict:
-    """Compare the CIP label of every specified stereocentre of the target with
-    the label assigned from the crystal coordinates of the mapped atoms."""
+    """Compare the target and 3D stereo of atom centres and double bonds."""
     Chem, rdBase, _, rdCIPLabeler, _, _ = _rdkit()
     from rdkit.Geometry import Point3D
 
     ref = Chem.Mol(m.target)
     with rdBase.BlockLogs():
         rdCIPLabeler.AssignCIPLabels(ref)
-    centres = [a.GetIdx() for a in ref.GetAtoms()
-               if a.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED]
+    centres = {a.GetIdx() for a in ref.GetAtoms()
+               if a.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED}
+    centres.update(info.centeredOn for info in Chem.FindPotentialStereo(ref)
+                   if info.type == Chem.StereoType.Atom_Tetrahedral)
     inv = {t: c for c, t in m.pairs.items()}
     mol = Chem.Mol(m.target)
+    Chem.RemoveStereochemistry(mol)
     conf = Chem.Conformer(mol.GetNumAtoms())
     for t in range(mol.GetNumAtoms()):
         # unmapped atoms: distinct far points (their centres are not assessed)
@@ -243,8 +249,14 @@ def check_stereo_mapping(m: ResidueMapping) -> dict:
     with rdBase.BlockLogs():
         Chem.AssignStereochemistryFrom3D(mol, replaceExistingTags=True)
         rdCIPLabeler.AssignCIPLabels(mol)
+    def verdict(expected, observed):
+        if expected is None:
+            return {"status": "not specified", "ok": True}
+        ok = expected == observed
+        return {"status": "matches" if ok else "differs", "ok": ok}
+
     out = []
-    for t in centres:
+    for t in sorted(centres):
         expected = ref.GetAtomWithIdx(t).GetPropsAsDict().get("_CIPCode")
         nbrs = [n.GetIdx() for n in ref.GetAtomWithIdx(t).GetNeighbors()]
         if t in inv and all(n in inv for n in nbrs):
@@ -257,40 +269,61 @@ def check_stereo_mapping(m: ResidueMapping) -> dict:
             "element": ref.GetAtomWithIdx(t).GetSymbol(),
             "expected": expected,
             "observed": observed,
-            "ok": observed is not None and observed == expected,
+            **verdict(expected, observed),
         })
-    return {"centres": out, "ok": all(c["ok"] for c in out)}
+    bonds = []
+    for bond in ref.GetBonds():
+        if bond.GetBondType() != Chem.BondType.DOUBLE:
+            continue
+        i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        required = {i, j} | {n.GetIdx() for k in (i, j) for n in ref.GetAtomWithIdx(k).GetNeighbors()}
+        expected = bond.GetPropsAsDict().get("_CIPCode")
+        observed = (mol.GetBondWithIdx(bond.GetIdx()).GetPropsAsDict().get("_CIPCode")
+                    if required <= inv.keys() else None)
+        bonds.append({"target_indices": [i, j],
+                      "atoms": [m.atoms[inv[k]].name if k in inv else None for k in (i, j)],
+                      "expected": expected, "observed": observed, **verdict(expected, observed)})
+    return {"centres": out, "bonds": bonds, "ok": all(c["ok"] for c in out + bonds)}
 
 
 def check_stereo(pdb_path: Path | str, smiles: str, resname: str, chain: str | None = None,
-                 resseq: int | None = None, mapping_csv: Path | str | None = None,
+                 resseq: int | str | None = None, mapping_csv: Path | str | None = None,
                  any_element: bool = False) -> list[dict]:
     """Check every matching residue in ``pdb_path`` against ``smiles``."""
-    atoms = parse_pdb(pdb_path).atoms
-    keys = sorted({(a.chain, a.resseq) for a in atoms if a.resname == resname
-                   and (chain is None or a.chain == chain)
-                   and (resseq is None or a.resseq == resseq)})
-    if not keys:
-        raise ValueError(f"no {resname} residue found in {pdb_path}")
+    text = read_as_pdb_text(pdb_path)
+    require_single_model(text, Path(pdb_path).name)
+    text = _resolve_altlocs(text)[0]
+    atoms = parse_pdb(pdb_path, text=text).atoms
     results = []
-    for ch, rs in keys:
-        res = _residue_atoms(atoms, ch, rs, resname)
+    for ch, rs, ic in _residue_keys(atoms, resname, chain, resseq):
+        res = [a for a in atoms if a.resname == resname and (a.chain, a.resseq, a.icode) == (ch, rs, ic)]
         mappings = map_residue(res, smiles, mapping_csv, any_element)
         rep = check_stereo_mapping(mappings[0])
-        results.append({"residue": f"{resname} {ch} {rs}", **rep})
+        results.append({"residue": f"{resname} {ch}:{rs}{ic}", **rep})
     return results
 
 
-# ---------------------------------------------------------------------------
-# builder
-
-
-def _residue_atoms(atoms: list[Atom], chain: str, resseq: int, resname: str) -> list[Atom]:
-    res = [a for a in atoms if a.chain == chain and a.resseq == resseq
-           and a.resname == resname]
-    if not res:
-        raise ValueError(f"residue {resname} {chain} {resseq} not found")
-    return res
+def _residue_keys(atoms: list[Atom], resname: str, chain: str | None,
+                  resseq: int | str | None) -> list[tuple[str, int, str]]:
+    keys = {(a.chain, a.resseq, a.icode) for a in atoms if a.resname == resname
+            and (chain is None or chain == a.chain)}
+    if resseq is not None:
+        value = str(resseq)
+        exact = ":" in value
+        try:
+            ch, number, icode = parse_residue_id(value if exact else f"{chain or ''}:{value}")
+        except ValueError as exc:
+            raise ValueError(f"--resseq: {exc}") from exc
+        if exact and chain is not None and chain != ch:
+            raise ValueError("--chain conflicts with --resseq. Give one CHAIN:RESSEQ.")
+        keys = {key for key in keys if key[1] == number and (not exact or key[0] == ch)
+                and (not (exact or icode) or key[2] == icode)}
+        if len(keys) > 1:
+            choices = ", ".join(f"{c}:{n}{i}" for c, n, i in sorted(keys))
+            raise ValueError(f"--resseq matches several residues ({choices}). Use CHAIN:RESSEQ.")
+    if not keys:
+        raise ValueError(f"{resname} residue not found with --resseq and --chain. Use a CHAIN:RESSEQ in the structure.")
+    return sorted(keys)
 
 
 def _closest_protein_heavy(xyz: np.ndarray, atoms: list[Atom]) -> dict | None:
@@ -313,8 +346,7 @@ def _place_new_atoms(m: ResidueMapping, n_confs: int, seed: int):
         return 0.0, {}, []  # every heavy atom keeps its crystal position
     molh = Chem.AddHs(m.target)
     cmap = {t: Point3D(*map(float, m.atoms[c].coord)) for c, t in m.pairs.items()}
-    # Plain distance geometry: ETKDG torsion terms fight a large coordinate map
-    # (15 s vs 0.02 s for SAH -> SAM); the new atoms are relaxed below.
+    # Embed with fixed coordinates before relaxing the new atoms.
     ps = AllChem.EmbedParameters()
     ps.randomSeed = seed
     ps.useRandomCoords = True
@@ -381,7 +413,7 @@ def _fmt_name(name: str, element: str) -> str:
     return f" {name:<3s}"
 
 
-def build_cofactor_state(pdb_path: Path | str, chain: str, resseq: int, resname: str,
+def build_cofactor_state(pdb_path: Path | str, chain: str | None, resseq: int | str, resname: str,
                          smiles: str, out_pdb: Path | str, out_resname: str,
                          mapping_csv: Path | str | None = None,
                          new_atom_names: list[str] | None = None,
@@ -396,11 +428,17 @@ def build_cofactor_state(pdb_path: Path | str, chain: str, resseq: int, resname:
     atoms are appended after the residue with serials above the file maximum.
     """
     pdb_path = Path(pdb_path)
-    atoms = parse_pdb(pdb_path).atoms
-    res = _residue_atoms(atoms, chain, resseq, resname)
+    text = read_as_pdb_text(pdb_path)
+    require_single_model(text, Path(pdb_path).name)
+    text = _resolve_altlocs(text)[0]
+    atoms = parse_pdb(pdb_path, text=text).atoms
+    ((chain, resseq, icode),) = _residue_keys(atoms, resname, chain, resseq)
+    res = [a for a in atoms if a.resname == resname and (a.chain, a.resseq, a.icode) == (chain, resseq, icode)]
+    if not 1 <= len(out_resname) <= 3:
+        raise ValueError("--out-resname needs one to three characters.")
     mappings = map_residue(res, smiles, mapping_csv, any_element, min_fraction)
     pre = check_stereo_mapping(mappings[0])
-    bad = [f"{c['atom']} {c['observed']} (SMILES {c['expected']})" for c in pre["centres"]
+    bad = [str(c.get("atom", c.get("atoms"))) for c in pre["centres"] + pre["bonds"]
            if c["observed"] is not None and not c["ok"]]
     if bad:
         raise ValueError(f"crystal {resname} {chain} {resseq} disagrees with the SMILES "
@@ -422,11 +460,12 @@ def build_cofactor_state(pdb_path: Path | str, chain: str, resseq: int, resname:
     target = m.target
     kept = {heavy[c].serial for c in m.pairs}
     removed = [a for a in res if a.serial not in kept]
+    kept_names = {heavy[c].name for c in m.pairs}
     new_idx = sorted(new)
-    names = _new_names(target, new_idx, {heavy[c].name for c in m.pairs}, new_atom_names)
+    names = _new_names(target, new_idx, kept_names, new_atom_names)
     inv = {t: c for c, t in m.pairs.items()}
 
-    # stereo check on the written residue
+    # Check stereo after placing missing heavy atoms.
     new_atoms = [Atom(0, names[t], out_resname, chain, resseq,
                       target.GetAtomWithIdx(t).GetSymbol(), *map(float, new[t]))
                  for t in new_idx]
@@ -435,52 +474,89 @@ def build_cofactor_state(pdb_path: Path | str, chain: str, resseq: int, resname:
     out_pairs.update({len(m.pairs) + k: t for k, t in enumerate(new_idx)})
     stereo = check_stereo_mapping(ResidueMapping(out_atoms, target, out_pairs, m.source))
 
-    lines = pdb_path.read_text().splitlines()
-    removed_serials = {a.serial for a in removed}
-    max_serial = max((a.serial for a in atoms), default=0)
-    out: list[str] = []
+    Chem = _rdkit()[0]
+    lines = text.splitlines()
+    serial_to_target = {heavy[c].serial: t for c, t in m.pairs.items()}
+    residue_serials = {a.serial for a in res}
+    max_serial = max(int(line[6:11]) for line in lines
+                     if line.startswith(("ATOM  ", "HETATM", "TER   ")) and line[6:11].strip())
+    ref = next(line for line in lines if line.startswith(("ATOM  ", "HETATM"))
+               and int(line[6:11]) in kept)
+    residue_field = ref[17:27]
+    new_field = f"{out_resname:>3s}" + residue_field[3:]
+    out = []
     last_idx = None
-    for ln in lines:
-        if ln.startswith(("ATOM", "HETATM")) and ln[17:20].strip() == resname \
-                and ln[21:22].strip() == chain and ln[22:26].strip() == str(resseq):
-            if int(ln[6:11]) in removed_serials:
+    for line in lines:
+        if line.startswith(("ATOM  ", "HETATM", "ANISOU")):
+            serial = int(line[6:11])
+            if serial in residue_serials:
+                if serial not in kept:
+                    continue
+                atom = target.GetAtomWithIdx(serial_to_target[serial])
+                line = _with_charge(line[:17] + new_field + line[27:],
+                                    atom.GetSymbol().upper(), atom.GetFormalCharge())
+                last_idx = len(out)
+        elif line.startswith("LINK"):
+            for atom_start, residue_start in ((12, 17), (42, 47)):
+                if line[residue_start:residue_start + 10] == residue_field:
+                    if line[atom_start:atom_start + 4].strip() not in kept_names:
+                        raise ValueError("--smiles or --map removes an atom named by LINK. Keep the linked atom.")
+                    line = (line[:atom_start + 4] + " " + line[atom_start + 5:residue_start]
+                            + new_field + line[residue_start + 10:])
+        elif line.startswith("CONECT"):
+            source, *partners = _conect_serials(line)
+            cross = [other for other in partners if (source in residue_serials) != (other in residue_serials)]
+            if cross and (source in residue_serials - kept or any(a in residue_serials - kept for a in cross)):
+                raise ValueError("--smiles or --map removes an atom bonded to another residue. Keep that atom.")
+            if source in residue_serials:
+                partners = cross
+            if not partners:
                 continue
-            ln = ln[:17] + f"{out_resname:>3s}" + ln[20:]
-            out.append(ln)
-            last_idx = len(out) - 1
-            continue
-        if ln.startswith("CONECT") and removed_serials:
-            ser = [int(ln[i:i + 5]) for i in range(6, len(ln.rstrip()), 5)
-                   if ln[i:i + 5].strip()]
-            if ser[0] in removed_serials:
-                continue
-            rest = [s for s in ser[1:] if s not in removed_serials]
-            if not rest:
-                continue
-            ln = "CONECT" + "".join(f"{s:5d}" for s in [ser[0], *rest])
-        out.append(ln)
-    ref = out[last_idx]
+            line = "CONECT" + "".join(f"{a:5d}" for a in (source, *partners))
+        out.append(line)
+    assert last_idx is not None
+
+    placed = Chem.Mol(target)
+    conf = Chem.Conformer(target.GetNumAtoms())
+    for t in range(target.GetNumAtoms()):
+        conf.SetAtomPosition(t, tuple(heavy[inv[t]].coord if t in inv else new[t]))
+    placed.AddConformer(conf)
+    placed = Chem.AddHs(placed, addCoords=True)
+    Chem.Kekulize(placed, clearAromaticFlags=True)
+    serials = [heavy[inv[t]].serial if t in inv else 0 for t in range(placed.GetNumAtoms())]
     added = []
-    for k, t in enumerate(new_idx):
-        el = target.GetAtomWithIdx(t).GetSymbol()
-        xyz = new[t]
-        out.insert(last_idx + 1 + k,
-                   f"HETATM{max_serial + 1 + k:5d} {_fmt_name(names[t], el)}"
-                   f"{ref[16:27]}   {xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}"
-                   f"  1.00  0.00          {el.upper():>2s}")
-        bonded = []
-        for nb in target.GetAtomWithIdx(t).GetNeighbors():
-            j = nb.GetIdx()
-            if j in inv:
-                p, nm = heavy[inv[j]].coord, heavy[inv[j]].name
-            else:
-                p, nm = new[j], names[j]
-            bonded.append({"atom": nm, "distance_A": round(float(np.linalg.norm(xyz - p)), 3)})
-        added.append({
-            "name": names[t], "element": el, "target_index": t,
-            "xyz": [round(float(v), 3) for v in xyz], "bonded_to": bonded,
-            "closest_protein_heavy": _closest_protein_heavy(xyz, atoms),
-        })
+    added_lines = []
+    used = kept_names | set(names.values())
+    conf = placed.GetConformer()
+    for t, atom in enumerate(placed.GetAtoms()):
+        if serials[t]:
+            continue
+        max_serial += 1
+        if max_serial > 99999:
+            raise ValueError("--pdb has no room for extra atom serials. Renumber the structure.")
+        serials[t] = max_serial
+        el = atom.GetSymbol()
+        if t in names:
+            name = names[t]
+        else:
+            name = next(f"H{i}" for i in range(1, 1000) if f"H{i}" not in used)
+            used.add(name)
+        xyz = conf.GetAtomPosition(t)
+        line = (f"HETATM{max_serial:5d} {_fmt_name(name, el)} {new_field}   "
+                f"{xyz.x:8.3f}{xyz.y:8.3f}{xyz.z:8.3f}  1.00  0.00")
+        added_lines.append(_with_charge(line, el.upper(), atom.GetFormalCharge()))
+        if t in new:
+            bonded = [{"atom": heavy[inv[nb.GetIdx()]].name if nb.GetIdx() in inv else names[nb.GetIdx()],
+                       "distance_A": round(xyz.Distance(conf.GetAtomPosition(nb.GetIdx())), 3)}
+                      for nb in target.GetAtomWithIdx(t).GetNeighbors()]
+            point = np.array([xyz.x, xyz.y, xyz.z])
+            added.append({"name": name, "element": el, "target_index": t,
+                          "xyz": [round(float(v), 3) for v in point], "bonded_to": bonded,
+                          "closest_protein_heavy": _closest_protein_heavy(point, atoms)})
+    out[last_idx + 1:last_idx + 1] = added_lines
+    end = next((i for i, line in enumerate(out) if line.strip() == "END"), len(out))
+    bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), int(b.GetBondTypeAsDouble())) for b in placed.GetBonds()]
+    out[end:end] = conect_lines(bonds, serials)
     out_pdb = Path(out_pdb)
     out_pdb.parent.mkdir(parents=True, exist_ok=True)
     out_pdb.write_text("\n".join(out) + "\n")
@@ -489,8 +565,8 @@ def build_cofactor_state(pdb_path: Path | str, chain: str, resseq: int, resname:
         warnings.append("stereo check failed; see 'stereo'")
     return {
         "out_pdb": str(out_pdb),
-        "residue": f"{out_resname} {chain} {resseq}",
-        "from_residue": f"{resname} {chain} {resseq}",
+        "residue": f"{out_resname} {chain}:{resseq}{icode}",
+        "from_residue": f"{resname} {chain}:{resseq}{icode}",
         "smiles": smiles,
         "mapping_source": m.source,
         "mapping": [{"crystal_atom": heavy[c].name, "target_index": t}

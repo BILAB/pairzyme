@@ -1,4 +1,4 @@
-"""Unit tests for ``docking.bridge_smiles`` (variant L6c)."""
+"""Docking with a temporary bond between the reacting atoms (docking/bridge_smiles.py)."""
 
 from __future__ import annotations
 

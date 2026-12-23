@@ -1,6 +1,6 @@
 """pytest configuration shared across tests/ tree.
 
-Adds a ``--fast`` flag (workspace-wide convention from CLAUDE.md) that
+Adds a ``--fast`` flag that
 deselects tests marked ``@pytest.mark.slow``. Used by CI matrix and local
 quick runs (``pytest -q --fast``).
 """

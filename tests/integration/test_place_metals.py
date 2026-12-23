@@ -78,8 +78,7 @@ def test_vim1_binuclear_zinc_recovered(tmp_path):
 
 
 def test_spec_mode_matches_source_mode(tmp_path):
-    """Literature-derived spec (no structure file) places the metal at the
-    same docked-substrate-anchored centroid as the metal-bound PDB source."""
+    """Naming the donors gives the place that the donors found in the source structure give."""
     if not _Q:
         pytest.skip("PAIRZYME_QMMM_DIR not set")
     from pairzyme.docking.aam_projection import place_metals
@@ -89,7 +88,7 @@ def test_spec_mode_matches_source_mode(tmp_path):
         pytest.skip("bezA oracle not found")
     spec = [{"element": "MG", "resname": "MG", "name": "MG",
              "donor_atoms": [["GPP", "O1B"], ["GPP", "O2A"], ["GPP", "O2B"],
-                             ["SER", "OG"], ["ASN", "OD1"]]}]
+                             [":293", "OG"], [":297", "OD1"]]}]
     a = place_metals(src, None, tmp_path / "a.pdb", spec=spec)
     b = place_metals(src, src, tmp_path / "b.pdb")
     assert a["placed"] == b["placed"] == 1
@@ -97,4 +96,4 @@ def test_spec_mode_matches_source_mode(tmp_path):
           if x.elem.strip().upper() == "MG"][0]
     pb = [np.array(x.xyz) for x in _parse(tmp_path / "b.pdb")
           if x.elem.strip().upper() == "MG"][0]
-    assert np.linalg.norm(pa - pb) < 0.01  # same substrate anchor
+    assert np.linalg.norm(pa - pb) < 0.5

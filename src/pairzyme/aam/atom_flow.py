@@ -1,32 +1,13 @@
-"""Post-hoc AAM output analyzer (mapper-independent).
+"""Classify the atoms of a mapped reaction by what happens to them.
 
-User 2026-05-12: 「移動しない原子は同定可能」「単分子ペアなら全 migrating
-atom 確定」(MCS via single-fragment matching). This module turns any AAM
-output (RXNMapper / SLAPMapper / MCS) into the canonical atom-flow
-classification: stationary / migrating / leaving / arriving / untracked.
+- stationary: on both sides, with the same bonded neighbours (by map number)
+- migrating: on both sides, with other neighbours
+- leaving / arriving: with a map number that only the reactant / product side has
+- untracked_R / untracked_P: without a map number
 
-Same operation works whether input was multi-component (`SAM.GPP>>SAH.MGPP`)
-or single-component (`SAM>>SAH`) — the algorithm looks at map_num
-correspondence and neighbor-set diff only.
-
-Output keys (per categorization):
-- stationary: atom present in both R and P with map_num n, AND R neighbors
-  (map_num set) == P neighbors (map_num set). = no bond change involving this atom.
-- migrating: atom present in both R and P with map_num n, but neighbor
-  set differs (= atom kept identity but bonds changed).
-- leaving:   atom with map_num n only in R (= disappears in P).
-- arriving:  atom with map_num n only in P (= appears in R).
-- untracked_R / untracked_P: atom with map_num == 0 (= AAM gave up).
-
-For group-transfer reactions (e.g. SAM→SAH + GPP→6MGPP):
-- Single-fragment AAM: SAM CE shows as `untracked_R` or `leaving`, 6MGPP
-  new methyl shows as `untracked_P` or `arriving`. The cross-fragment
-  pairing (= SAM CE = 6MGPP new methyl as the same physical migrating
-  atom) is an additional element-and-count balance heuristic implemented
-  in :func:`infer_cross_fragment_migration`.
-
-Implementation: parse mapped_rxn via RDKit, classify each atom by
-``GetAtomMapNum()`` and neighbor map-num sets.
+An atom that leaves one molecule and arrives in another, such as the methyl group of a
+methyltransferase reaction, can have two numbers or none if the molecules were mapped one by one.
+:func:`infer_cross_fragment_migration` pairs such atoms by element and isotope.
 """
 
 from __future__ import annotations
@@ -173,9 +154,6 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
     untracked_r = len(untracked_R_atoms)
     untracked_p = len(untracked_P_atoms)
 
-    # Auto-detect multi-component (= R or P has > 1 connected fragment) and
-    # auto-apply cross-fragment migration heuristic (2026-05-12 user req).
-    # For single-component, leaving/arriving counts stand alone.
     n_frags_R = len(Chem.GetMolFrags(r_mol))
     n_frags_P = len(Chem.GetMolFrags(p_mol))
     is_multi = (n_frags_R > 1 or n_frags_P > 1)
@@ -196,10 +174,7 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
         "leaving": leaving,
         "arriving": arriving,
     }
-    # Always-on cross-fragment migration matching (= element-and-count balance).
-    # This includes untracked atoms (= map_num 0) on each side because some
-    # mappers (notably MCS in single-fragment mode) leave the migrating atom
-    # as map_num 0 instead of "leaving"/"arriving" with non-zero map_num.
+    # Atoms without a map number take part in the pairing, too.
     result["untracked_R_atoms"] = untracked_R_atoms
     result["untracked_P_atoms"] = untracked_P_atoms
     cross_pairs = infer_cross_fragment_migration(result)
@@ -214,21 +189,11 @@ def classify_atom_flow(mapped_rxn: str) -> AtomFlow:
 def infer_cross_fragment_migration(
     flow: AtomFlow,
 ) -> list[tuple[AtomFlowEntry, AtomFlowEntry]]:
-    """Cross-fragment migration heuristic: element-and-count balance.
+    """Pair the atoms that leave with those that arrive, by element and isotope.
 
-    Pair leaving and arriving atoms by element and isotope. This
-    is the "physical mass conservation" assumption: an atom that vanishes
-    from one fragment in R reappears in another fragment in P with the
-    same element.
-
-    Example bezA SAM→SAH + GPP→6MGPP:
-      leaving = [SAM CE (C)]
-      arriving = [6MGPP new methyl (C)]
-      → pair: (SAM_CE, 6MGPP_methyl) = same migrating atom
-
-    Returns list of (R_entry, P_entry) pairs. Unbalanced atoms (no element
-    match) are dropped — caller should warn if returned list shorter than
-    min(len(leaving), len(arriving)).
+    In SAM + substrate >> SAH + product, the methyl carbon that SAM loses is paired
+    with the carbon that the product gains. Returns (reactant atom, product atom)
+    pairs; atoms without a counterpart are left out.
     """
     from collections import defaultdict
 

@@ -105,46 +105,19 @@ def map_reaction_mcs(reaction_smiles: str) -> MCSMapResult:
 
 
 # ---------------------------------------------------------------------------
-# D-P3: deterministic single-group-transfer proposer
+# Transfer of one group between two molecules
 # ---------------------------------------------------------------------------
 def propose_group_transfer(reaction_smiles: str) -> MCSMapResult | None:
-    """Deterministic proposer for the canonical single-group transfer.
+    """Map a reaction in which one group moves from one molecule to another.
 
-    Returns a mapping ONLY when the reaction has, after per-fragment MCS,
-    a topology consistent with a clean single-group transfer:
+    Returns a mapping with confidence 1.0 if, after matching each reactant to a
+    product by common substructure,
 
-      - exactly ONE reactant fragment loses unmapped atoms forming a
-        single connected subgraph (= the leaving group at the donor)
-      - exactly ONE other reactant fragment is paired with a product
-        fragment whose unmapped atoms form a single connected subgraph
-        of identical heavy-atom formula (= the arriving group at the
-        acceptor)
-      - no other paired fragment has unmapped atoms (no spectator-
-        rearrangement noise; protects against the bezA poly-methyl
-        fabricated-1,2-shift class)
+      - exactly one reactant loses atoms, and they form one connected group,
+      - exactly one other molecule gains a connected group of the same formula,
+      - every other molecule stays the same.
 
-    For bezA (SAM.GPP -> SAH.6MGPP) this matches by construction:
-    SAM loses connected {CE} (1 C), GPP gains connected {methyl} (1 C),
-    identical formula, single-fragment-pair on each side -> the proposer
-    surfaces ``SAM/CE -> GPP/C_acceptor`` deterministically, never the
-    fabricated GPP intramolecular shift the first-N pairing currently
-    emits.
-
-    Returns
-    -------
-    MCSMapResult | None
-        Confidence = 1.0 (deterministic by topology) when the invariant
-        holds. None otherwise -- the caller must fall back to
-        ``map_reaction_mcs`` / `map_reaction_auto`'s ensemble. *Never*
-        guesses; over-claiming is the failure mode this guards against.
-
-    Notes
-    -----
-    Candidate-only by design: not wired into ``map_reaction_auto``'s
-    default backends, so the existing 3-backend vote /
-    ``n_backends_consistent`` are byte-identical when this is not
-    called. Use as an explicit candidate in ``MoveSelection.candidates``
-    or as a ``curated_mapped_rxn`` substitute on agent judgement.
+    Returns None otherwise; use ``map_reaction_mcs`` or ``map_reaction_auto`` then.
     """
     from rdkit import Chem
 
@@ -251,9 +224,7 @@ def propose_group_transfer(reaction_smiles: str) -> MCSMapResult | None:
             p_idx_to_map[p_orig[p_local]] = next_map
             next_map += 1
             n_mcs_total += 1
-    # Pair the migrating group atoms by element + degree (canonical and
-    # deterministic for the single-atom case bezA hits; falls back to
-    # element-then-stable-index for multi-atom groups).
+    # atoms of the group: by element, number of neighbours, then order
     r_pairing = sorted(
         r_unmapped,
         key=lambda i: (

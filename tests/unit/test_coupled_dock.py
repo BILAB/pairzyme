@@ -109,7 +109,7 @@ def test_status_from_rmsd_and_clash() -> None:
 
 
 def test_score_total_is_sum_of_affinity() -> None:
-    """v3 score = Σ affinity (no λ · mcs_rmsd term, plan §1.8)."""
+    """The score is the sum of the affinities."""
     assert score_total({"R": -7.5, "P": -6.2}) == pytest.approx(-13.7)
 
 

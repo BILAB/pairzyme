@@ -43,14 +43,14 @@ def test_read_fasta_invalid_chars_raises(tmp_path: Path) -> None:
 
 def test_build_af3_job_includes_protein_ligand_ccd_codes() -> None:
     job = build_af3_job(
-        case="bezA",
+        case="c6_methylation",
         state_name="R",
         seed=1,
         protein_sequence="MKVL",
         ligand_smiles="CC=CC",
         static_entities=["MG", "FAD"],
     )
-    assert job["name"] == "bezA_R_seed1"
+    assert job["name"] == "c6_methylation_R_seed1"
     assert job["dialect"] == "alphafold3"
     assert job["version"] == 1
     assert job["modelSeeds"] == [1]
@@ -79,7 +79,7 @@ def test_build_af3_job_state_ccd_codes_emit_per_state() -> None:
     entries with `ccdCodes`, distinct from shared static_entities.
     """
     job_r = build_af3_job(
-        case="bezA",
+        case="c6_methylation",
         state_name="R",
         seed=1,
         protein_sequence="MKVL",
@@ -88,7 +88,7 @@ def test_build_af3_job_state_ccd_codes_emit_per_state() -> None:
         static_entities=["MG"],
     )
     job_p = build_af3_job(
-        case="bezA",
+        case="c6_methylation",
         state_name="P",
         seed=1,
         protein_sequence="MKVL",

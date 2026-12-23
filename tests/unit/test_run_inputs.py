@@ -66,7 +66,7 @@ def test_run_inputs_minimal(tmp_path: Path) -> None:
     sdf = tmp_path / "gpp.sdf"
     sdf.touch()
     ri = RunInputs(
-        case="bezA",
+        case="c6_methylation",
         protein_fasta=fasta,
         ligand_entities={
             "GPP": LigandEntity(name="GPP", sdf=sdf),
@@ -75,7 +75,7 @@ def test_run_inputs_minimal(tmp_path: Path) -> None:
         state_composition={"R": ["GPP", "MG"]},
         seeds=[1, 2],
     )
-    assert ri.case == "bezA"
+    assert ri.case == "c6_methylation"
     assert ri.seeds == [1, 2]
 
 
@@ -86,7 +86,7 @@ def test_run_inputs_rejects_unknown_state_entity(tmp_path: Path) -> None:
     sdf.touch()
     with pytest.raises(ValueError, match="not declared in ligand_entities"):
         RunInputs(
-            case="bezA",
+            case="c6_methylation",
             protein_fasta=fasta,
             ligand_entities={"GPP": LigandEntity(name="GPP", sdf=sdf)},
             state_composition={"R": ["GPP", "UNKNOWN"]},
@@ -103,7 +103,7 @@ def test_run_inputs_rejects_restraint_for_unknown_state(tmp_path: Path) -> None:
     rjson.write_text("{}")
     with pytest.raises(ValueError, match="references state not in state_composition"):
         RunInputs(
-            case="bezA",
+            case="c6_methylation",
             protein_fasta=fasta,
             ligand_entities={"GPP": LigandEntity(name="GPP", sdf=sdf)},
             state_composition={"R": ["GPP"]},

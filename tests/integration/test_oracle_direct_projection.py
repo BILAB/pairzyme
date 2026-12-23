@@ -57,5 +57,5 @@ def test_vim1_hydrolysis_water_move_identity(tmp_path):
     if not _Q:
         pytest.skip("PAIRZYME_QMMM_DIR not set")
     rep, pr, res = _run("VIM1", "1.R.pdb", "7.P.pdb", tmp_path)
-    # RC2 catalytic water reachable through the oracle-direct path too
+    # catalytic water reachable through the oracle-direct path too
     assert rep["moves"] == ["MER/C7->WAT/O"], rep

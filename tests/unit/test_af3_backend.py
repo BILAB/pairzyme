@@ -1,4 +1,4 @@
-"""Unit tests for backends.af3.AF3Backend (M1 thin adapter over write_jobs)."""
+"""Unit tests for backends.af3.AF3Backend ."""
 
 from __future__ import annotations
 

@@ -1,27 +1,15 @@
-"""AAM-projection: synthesize a reaction state from a docked reference state.
+"""Projection of a docked state to another state through the atom map.
 
-This is the **canonical R/P (R/IM/P) pair generator** (ledger-LOCKED recipe).
+State B copies state A, and only the atoms that react are moved: each is placed at
+the usual bond length from its new partner. Atoms are found through the atom-mapped
+reaction SMILES and the SDF of each molecule.
 
-State *A* (e.g. R) is docked once with the multiseed strategy (the LOCKED
-winner). State *B* (e.g. P) is **not docked independently** — independent
-docking lets the two states settle into different sub-poses and the heavy-atom
-RMSD between them diverges to 4-7 A, which is unusable as a Growing-String /
-NEB end-point. Instead *B* copies *A* verbatim and only the reaction-centre
-atoms are repositioned, at ideal local geometry off their *new* bonding
-partner. Every non-reacting atom keeps its *A* coordinate, so the A/B
-heavy-atom RMSD stays < 1 A (GSM / NEB friendly).
+One kind of change is covered: an atom that breaks a bond to one partner and forms a
+bond to another (methyl transfer, 1,2-shift, proton transfer with ``ignore_h=False``).
+A new bond between two atoms that both stay is reported and skipped.
 
-This generalises an earlier case-specific projection recipe, which hard-coded
-(1) the two bezA atom moves, (2) RCSB GPP atom names, and (3) a 1.52 A C-C
-bond length. Here the moves are derived from the atom-mapped reaction SMILES
-(``extract_bond_changes`` machinery), atom identities are resolved through the
-per-state SDF, and bond lengths come from a covalent-radius table.
-
-Scope (v1): the *migration* reaction-centre pattern — an atom that breaks a
-bond to one partner and forms a bond to another (methyl transfer, 1,2-shift,
-proton transfer with ``ignore_h=False``). Pure additions / eliminations whose
-new bond joins two non-migrating atoms are reported as unsupported and skipped
-with a warning rather than silently mis-placed.
+The result is a diagnostic geometry or a start for a path search. Pairs for MD come from
+`docking.assembly` and `docking.build`.
 """
 
 from __future__ import annotations
@@ -67,15 +55,9 @@ def ideal_bond_length(elem_a: str, elem_b: str) -> float:
 
 
 _NAC_APPROACH_WEIGHT = 0.4
-"""Blend weight for the moved atom's R-approach direction into the vacant
-cone (A-P1). The vacant cone alone is 43–64 degrees off the true product
-direction for non-methyl acceptors (water O / sp2 carbonyl), because it
-discards the near-attack vector the migrating atom already carries in R.
-0.4 is the documented global sweet spot on bezA/COMT/VIM1: forming bonds
-stay invariant (still placed at ideal bond length from the kept centre,
-only the azimuth shifts); breaking-partner distances improve markedly
-(bezA CE-SD 0.85→0.24, COMT SD 0.75→0.15, VIM1 C7..N4 1.59→0.61).
-No per-system tuning."""
+"""Weight of the direction from which the moved atom comes, against the direction of the
+free valence of its new partner. The free valence alone turns the moved atom away from the
+partner it leaves; the bond length does not depend on the weight."""
 
 
 def place_atom(
@@ -87,29 +69,15 @@ def place_atom(
     approach_weight: float = _NAC_APPROACH_WEIGHT,
     breaking_partner_xyzs: list[np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Place an atom bonded to ``center`` along the vacant valence direction.
+    """Place an atom bonded to ``center``, opposite the atoms that are bonded to it already.
 
-    The vacant direction is the negative of the summed unit vectors from the
-    centre to the atoms already bonded to it (so the new atom sits opposite
-    the existing substituents — sp3 / sp2 vacant cone). Degenerate cases
-    (no neighbours, or neighbours that sum to ~0 such as a linear centre)
-    fall back to an arbitrary axis perpendicular to the existing bonds.
+    Without neighbours, or if their directions cancel out, an axis perpendicular to
+    the first bond is used.
 
-    ``approach_xyz`` (opt-in; default None = exact legacy behaviour): the
-    moved atom's R-position. When given, blend the vacant cone with the
-    unit R-approach direction at ``approach_weight`` — this is the
-    near-attack signal the migrating atom already encodes, which the
-    vacant cone alone discards. Used by ``project_state`` to fix the
-    non-methyl breaking-direction error documented in A-P1.
-
-    ``breaking_partner_xyzs`` (A-P2, opt-in): the R-position of every atom
-    the moved atom dissociates from. When the blended (A-P1) placement
-    puts the moved atom *closer* to a breaking partner than its R-distance
-    (chemically impossible for a dissociating bond), pick whichever of
-    {cone, blend} maximises the min breaking separation — a pure safety
-    rail against future systems with dissociative geometry traps. By
-    measurement the predicate never fires on bezA/COMT/VIM1 (their proj
-    separations all exceed R), so the 3 anchors stay byte-identical.
+    ``approach_xyz``: where the moved atom comes from; this direction is mixed in with
+    ``approach_weight``. ``breaking_partner_xyzs``: the atoms it leaves. If the mixed
+    direction brings it closer to one of them than before, the direction with the larger
+    distance is taken.
     """
     center = np.asarray(center_xyz, dtype=np.float64)
     if not occupied_neighbor_xyzs:
@@ -135,8 +103,8 @@ def place_atom(
         vacant = np.cross(ref, trial)
         vacant /= np.linalg.norm(vacant)
     direction = vacant
-    cone_p = center + vacant * bond_length          # A-P2 candidate 1
-    blend_p = cone_p                                 # A-P2 fallback
+    cone_p = center + vacant * bond_length
+    blend_p = cone_p
     if approach_xyz is not None:
         v = np.asarray(approach_xyz, dtype=np.float64) - center
         n = float(np.linalg.norm(v))
@@ -149,10 +117,7 @@ def place_atom(
                 blend_p = center + direction * bond_length
     chosen = center + direction * bond_length
 
-    # A-P2: anti-overshoot guard. If ANY breaking partner ends up closer
-    # to `chosen` than to the moved atom's R-position (= a chemically
-    # invalid dissociating-bond shortening), pick whichever of the two
-    # already-computed candidates maximises the min breaking separation.
+    # a bond that breaks must not become shorter
     if approach_xyz is not None and breaking_partner_xyzs:
         approach = np.asarray(approach_xyz, dtype=np.float64)
         bps = [np.asarray(bp, dtype=np.float64)
@@ -163,8 +128,6 @@ def place_atom(
 
         r_sep = _min_sep(approach)
         if _min_sep(chosen) < r_sep:
-            # Predicate fired: chosen is closer to a breaker than R was.
-            # Pick whichever of {cone, blend} has the larger min-sep.
             chosen = max((cone_p, blend_p), key=_min_sep)
     return chosen
 
@@ -172,13 +135,9 @@ def place_atom(
 def full_reaction_smiles_from_sdfs(
     reactant_sdfs: list, product_sdfs: list
 ) -> str:
-    """Build a (heavy-atom) reaction SMILES from per-fragment SDF Mols.
+    """Reaction SMILES (without hydrogens) from the SDF molecules of both sides.
 
-    The reactant side joins every substrate / cofactor fragment with ``.``;
-    likewise the product side. The cofactor MUST be included — a
-    substrate-only reaction hides cofactor-transferred groups (e.g. the SAM
-    methyl), which then cannot be derived and have to be hand-injected
-    (the bezA technical debt this contract removes).
+    Include the cofactor: a group that it transfers has no source otherwise.
     """
     from rdkit import Chem
 
@@ -194,29 +153,18 @@ class MoveSelection:
     source: str  # "auto" | "curated"
     mapped_rxn: str
     diagnostics: list[str]
-    # B-P2: enumerated candidate set the auto-mapper considered. SKILL.md
-    # Step 4 asks the agent to "collect every candidate ... judge against
-    # the mechanism", but the data (`AutoMapResult.mappings` +
-    # `per_backend` `multi_mapped_rxn` / `per_frag_mapped_rxn`) was
-    # discarded until now. Empty when `mapped_rxn` was supplied directly
-    # (= caller already chose) or when the auto-mapper was not run.
+    # every distinct mapping that was considered; empty if one was given
     candidates: list[dict] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
-# B-P3: oracle-free sanity gate
+# Checks of a mapping without a reference
 # ---------------------------------------------------------------------------
 def _is_intermolecular_transfer(reaction_smiles: str) -> bool:
-    """D-P4 helper: True if any paired (reactant, product) fragment has a
-    different heavy-atom multiset. For such reactions per-fragment
-    self-consistency is UNDEFINED (the leg cannot represent a fragment-
-    crossing event), so reporting `self_consistent == False` on it is
-    misleading. Used to upgrade the distrust diagnostic from
-    'INCONSISTENT' to 'UNDEFINED — intermolecular transfer'.
+    """Whether a group moves between molecules, judged by the formulas of paired molecules.
 
-    Greedy heavy-formula overlap pairing matches
-    auto_mapper._split_per_fragment_pairs; returns False on any parse /
-    pairing error (conservative — falls back to the existing message).
+    Mapping the molecules one by one cannot describe such a reaction, so the
+    comparison of the two ways of mapping says nothing about it.
     """
     from collections import Counter
     from rdkit import Chem
@@ -257,15 +205,9 @@ def _is_intermolecular_transfer(reaction_smiles: str) -> bool:
 
 
 def sanity_check_mapping(mapped_rxn: str) -> dict:
-    """Oracle-free sanity gate on a mapped reaction SMILES.
+    """Check that a mapped reaction keeps its atoms and moves a plausible number of them.
 
-    Pure deterministic analysis, *necessary but not sufficient*: a pass does
-    not certify a correct mapping, but a fail surfaces an entire class of
-    broken inputs (atom non-conservation; suspiciously many moves for a
-    single intermolecular transfer) without any chemistry oracle. Designed
-    to compose with the build-rp UNJUDGED_AUTO_MAP fail-loud path so a
-    no-oracle caller has at least one structural guard before burning
-    judgement on a fabricated 1,2-shift.
+    A pass does not show that the mapping is right.
 
     Returns a dict with::
 
@@ -277,10 +219,8 @@ def sanity_check_mapping(mapped_rxn: str) -> dict:
         suspicious_extra_moves : bool   — n_moves > max(n_react_frags-1, 1)
         messages               : list[str]   — human-readable hits
 
-    The "suspicious" heuristic flags the bezA-class fabricated 1,2-shift:
-    a single SAM->GPP methyl transfer should produce 1 move; auto-map
-    sometimes invents a second self-shift inside SAM, surfacing as
-    n_moves > (n_react_frags - 1).
+    ``suspicious_extra_moves``: one group that moves between two molecules gives one move.
+    More of them often mean that the mapper shifted a similar group inside a molecule.
     """
     from collections import Counter
     out: dict = {
@@ -1090,17 +1030,11 @@ def reconcile_moves_with_oracle(
     oracle_a_pdb: Path,
     oracle_b_pdb: Path,
 ) -> OracleReconciliation:
-    """Keep only moves whose forming bond is a real reaction event.
+    """Keep only the moves whose new bond also forms between the two reference structures.
 
-    An atom-mapper (even a unanimous 3-backend ensemble) minimises graph
-    edits, not chemistry: on a poly-methyl substrate it "explains" an added
-    cofactor methyl by reshuffling existing methyls, fabricating a 1,2-shift
-    that the QM/MM oracle does not contain. We treat the oracle's heavy-atom
-    forming set (resname, canonical-name keyed, same convention as the Level1
-    metric) as ground truth and drop every derived move whose forming bond is
-    not in it. A true forming bond that *no* kept move reproduces is reported
-    in ``uncovered_oracle_bonds`` (loudly — the projection would miss a real
-    reaction step, never silently pass).
+    A mapper minimizes the number of changed bonds and can shift similar groups inside
+    a molecule instead of moving the right one. Reference bonds that no move
+    reproduces are listed in ``uncovered_oracle_bonds``.
     """
     from ..validation.qmmm_oracle import (
         infer_reaction_center,
@@ -1142,8 +1076,7 @@ def reconcile_moves_with_oracle(
             dropped.append({
                 "moved_map": mv.moved_map, "center_map": mv.center_map,
                 "forming": sorted(tuple(x) for x in pair),
-                "reason": "forming bond absent from QM/MM oracle reaction "
-                          "centre — spurious atom-mapper artefact",
+                "reason": "this bond does not form between the reference structures",
             })
 
     uncovered = [
@@ -1162,11 +1095,7 @@ def reconcile_moves_with_oracle(
 
 
 # ---------------------------------------------------------------------------
-# Canonicalise a docked ligand: generic UNL/element names -> proper resname
-# + atom names. Generalises phase16 build_rp_pair RCSB rename (no per-ligand
-# hard-coded dict): the name authority is a reference PDB (CCD template or
-# QM/MM oracle) whose atom names transfer through an SDF graph bridge; the
-# deterministic element-index scheme is the no-reference fallback.
+# Names of a docked ligand: from a reference PDB, or element and number
 # ---------------------------------------------------------------------------
 
 def _fmt_atom_name(name: str, elem: str) -> str:
@@ -1411,12 +1340,7 @@ def _obabel_smiles_to_rdkit_valid(smi: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Oracle-direct move derivation. For QM/MM oracle systems atom identity is
-# preserved across R/P, so infer_reaction_center IS the ground-truth move
-# set — the auto-map / RXNMapper proposer is redundant and RC3-limited
-# there. This path builds AtomMoves straight from the oracle geometry,
-# generalising the canonical projection to every oracle system / reaction
-# type with no SMILES extraction or token limit.
+# Moves from two reference structures, whose atoms correspond one to one
 # ---------------------------------------------------------------------------
 
 def moves_from_oracle(
@@ -1478,13 +1402,7 @@ def moves_from_oracle(
         )
         em = A.atoms[m].element.strip() or "C"
         eb = A.atoms[b].element.strip() or "C"
-        # A-P3: prefer the oracle-measured product forming-bond distance
-        # over the covalent-radius ideal. For carbonyl-forming / acyl-
-        # hydrolysis chemistry the ideal (single-bond) systematically
-        # overshoots the true partial-double-bond length (VIM1 nascent
-        # C-O: 1.43 ideal vs 1.34 oracle). Clamp to [0.9, 2.2] A to
-        # reject TS-distorted artefacts -> fall back to ideal. The
-        # heuristic auto-map path (derive_atom_moves) is unchanged.
+        # the bond length of the reference, unless it is that of a transition state
         d_oracle = float(_np.linalg.norm(bcoords[b] - bcoords[m]))
         if 0.9 <= d_oracle <= 2.2:
             blen = d_oracle

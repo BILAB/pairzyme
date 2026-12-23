@@ -1,6 +1,6 @@
 {
   "name": "pairzyme",
-  "version": "0.0.1-dev.0",
+  "version": "0.1.0",
   "author": {"name": "PairZyme contributors"},
   "license": "MIT",
   "skills": "./skills/",

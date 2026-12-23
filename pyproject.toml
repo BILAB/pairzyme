@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pairzyme"
-version = "0.0.1.dev0"
-description = "AF3-guided reaction-aware multistate enzyme R/IM/P complex initializer."
+dynamic = ["version"]
+description = "Reactant and product enzyme complexes from a reaction SMILES"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Takuto Ohmura" }]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3.11",
     "License :: OSI Approved :: MIT License",
     "Topic :: Scientific/Engineering :: Chemistry",
@@ -32,8 +32,15 @@ dev = ["pytest>=7", "pytest-cov", "ruff"]
 mapping = ["rxnmapper>=0.4", "setuptools<70"]
 docking = ["meeko>=0.7"]
 
+[project.urls]
+Homepage = "https://github.com/BILAB/pairzyme"
+Changelog = "https://github.com/BILAB/pairzyme/blob/main/CHANGELOG.md"
+
 [project.scripts]
 pairzyme = "pairzyme.cli:cli"
+
+[tool.setuptools.dynamic]
+version = {attr = "pairzyme.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -48,13 +48,14 @@ def _side(smiles: str):
 
 
 def _skeleton(mol):
-    """Same atoms and bonds, all single and uncharged."""
+    """Same atoms (element and isotope) and bonds, all single and uncharged."""
     from rdkit import Chem
 
     rw = Chem.RWMol()
     for a in mol.GetAtoms():
         b = Chem.Atom(a.GetAtomicNum())
         b.SetNoImplicit(True)
+        b.SetIsotope(a.GetIsotope())
         rw.AddAtom(b)
     for b in mol.GetBonds():
         rw.AddBond(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), Chem.BondType.SINGLE)
@@ -90,7 +91,22 @@ def _common_edges(r, p, timeout: int, strict: bool) -> list[dict[int, int]]:
     found = rdRascalMCES.FindMCES(r, p, opts)
     if any(f.timedOut for f in found):
         raise TimeoutError(f"the common subgraph search did not finish in {timeout} s")
-    return [dict(f.atomMatches()) for f in found] or [{}]
+    return [_one_to_one(f.atomMatches(), r, p) for f in found] or [{}]
+
+
+def _one_to_one(matches, r, p) -> dict[int, int]:
+    """Atom pairs of a common subgraph, without the ones that cannot stand together.
+
+    Equal edges do not guarantee equal atoms: a three-membered ring and a
+    branching atom have the same line graph, and RascalMCES does not compare
+    isotopes. Atoms left out are paired afterwards.
+    """
+    from collections import Counter
+
+    matches = [(int(i), int(j)) for i, j in matches
+               if r.GetAtomWithIdx(int(i)).GetIsotope() == p.GetAtomWithIdx(int(j)).GetIsotope()]
+    left, right = Counter(i for i, _ in matches), Counter(j for _, j in matches)
+    return {i: j for i, j in matches if left[i] == right[j] == 1}
 
 
 def _symmetries(mol, rows: list[int]) -> list[dict[int, int]]:
@@ -163,7 +179,7 @@ def _cost(r, p, pairs: dict[int, int]) -> int:
 
 
 def _pair_rest(r, p, pairs: dict[int, int], limit: int = 200) -> list[dict[int, int]]:
-    """Ways to pair the atoms outside the common subgraph: same element, best first.
+    """Ways to pair the atoms outside the common subgraph: same element and isotope, best first.
 
     All ways are listed if they are few; otherwise only the one with the least
     change in hydrogens and charge.
@@ -178,15 +194,17 @@ def _pair_rest(r, p, pairs: dict[int, int], limit: int = 200) -> list[dict[int, 
     left, right = defaultdict(list), defaultdict(list)
     for a in r.GetAtoms():
         if a.GetIdx() not in pairs:
-            left[a.GetAtomicNum()].append(a)
+            left[a.GetAtomicNum(), a.GetIsotope()].append(a)
     for b in p.GetAtoms():
         if b.GetIdx() not in used:
-            right[b.GetAtomicNum()].append(b)
+            right[b.GetAtomicNum(), b.GetIsotope()].append(b)
     groups, count = [], 1
     for number, atoms in left.items():
         if right.get(number):
             groups.append((atoms, right[number]))
             count *= perm(max(len(atoms), len(right[number])), min(len(atoms), len(right[number])))
+    if count > limit and len(groups) == 1 and count <= 5040:
+        limit = count               # one kind of atom only: still few enough to try all
     if count > limit:
         out = dict(pairs)
         for atoms, others in groups:
@@ -233,7 +251,7 @@ def map_minimal_change(reaction_smiles: str, *, timeout: int = 60) -> MinimalCha
         swaps_r, swaps_p = _symmetries(r, rest_r), _symmetries(p, rest_p)
         distinct: dict[tuple, dict[int, int]] = {}
         for m in sorted(found, key=lambda m: (-len(m), m))[:50]:
-            if len(m) < most - 2:
+            if len(m) < most - 4:
                 continue
             for a in swaps_r:
                 for b in swaps_p:

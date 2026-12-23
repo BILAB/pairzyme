@@ -1,6 +1,7 @@
 """CONECT records and formal charges of ligand residues, taken from SMILES."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,10 @@ def _by_distance(atoms: list[dict], multiplier: float) -> list[tuple[int, int, i
     return bonds
 
 
+_ATOM = r"(?:[^:-]?:-?\d+[A-Za-z]?:[^:-]+|[^:-]+:[^:-]+)"      # the residue number may be negative
+_CROSS_BOND = re.compile(rf"({_ATOM})-({_ATOM})")
+
+
 def _find_atom(residues: dict, spec: str) -> dict:
     parts = [p.strip() for p in spec.split(":")]
     if len(parts) == 2:
@@ -69,7 +74,7 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
     lines = Path(pdb_in).read_text().splitlines()
     found = _residues(lines)
     messages: list[str] = []
-    named: set[int] = set()
+    named: dict[int, str] = {}       # serial -> residue
     new_lines: list[str] = []
     n_bonds = 0
     for spec in residues:
@@ -94,15 +99,16 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
                     raise ValueError(f"{label}: the SMILES does not match ({exc})") from exc
                 bonds = _by_distance(atoms, bond_multiplier)
                 source = "distances, single bonds only"
-            named |= {a["serial"] for a in atoms}
+            named.update({a["serial"]: key for a in atoms})
             new_lines += conect_lines(bonds, [a["serial"] for a in atoms])
             n_bonds += len(bonds)
             messages.append(f"{label}: {len(bonds)} bonds from {source}")
     for spec in cross_bonds:
-        left, sep, right = spec.partition("-")
-        if not sep:
-            raise ValueError(f"--cross-bond must join two atoms with '-', got {spec!r}")
-        a, b = _find_atom(found, left), _find_atom(found, right)
+        ends = _CROSS_BOND.fullmatch(spec.strip())
+        if ends is None:
+            raise ValueError(f"--cross-bond must be two atoms, RES:ATOM or CHAIN:RESSEQ:ATOM, joined by '-', "
+                             f"got {spec!r}")
+        a, b = _find_atom(found, ends.group(1)), _find_atom(found, ends.group(2))
         new_lines.append(f"CONECT{a['serial']:5d}{b['serial']:5d}")
         n_bonds += 1
         messages.append(f"{spec}: bond between residues")
@@ -115,7 +121,7 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
         # bonds inside the named residues are replaced and references to absent
         # atoms are dropped; everything else stays
         partners = [s for s in serials[1:]
-                    if s in present and not (serials[0] in named and s in named)]
+                    if s in present and not (serials[0] in named and named[serials[0]] == named.get(s))]
         if partners and serials[0] in present:
             kept.append("CONECT" + "".join(f"{s:5d}" for s in (serials[0], *partners)))
     body = [ln for ln in lines if not ln.startswith("CONECT")]

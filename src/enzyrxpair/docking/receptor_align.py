@@ -63,6 +63,10 @@ def align_protein_backbone(mobile_pdb: Path, anchor_pdb: Path, *, near=None):
     allowed. Of all pairs of chains the one with the most residues that fit is
     used, and residues that deviate by more than 3 A are left out of the fit.
     ``near`` (a point in ``mobile_pdb``) prefers the chain that is closest to it.
+
+    In a homo-oligomer several chains of the anchor fit equally well. The one
+    that also brings the other chains onto each other is used, then the one with
+    the same chain ID.
     """
     import numpy as np
     from Bio.Align import PairwiseAligner, substitution_matrices
@@ -71,12 +75,14 @@ def align_protein_backbone(mobile_pdb: Path, anchor_pdb: Path, *, near=None):
     aligner.substitution_matrix = substitution_matrices.load("BLOSUM62")
     aligner.end_gap_score = 0.0
     mobile, anchor = _chains(Path(mobile_pdb)), _chains(Path(anchor_pdb))
+    every_m = np.array([p for _, xyz in mobile.values() for p in xyz]).reshape(-1, 3)
+    every_a = np.array([p for _, xyz in anchor.values() for p in xyz]).reshape(-1, 3)
     if near is not None and mobile:
         first = min(mobile, key=lambda c: np.linalg.norm(np.array(mobile[c][1]) - np.asarray(near), axis=1).min())
         mobile = {first: mobile[first]}
     best, longest = None, 0
-    for seq_m, xyz_m in mobile.values():
-        for seq_a, xyz_a in anchor.values():
+    for name_m, (seq_m, xyz_m) in mobile.items():
+        for name_a, (seq_a, xyz_a) in anchor.items():
             alignment = aligner.align(seq_m, seq_a)[0]
             pairs = [(i, j) for (a, b), (c, d) in zip(*alignment.aligned) for i, j in zip(range(a, b), range(c, d))]
             longest = max(longest, len(pairs))
@@ -93,10 +99,14 @@ def align_protein_backbone(mobile_pdb: Path, anchor_pdb: Path, *, near=None):
                     break
                 keep = new
             fitted = deviation < _MAX_DEVIATION_A
-            if fitted.sum() >= 30 and (best is None or fitted.sum() > best[0]):
+            if fitted.sum() >= 30:
                 rot, trans = _fit(p[fitted], q[fitted])
                 rmsd = float(np.sqrt(((p[fitted] @ rot.T + trans - q[fitted]) ** 2).sum(1).mean()))
-                best = (int(fitted.sum()), rot, trans, rmsd)
+                moved = every_m @ rot.T + trans
+                covered = sum(int(np.linalg.norm(every_a - x, axis=1).min() < _MAX_DEVIATION_A) for x in moved)
+                rank = (int(fitted.sum()), covered, name_m == name_a)
+                if best is None or rank > best[0]:
+                    best = (rank, rot, trans, rmsd)
     if best is None:
         raise ValueError(
             f"align_protein_backbone: {Path(mobile_pdb).name} and {Path(anchor_pdb).name} have no 30 residues "

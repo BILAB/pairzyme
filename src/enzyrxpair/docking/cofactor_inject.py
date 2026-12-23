@@ -8,6 +8,7 @@ User-facing yaml schema (proposed):
         R:
           pdb: bench_30/pdbs/1ZB6.pdb
           resname: DIN          # cofactor resname in co-crystal
+          smiles: "..."         # optional: bond orders and charges
         P:
           pdb: bench_30/pdbs/1ZCW.pdb
           resname: DIN
@@ -34,9 +35,9 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 
-def _read_hetatm_lines(pdb_path: Path, resname: str) -> list[str]:
+def _read_hetatm_lines(text: str, resname: str) -> list[str]:
     out = []
-    for ln in Path(pdb_path).read_text().splitlines():
+    for ln in text.splitlines():
         if not ln.startswith("HETATM"):
             continue
         if ln[17:20].strip() != resname:
@@ -45,11 +46,58 @@ def _read_hetatm_lines(pdb_path: Path, resname: str) -> list[str]:
     return out
 
 
+def _cofactor_mol(cof_lines: list[str], moved: list[str], text: str, smiles: str | None, resname: str):
+    """The cofactor at its new position, with bond orders and charges from ``smiles`` or the CONECT records."""
+    from rdkit import Chem
+    from rdkit.Geometry import Point3D
+
+    from ..pose_select import BondAssignError, match_smiles
+    from ..receptor.curator import _conect_serials
+    from ..validation.qmmm_oracle import _guess_element
+
+    if smiles:
+        heavy = [ln for ln in moved if (ln[76:78].strip() or _guess_element(ln[12:16])).upper() not in {"H", "D"}]
+        xyz = np.array([[float(ln[i:i + 8]) for i in (30, 38, 46)] for ln in heavy])
+        try:
+            _, order = match_smiles([(ln[76:78].strip() or _guess_element(ln[12:16])).upper() for ln in heavy],
+                                    xyz, smiles)
+        except BondAssignError as exc:
+            raise ValueError(f"cofactor {resname}: the SMILES does not match the residue ({exc})") from exc
+        mol = Chem.MolFromSmiles(smiles)
+        conf = Chem.Conformer(mol.GetNumAtoms())
+        for k, i in enumerate(order):
+            conf.SetAtomPosition(k, Point3D(*map(float, xyz[i])))
+        mol.AddConformer(conf, assignId=True)
+        return Chem.AddHs(mol, addCoords=True)
+    serials = {int(ln[6:11]) for ln in cof_lines}
+    conect = []
+    for ln in text.splitlines():
+        if ln.startswith("CONECT"):
+            record = _conect_serials(ln)
+            partners = [x for x in record[1:] if x in serials]
+            if record and record[0] in serials and partners:
+                conect.append("CONECT" + "".join(f"{x:5d}" for x in (record[0], *partners)))
+    block = "\n".join([*moved, *conect, "END"]) + "\n"
+    mol = Chem.MolFromPDBBlock(block, sanitize=False, removeHs=False, proximityBonding=not conect)
+    if mol is None:
+        raise ValueError(f"cofactor {resname}: RDKit could not read the residue")
+    if all(b.GetBondTypeAsDouble() == 1 for b in mol.GetBonds()):
+        log.warning("cofactor %s: no bond orders are recorded, so all bonds are written as single; "
+                    "give `smiles:` next to its resname to set them", resname)
+    try:
+        Chem.SanitizeMol(mol, sanitizeOps=(Chem.SanitizeFlags.SANITIZE_ALL
+                                           ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES))
+    except (ValueError, RuntimeError) as exc:
+        raise ValueError(f"cofactor {resname}: its bonds do not make a valid molecule ({exc})") from exc
+    return mol
+
+
 def extract_cofactor_to_sdf(
     cocrystal_pdb: Path,
     cofactor_resname: str,
     receptor_pdb: Path,
     out_sdf: Path,
+    smiles: str | None = None,
 ) -> Path:
     """Extract `cofactor_resname` from `cocrystal_pdb`, align via CA to
     `receptor_pdb`, write result to `out_sdf` (uses PDB-as-SDF approximation
@@ -62,7 +110,11 @@ def extract_cofactor_to_sdf(
 
     from .receptor_align import align_protein_backbone
 
-    cof_lines = _read_hetatm_lines(cocrystal_pdb, cofactor_resname)
+    from ..validation.structure_io import read_as_pdb_text, require_single_model
+
+    text = read_as_pdb_text(cocrystal_pdb)
+    require_single_model(text, str(cocrystal_pdb))
+    cof_lines = _read_hetatm_lines(text, cofactor_resname)
     if not cof_lines:
         raise ValueError(
             f"extract_cofactor_to_sdf: no HETATM {cofactor_resname} in {cocrystal_pdb}"
@@ -91,17 +143,7 @@ def extract_cofactor_to_sdf(
             padded[:30] + f"{float(v[0]):>8.3f}{float(v[1]):>8.3f}{float(v[2]):>8.3f}" + padded[54:].rstrip()
         )
 
-    mini_pdb = "\n".join(out_lines) + "\nEND\n"
-    mol = Chem.MolFromPDBBlock(mini_pdb, sanitize=False, removeHs=False, proximityBonding=True)
-    if mol is None:
-        raise ValueError("extract_cofactor_to_sdf: RDKit could not parse cofactor PDB block")
-    try:
-        Chem.SanitizeMol(
-            mol,
-            sanitizeOps=(Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES),
-        )
-    except Exception:
-        pass
+    mol = _cofactor_mol(cof_lines, out_lines, text, smiles, cofactor_resname)
 
     out_sdf.parent.mkdir(parents=True, exist_ok=True)
     w = Chem.SDWriter(str(out_sdf))
@@ -135,6 +177,6 @@ def resolve_cofactor_yaml(
         resname = entry["resname"]
         sdf_path = out_dir / f"cofactor_{state}_{resname}.sdf"
         # a state without its cofactor would be another reaction: do not go on without it
-        extract_cofactor_to_sdf(pdb, resname, receptor, sdf_path)
+        extract_cofactor_to_sdf(pdb, resname, receptor, sdf_path, smiles=entry.get("smiles"))
         out[state] = [sdf_path]
     return out

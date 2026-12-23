@@ -137,6 +137,40 @@ def _connection_records(text: str) -> list[tuple[int, ...]]:
     return records
 
 
+def _pair_records(text: str) -> tuple[list[str], list[str]]:
+    """SSBOND and LINK lines for the disulfides and metal contacts that only CONECT records name."""
+    lines = text.splitlines()
+    atoms = {int(ln[6:11]): ln for ln in lines if ln.startswith(("ATOM  ", "HETATM"))}
+    said = set()
+    for ln in lines:
+        if ln.startswith("SSBOND") and _ssbond_residues(ln):
+            said.add(frozenset(_ssbond_residues(ln)))
+        elif ln.startswith("LINK"):
+            said.add(frozenset(_link_residues(ln)))
+    bridges, links = [], []
+    for ln in lines:
+        if not ln.startswith("CONECT"):
+            continue
+        serials = _conect_serials(ln)
+        for other in serials[1:]:
+            a, b = atoms.get(serials[0]), atoms.get(other)
+            if a is None or b is None or a[17:27] == b[17:27]:
+                continue
+            ends = frozenset((x[21:22], x[22:27].strip()) for x in (a, b))
+            if ends in said:
+                continue
+            d = sum((float(a[i:i + 8]) - float(b[i:i + 8])) ** 2 for i in (30, 38, 46)) ** 0.5
+            if _is_cys_sulfur(a) and _is_cys_sulfur(b):
+                said.add(ends)
+                bridges.append(f"SSBOND {len(bridges) + 1:3d} CYS {a[21]} {a[22:27]}   CYS {b[21]} {b[22:27]}"
+                               f"{'':23s}{'1555':>6s} {'1555':>6s} {d:5.2f}")
+            elif _is_metal_atom(a) or _is_metal_atom(b):
+                said.add(ends)
+                links.append(f"LINK        {a[12:16]} {a[17:20]} {a[21]}{a[22:27]}{'':15s}{b[12:16]} {b[17:20]} "
+                             f"{b[21]}{b[22:27]}  {'1555':>6s} {'1555':>6s} {d:5.2f}")
+    return bridges, links
+
+
 def _with_connections(lines: list[str], records: list[tuple[int, ...]],
                       header: list[str] = ()) -> str:
     """Atom lines plus the connection records whose atoms are all present."""
@@ -156,7 +190,7 @@ def _with_connections(lines: list[str], records: list[tuple[int, ...]],
 
 
 def _resolve_altlocs(text: str) -> tuple[str, list[str]]:
-    """Keep one alternate location per residue: the highest summed occupancy, first on ties.
+    """Keep one alternate location per residue: the highest occupancy, first on ties.
 
     Returns the text with the altLoc column cleared and the residues resolved.
     """
@@ -165,7 +199,7 @@ def _resolve_altlocs(text: str) -> tuple[str, list[str]]:
         if line.startswith(('ATOM  ', 'HETATM')) and line[16:17].strip():
             value = float(line[54:60]) if line[54:60].strip() else 0.0
             by_alt = occ.setdefault(line[17:27], {})
-            by_alt[line[16]] = by_alt.get(line[16], 0.0) + value
+            by_alt[line[16]] = max(by_alt.get(line[16], 0.0), value)
     if not occ:
         return text, []
     # microheterogeneity: two residue names at one position are alternatives too
@@ -207,6 +241,9 @@ def _select_pdb(src: Path, dst: Path, chain: str | None, drop: set[str]) -> Path
     known: set[int] = set()
     out = []
     lines = src.read_text().splitlines()
+    from ..validation.structure_io import require_single_model
+
+    require_single_model("\n".join(lines), str(src))
     present = {ln[17:20].strip().upper() for ln in lines if ln.startswith(("ATOM", "HETATM"))}
     if chain and not any(ln.startswith(("ATOM", "HETATM")) and ln[21:22] == chain for ln in lines):
         raise ValueError(f"no atoms on chain {chain!r} in {src}")
@@ -281,9 +318,12 @@ def curate_receptor(
     in_pdb = Path(in_pdb)
     out_dir = Path(out_dir)
     if chain or drop_resnames:
-        if in_pdb.suffix.lower() in {".cif", ".mmcif"}:
-            raise ValueError("chain / drop_resnames selection needs a PDB-format input")
         out_dir.mkdir(parents=True, exist_ok=True)
+        if in_pdb.suffix.lower() in {".cif", ".mmcif"}:
+            from ..validation.structure_io import write_as_pdb
+
+            # covalent and coordination records become LINK, which is checked below
+            in_pdb = write_as_pdb(in_pdb, out_dir / "converted_input.pdb")
         in_pdb = _select_pdb(in_pdb, out_dir / "selected_input.pdb", chain,
                              {r.upper() for r in (drop_resnames or [])})
     if in_pdb.suffix.lower() in {".cif", ".mmcif"}:
@@ -326,11 +366,15 @@ def curate_receptor(
     water_atoms_dropped = 0
     # Accept PDB or CIF; CIF goes through gemmi → PDB-format text in the
     # `validation.structure_io.read_as_pdb_text` helper.
-    from ..validation.structure_io import read_as_pdb_text
+    from ..validation.structure_io import read_as_pdb_text, require_single_model
 
-    text, altlocs = _resolve_altlocs(read_as_pdb_text(in_pdb))
+    text = read_as_pdb_text(in_pdb)
+    require_single_model(text, str(in_pdb))
+    text, altlocs = _resolve_altlocs(text)
     connections = _connection_records(text)
-    header = [ln for ln in text.splitlines() if ln.startswith(("SSBOND", "LINK"))]
+    bridges, links = _pair_records(text)
+    header = [*(ln for ln in text.splitlines() if ln.startswith("SSBOND")), *bridges,
+              *(ln for ln in text.splitlines() if ln.startswith("LINK")), *links]
     in_chain = chain_residues([ln for ln in text.splitlines() if ln.startswith(("ATOM", "HETATM"))])
     removed: dict[str, int] = {}
     for raw_line in text.splitlines():

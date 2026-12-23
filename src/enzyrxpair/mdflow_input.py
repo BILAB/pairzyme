@@ -121,6 +121,8 @@ def _select(atoms: list[Atom], sel: dict) -> list[Atom]:
             continue
         if "resseq" in sel and a.resseq != int(sel["resseq"]):
             continue
+        if "icode" in sel and a.icode != str(sel["icode"]):
+            continue
         if "name" in sel and a.name != str(sel["name"]):
             continue
         out.append(a)
@@ -402,6 +404,7 @@ def parameterize(comp_pdb: Path, resname: str, charge: int, amber_bin: Path | No
                 "and frcmod files for this component: published cofactor parameters, or charges from a QM "
                 "calculation. The output is in components/sqm.out")
         raise ValueError(f"antechamber failed for {resname} (exit {r.returncode}); see antechamber_{resname}.log")
+    _restore_names(prep, comp_pdb)
     residual = _fix_prepi_charge(prep, charge)
     r2 = subprocess.run([tool("parmchk2"), "-i", prep.name, "-f", "prepi", "-o", frcmod.name, "-s", "gaff2"],
                         cwd=work, capture_output=True, text=True)
@@ -413,6 +416,29 @@ def parameterize(comp_pdb: Path, resname: str, charge: int, amber_bin: Path | No
             "rounding_moved_e": round(residual, 4), "frcmod_attn": text.upper().count("ATTN"),
             "max_penalty": max(penalties) if penalties else 0.0,
             "validated": False}
+
+
+def _restore_names(prep: Path, comp_pdb: Path) -> None:
+    """Give the atoms of ``prep`` the names of the structure.
+
+    antechamber writes CL1 as Cl1; tleap tells the case, and an atom without a
+    template atom has no parameters.
+    """
+    names = [line[12:16].strip() for line in comp_pdb.read_text().splitlines() if line.startswith(("ATOM", "HETATM"))]
+    by_upper = {n.upper(): n for n in names}
+    if len(by_upper) != len(names):
+        raise ValueError(f"{comp_pdb.name}: atom names that differ only in case")
+    text = prep.read_text()
+    written = [ln.split()[1] for ln in text.splitlines()
+               if len(ln.split()) >= 11 and ln.split()[0].isdigit() and ln.split()[1] != "DUMM"]
+    unknown = [n for n in written if n.upper() not in by_upper]
+    if unknown:
+        raise ValueError(f"{prep.name}: atoms {unknown[:6]} are not atoms of {comp_pdb.name}")
+    for n in written:
+        want = by_upper[n.upper()]
+        if n != want:
+            text = re.sub(rf"(?<!\S){re.escape(n)}(?!\S)", want, text)
+    prep.write_text(text)
 
 
 def _is_float(s: str) -> bool:
@@ -460,12 +486,12 @@ def _disulfides(text: str, protein: list[Atom]) -> list[tuple[Atom, Atom]]:
     Two sulfurs at bonding distance without a record would reach tleap as two
     reduced cysteines, so they stop the build.
     """
-    from .receptor.curator import _ssbond_residues
+    from .receptor.curator import _pair_records, _ssbond_residues
 
     sulfur = {(a.chain, f"{a.resseq}{a.icode}"): a for a in protein
               if a.name == "SG" and a.resname in {"CYS", "CYX"}}
     pairs = []
-    for line in text.splitlines():
+    for line in [*text.splitlines(), *_pair_records(text)[0]]:       # also those that only CONECT names
         if line.startswith("SSBOND"):
             ends = _ssbond_residues(line)
             if ends is None:
@@ -505,7 +531,7 @@ def _modified_residues(spec: dict, atoms: list[Atom], chains: list[str]) -> list
     out = []
     for entry in (spec.get("protein") or {}).get("modified") or []:
         chain, _, resseq = str(entry.get("residue", "")).partition(":")
-        hits = [a for a in atoms if a.chain == chain and str(a.resseq) == resseq]
+        hits = [a for a in atoms if a.chain == chain and f"{a.resseq}{a.icode}" == resseq]
         if not hits or chain not in chains:
             raise ValueError(f"protein.modified: no residue {entry.get('residue')!r} in protein.chains")
         if not _in_chain(hits, atoms):
@@ -591,8 +617,11 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     base = spec_path.parent
     complex_path = (base / spec["complex"]).resolve()
     from .receptor.curator import _resolve_altlocs
+    from .validation.structure_io import require_single_model
 
-    text, altlocs = _resolve_altlocs(complex_path.read_text())
+    text = complex_path.read_text()
+    require_single_model(text, str(complex_path))
+    text, altlocs = _resolve_altlocs(text)
     atoms = read_pdb(complex_path, text=text)
     chains = [str(c) for c in spec.get("protein", {}).get("chains", [])]
     if not chains:
@@ -628,6 +657,11 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         keys = {(a.chain, a.resseq, a.resname) for a in res_atoms}
         if len(keys) != 1:
             raise ValueError(f"component selection {sel} matches {len(keys)} residues, need exactly 1")
+        whole = [a for a in atoms if (a.chain, a.resseq, a.icode, a.resname)
+                 == (res_atoms[0].chain, res_atoms[0].resseq, res_atoms[0].icode, res_atoms[0].resname)]
+        if len(whole) != len(res_atoms):
+            raise ValueError(f"component selection {sel} takes {len(res_atoms)} of the {len(whole)} atoms of "
+                             f"{_sel_text(res_atoms[0])}; select whole residues")
         resname = str(entry.get("resname") or res_atoms[0].resname)
         water = _is_water(str(entry.get("smiles", "")))
         if water:

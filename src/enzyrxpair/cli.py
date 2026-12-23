@@ -40,11 +40,6 @@ def cli() -> None:
     """EnzyRxPair: AF3-guided reaction-aware multistate enzyme complex initializer."""
 
 
-def _split_residue(value: str) -> tuple[str, int]:
-    chain, _, number = value.partition(":")
-    return chain, int(number)
-
-
 @cli.command("preflight")
 @click.option("--mode", type=click.Choice(["existing", "af3", "docking"]), default="existing")
 @click.option("--run-config", type=click.Path(path_type=Path, exists=True), default=None)
@@ -61,15 +56,15 @@ def preflight_cli(mode: str, run_config: Path | None) -> None:
 @click.option("--complex-pdb", type=click.Path(path_type=Path, exists=True), required=True)
 @click.option("--smiles", default=None, help="reference SMILES of the ligand")
 @click.option("--ligand-chain", default="X", show_default=True)
-@click.option("--ligand-resseq", type=int, default=None,
-              help="residue number of the ligand, when its chain holds several molecules")
+@click.option("--ligand-resseq", default=None,
+              help="residue number (with insertion code) of the ligand, when its chain holds several molecules")
 @click.option("--components", type=click.Path(path_type=Path, exists=True), default=None,
               help="components.json of a build with several molecules; checks every one (instead of --smiles)")
 @click.option("--state", default=None, help="state of --components that the complex shows, e.g. R")
 @click.option("--source", "sources", type=click.Path(path_type=Path, exists=True), multiple=True,
               help="Provenance file to include; repeat for mapping, config, seed/log and source metadata.")
 @click.option("--out", "out_dir", type=click.Path(path_type=Path), required=True)
-def handoff_cli(complex_pdb: Path, smiles: str | None, ligand_chain: str, ligand_resseq: int | None,
+def handoff_cli(complex_pdb: Path, smiles: str | None, ligand_chain: str, ligand_resseq: str | None,
                 components: Path | None, state: str | None,
                 sources: tuple[Path, ...], out_dir: Path) -> None:
     """Package a validated complex, mapping and provenance for review before md-flow."""
@@ -1359,7 +1354,7 @@ def _run_build_assembly(loaded, out_dir: Path, states_block: dict, maps_block: l
          "ligand pose lines up with the SMILES the pipeline assumes).",
 )
 @click.option("--keep-waters", is_flag=True, help="Retain ordered waters; review their role before docking or MD.")
-@click.option("--chain", default=None, help="keep only this chain (PDB input)")
+@click.option("--chain", default=None, help="keep only this chain")
 @click.option("--keep-resname", "keep_resnames", multiple=True,
               help="also keep this cofactor/ion residue (added to the default list, e.g. NAP)")
 @click.option("--drop-resname", "drop_resnames", multiple=True,
@@ -1459,9 +1454,8 @@ def curate(
 )
 @click.option(
     "--ligand-resseq",
-    type=int,
     default=None,
-    help="residue number of the ligand, when its chain holds several molecules",
+    help="residue number (with insertion code) of the ligand, when its chain holds several molecules",
 )
 @click.option(
     "--cofactor-resname",
@@ -1502,7 +1496,7 @@ def validate(
     complex_pdb: Path,
     smiles: str,
     ligand_chain: str,
-    ligand_resseq: int | None,
+    ligand_resseq: str | None,
     cofactor_resname: str | None,
     cofactor_atom_name: str | None,
     cofactor_resseq: int | None,
@@ -1883,8 +1877,7 @@ def run(
             elif (built_components or {}).get(state):
                 from .validation.structure_check import validate_component
 
-                checks = [validate_component(path, c["smiles"], *_split_residue(c["residue"]),
-                                             linked=c["part_of_protein"])
+                checks = [validate_component(path, c["smiles"], c["residue"], linked=c["part_of_protein"])
                           for c in built_components[state]]
                 entry["components"] = checks
                 entry["overall_ok"] = len(checks) == len(components) and all(c["ok"] for c in checks)

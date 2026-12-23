@@ -6,11 +6,41 @@ import json
 import shutil
 from pathlib import Path
 
+from .validation.qmmm_oracle import parse_residue_id
 from .validation.structure_check import validate_complex, validate_component
 
 
+def _check_atom_table(complex_pdb: Path, components: list[dict], checks: list[dict]) -> None:
+    """The atom table must name every heavy atom of its residue once, and every map number once."""
+    from .validation.qmmm_oracle import _guess_element, residue_id
+
+    present: dict[str, set[str]] = {}
+    for line in complex_pdb.read_text().splitlines():
+        if line.startswith(("ATOM  ", "HETATM")):
+            name = line[12:16].strip()
+            if (line[76:78].strip() or _guess_element(name)).upper() not in {"H", "D"}:
+                present.setdefault(residue_id(line), set()).add(name)
+    numbers = [a["map"] for c in components for a in c["atoms"]]
+    for c, check in zip(components, checks):
+        names = [a["name"] for a in c["atoms"]]
+        heavy = present.get(residue_id_text(c["residue"]), set())
+        problem = {}
+        if set(names) != heavy or len(set(names)) != len(names):
+            problem["names"] = sorted(set(names) ^ heavy) or "repeated"
+        if any(numbers.count(a["map"]) > 1 for a in c["atoms"]):
+            problem["map_numbers"] = "repeated"
+        if problem:
+            check["ok"] = False
+            check["failed"]["atom_table"] = {"error": "the component table does not describe this residue", **problem}
+
+
+def residue_id_text(value: str) -> str:
+    chain, number, icode = parse_residue_id(value)
+    return f"{chain}:{number}{icode}"
+
+
 def prepare_handoff(complex_pdb: Path, smiles: str | None, out_dir: Path, *,
-                    ligand_chain: str = "X", ligand_resseq: int | None = None,
+                    ligand_chain: str = "X", ligand_resseq: int | str | None = None,
                     components: list[dict] | None = None,
                     sources: tuple[Path, ...] = ()) -> dict:
     """Write a new, self-contained candidate bundle, retaining rejected evidence."""
@@ -21,11 +51,9 @@ def prepare_handoff(complex_pdb: Path, smiles: str | None, out_dir: Path, *,
         if not path.is_file():
             raise ValueError(f"input file missing: {path}")
     if components is not None:
-        checks = []
-        for c in components:
-            chain, _, number = c["residue"].partition(":")
-            checks.append(validate_component(complex_pdb, c["smiles"], chain, int(number),
-                                             linked=c["part_of_protein"]))
+        checks = [validate_component(complex_pdb, c["smiles"], c["residue"], linked=c["part_of_protein"])
+                  for c in components]
+        _check_atom_table(complex_pdb, components, checks)
         ok = bool(checks) and all(c["ok"] for c in checks)
         validation = {"overall_ok": ok, "components": checks}
         mapping, provenance = components, {}
@@ -54,7 +82,8 @@ def prepare_handoff(complex_pdb: Path, smiles: str | None, out_dir: Path, *,
         "ligand_resseq": ligand_resseq,
         # ready to paste under `components:` of an mdflow-input spec
         "mdflow_components": None if components is None else [
-            {"from": dict(zip(("chain", "resseq"), (c["residue"].split(":")[0], int(c["residue"].split(":")[1])))),
+            {"from": {k: v for k, v in zip(("chain", "resseq", "icode"), parse_residue_id(c["residue"]))
+                      if k != "icode" or v},
              "smiles": c["smiles"], "resname": c["resname"]}
             for c in components if not c["part_of_protein"]],
         "smiles": smiles, "validation": "validation.json",

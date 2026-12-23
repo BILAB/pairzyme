@@ -1201,7 +1201,7 @@ def _read_sdf_explicit_h(sdf_path: Path):
     if not len(suppl) or suppl[0] is None:
         raise ValueError(f"_read_sdf_explicit_h: cannot read {sdf_path}")
     mol = suppl[0]
-    if len(Chem.GetMolFrags(mol)) > 1:
+    if len(suppl) > 1 or len(Chem.GetMolFrags(mol)) > 1:
         raise ValueError(f"{sdf_path} holds several molecules; write one SDF per molecule and list "
                          "them under the state")
     # If the SDF lacks Hs, add them now (caller must guarantee 3D coords).

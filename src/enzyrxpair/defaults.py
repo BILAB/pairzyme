@@ -97,6 +97,9 @@ DEFAULT_ASSEMBLY_CONFORMERS = 30
 DEFAULT_ASSEMBLY_DUPLICATE_RMSD_A = 1.0
 """Two poses of a molecule closer than this count as the same pose."""
 
+DEFAULT_ASSEMBLY_FRAME_SHIFT_A = 2.0
+"""Median CA shift above which two per-state receptors do not share a frame."""
+
 DEFAULT_ASSEMBLY_CLASH_A = 2.0
 """Heavy-atom contact with the receptor that `validate` reports as a clash."""
 

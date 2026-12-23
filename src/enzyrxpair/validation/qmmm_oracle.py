@@ -9,6 +9,7 @@ two snapshots, restricted to heavy atoms of the substrate / cofactor block
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -93,6 +94,22 @@ def parse_pdb(path: Path | str) -> Structure:
             continue
         atoms.append(Atom(serial, name, resname, chain, resseq, element, x, y, z))
     return Structure(atoms=atoms)
+
+
+_RESIDUE_ID = re.compile(r"\s*([^:\s]?)\s*:\s*(-?\d+)([A-Za-z]?)\s*")
+
+
+def parse_residue_id(value: str) -> tuple[str, int, str]:
+    """``CHAIN:RESSEQ`` with an optional insertion code (``A:52A``); the chain may be blank (``:-7``)."""
+    m = _RESIDUE_ID.fullmatch(str(value))
+    if m is None:
+        raise ValueError(f"residue must be CHAIN:RESSEQ (with the insertion code, if any), got {value!r}")
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
+def residue_id(line: str) -> str:
+    """``CHAIN:RESSEQ`` plus insertion code of a PDB atom line."""
+    return f"{line[21:22].strip()}:{line[22:26].strip()}{line[26:27].strip()}"
 
 
 PEPTIDE_BOND_A = 1.7

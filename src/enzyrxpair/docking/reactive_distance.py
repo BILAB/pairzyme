@@ -33,31 +33,40 @@ def _positions_by_atom(pdb_path: Path, mol, ligand_chain: str) -> dict[int, np.n
 
     The ligand is matched to the molecules of the mapped SMILES by its
     structure: the atom order of the PDB is that of the SDF, which need not be
-    the order of the SMILES.
+    the order of the SMILES. Recorded bond orders and charges (CONECT, column
+    79) are used, so that C=O and C-O(-) are told apart; without them the atoms
+    are matched by distances.
     """
     from rdkit import Chem
 
     from ..pose_select import BondAssignError, match_smiles
-    from ..validation.qmmm_oracle import _guess_element
+    from ..validation.structure_check import _filter_by_chain, _load_mol_from_pdb
 
-    elements, xyz = [], []
-    for line in Path(pdb_path).read_text().splitlines():
-        if line.startswith(("ATOM", "HETATM")) and line[21:22] == ligand_chain:
-            elements.append((line[76:78].strip() or _guess_element(line[12:16])).upper())
-            xyz.append([float(line[i:i + 8]) for i in (30, 38, 46)])
-    if not elements:
+    whole = _load_mol_from_pdb(Path(pdb_path), proximityBonding=False)
+    ligand = _filter_by_chain(whole, ligand_chain)
+    if ligand is None:
         return {}
-    xyz = np.array(xyz)
-    heavy = [i for i, e in enumerate(elements) if e != "H"]
+    xyz = np.array(ligand.GetConformer().GetPositions())
+    heavy = [a.GetIdx() for a in ligand.GetAtoms() if a.GetAtomicNum() > 1]
+    recorded = None
+    if ligand.GetNumBonds():
+        recorded = Chem.Mol(ligand)
+        try:
+            Chem.SanitizeMol(recorded)
+        except (ValueError, RuntimeError):
+            recorded = None
     indices = Chem.GetMolFrags(mol)
     for idx, frag in zip(indices, Chem.GetMolFrags(mol, asMols=True)):
         if frag.GetNumAtoms() != len(heavy):
             continue
+        match = recorded.GetSubstructMatch(frag) if recorded is not None else ()
+        if match:
+            return {idx[k]: xyz[i] for k, i in enumerate(match)}
         try:
-            _, match = match_smiles([elements[i] for i in heavy], xyz[heavy], frag)
+            _, order = match_smiles([ligand.GetAtomWithIdx(i).GetSymbol() for i in heavy], xyz[heavy], frag)
         except BondAssignError:
             continue
-        return {idx[k]: xyz[heavy[i]] for k, i in enumerate(match)}
+        return {idx[k]: xyz[heavy[i]] for k, i in enumerate(order)}
     return {}
 
 

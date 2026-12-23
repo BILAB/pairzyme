@@ -29,9 +29,11 @@ coupled:
   assembly: {n_seeds: 10, keep: 5}
 ```
 
-An entry is an SDF file, `receptor:CHAIN:RESSEQ` for a molecule that is already in the receptor, or a mapping with `sdf`, `residue` and `resname`. The build stops if a molecule is missing or left over, if the reaction is not balanced, or if a molecule to dock is already in the receptor. Metal ions and cofactors that do not react stay in the receptor and are not listed.
+An entry is an SDF file, `receptor:CHAIN:RESSEQ` for a molecule that is already in the receptor (add the insertion code, if any: `A:52A`), or a mapping with `sdf`, `residue` and `resname`. Copies of the same molecule are taken in the order of the mapped SMILES. The build stops if a molecule is missing or left over, if the reaction is not balanced, or if a molecule to dock is already in the receptor. Metal ions and cofactors that do not react stay in the receptor and are not listed.
 
-1. **R is assembled.** Molecules in the receptor keep their place. The others are docked in the order of the list, each next to those placed before it. A pose is kept if every pair of atoms that will be bonded is within `nac_threshold_aa`, and poses are ranked by affinity plus the deviation of those distances from `nac_target_aa`.
+The mapped SMILES sets the charge and hydrogens of every molecule. If the receptor file records others for a residue, `receptor_state_changes` in `summary.json` lists both. With one receptor per state (`receptors:`), superpose them first.
+
+1. **R is assembled.** Molecules in the receptor keep their place. The others are docked in the order of the list, each next to those placed before it. A pose is kept if every pair of atoms that will be bonded between two molecules is within `nac_threshold_aa`; the build stops if molecules that are all in the receptor are farther apart. Poses are ranked by affinity plus the deviation of those distances from `nac_target_aa`.
 2. **P is relaxed from R.** Conformers of the P molecules are fitted to the R positions of the same atoms and relaxed together (UFF without electrostatics). The new bonds close while the other atoms are held near their R positions, away from the pocket and at their metals.
 3. **Every molecule is checked** against its SMILES and for clashes. Pairs with a failed check are listed in `summary.json` but not selected.
 
@@ -50,7 +52,7 @@ A protein residue can react as well. List it in both states and write its part o
 | `contacts` | none | More pairs of map numbers to bring together, `[[9, 55]]`. Use it for hydride and proton transfer, where no bond between heavy atoms changes |
 | `angles` | none | `[[attacking, central, leaving, minimum in degrees]]` by map number, e.g. for an in-line displacement |
 
-The angle between each new bond and the bond that breaks at the same atom is reported for every pair, and it filters poses only when `angles` is set. If a molecule in the receptor is closer than 2.0 Å to another atom, it is moved off before docking; `receptor_contact_relief` in `summary.json` gives the distance.
+The angle between each new bond and the bond that breaks at the same atom is reported for every pair, and it filters poses only when `angles` is set. A ring closure inside one molecule counts in the score but not in the distance limit. If a molecule in the receptor is closer than 2.0 Å to another atom, it is moved off before docking; `receptor_contact_relief` in `summary.json` gives the distance.
 
 ## NAC enforcement variants (`--reactive-dock`)
 

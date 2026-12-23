@@ -83,12 +83,13 @@ def _load_mol_from_pdb(pdb: Path, *, proximityBonding: bool = True):
     return mol
 
 
-def _is_ligand(info, chain: str, resseq: Optional[int]) -> bool:
+def _is_ligand(info, chain: str, resseq: Optional[int | str]) -> bool:
+    """``resseq`` may carry an insertion code (``"52A"``)."""
     return info.GetChainId().strip() == chain.strip() and (
-        resseq is None or info.GetResidueNumber() == resseq)
+        resseq is None or f"{info.GetResidueNumber()}{info.GetInsertionCode().strip()}" == str(resseq))
 
 
-def _filter_by_chain(mol, chain: str, resseq: Optional[int] = None):
+def _filter_by_chain(mol, chain: str, resseq: Optional[int | str] = None):
     """Return a sub-Mol containing only atoms on ``chain`` (and residue ``resseq``)."""
     from rdkit import Chem
 
@@ -134,6 +135,8 @@ def _match_reference(mol_pose, smiles: str):
         return None, None
     if mol_pose.GetNumHeavyAtoms() != ref.GetNumHeavyAtoms():
         return ref, None
+    if any(a.GetAtomicNum() == 1 and a.GetDegree() != 1 for a in mol_pose.GetAtoms()):
+        return ref, None        # a hydrogen without a bond is not part of the molecule
     heavy_bonds = sum(
         b.GetBeginAtom().GetAtomicNum() != 1 and b.GetEndAtom().GetAtomicNum() != 1
         for b in mol_pose.GetBonds()
@@ -277,7 +280,7 @@ def _atom_mapping_table(mol_pose, smiles: str) -> list[dict]:
 
 
 def _check_clash(mol_complex, ligand_chain: str, *, threshold: float = 2.0,
-                 ligand_resseq: Optional[int] = None) -> CheckResult:
+                 ligand_resseq: Optional[int | str] = None) -> CheckResult:
     """Count receptor-ligand heavy-heavy pairs within threshold Å."""
     conf = mol_complex.GetConformer()
     lig_xyzs = []
@@ -319,7 +322,7 @@ def _check_nac(mol_complex, ligand_chain: str,
                cofactor_resname: Optional[str], cofactor_atom_name: Optional[str],
                cofactor_resseq: Optional[int] = None,
                cofactor_chain: Optional[str] = None,
-               ligand_resseq: Optional[int] = None) -> CheckResult:
+               ligand_resseq: Optional[int | str] = None) -> CheckResult:
     """Closest 3 heavy-heavy distances between ligand chain and cofactor atom (when supplied).
 
     The partner may be a protein residue atom (e.g. ASP/OD2); ``cofactor_resseq``
@@ -376,7 +379,7 @@ def validate_complex(
     smiles: str,
     *,
     ligand_chain: str = "X",
-    ligand_resseq: Optional[int] = None,
+    ligand_resseq: Optional[int | str] = None,
     cofactor_resname: Optional[str] = None,
     cofactor_atom_name: Optional[str] = None,
     cofactor_resseq: Optional[int] = None,
@@ -397,7 +400,7 @@ def validate_complex(
         raise ValueError("select a single model before validation")
     selected = [line for line in lines if line.startswith(("ATOM  ", "HETATM"))
                 and line[21:22].strip() == ligand_chain.strip()
-                and (ligand_resseq is None or line[22:26].strip() == str(ligand_resseq))]
+                and (ligand_resseq is None or line[22:27].replace(" ", "") == str(ligand_resseq))]
     identities = [(line[22:27], line[12:16]) for line in selected]
     if any(line[16:17] not in {"", " "} for line in selected) or len(set(identities)) != len(identities):
         raise ValueError("select unambiguous ligand atoms (no alternate locations or duplicate names)")
@@ -469,46 +472,56 @@ def validate_complex(
     )
 
 
-def validate_component(complex_pdb: Path, smiles: str, chain: str, resseq: int, *,
-                       linked: bool = False) -> dict:
-    """Checks of one molecule of a complex, as a short record.
+def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: bool = False) -> dict:
+    """Checks of one molecule of a complex, as a short record. ``residue`` is CHAIN:RESSEQ.
 
     ``linked``: the molecule is a residue of the protein chain, written without
-    hydrogens. Its atoms are matched to the SMILES by geometry, and contacts
-    with the two neighbouring residues are not clashes.
+    hydrogens. Its recorded bonds, bond orders and charges are compared with the
+    SMILES, and contacts with the two neighbouring residues are not clashes.
     """
-    record = {"residue": f"{chain}:{resseq}", "smiles": smiles}
+    from .qmmm_oracle import parse_residue_id
+
+    chain, number, icode = parse_residue_id(residue)
+    record = {"residue": residue, "smiles": smiles}
     if not linked:
-        res = validate_complex(complex_pdb, smiles, ligand_chain=chain, ligand_resseq=resseq)
+        res = validate_complex(complex_pdb, smiles, ligand_chain=chain or " ", ligand_resseq=f"{number}{icode}")
         failed = {c.name: c.details for c in res.checks if not c.ok}
         return {**record, "ok": res.overall_ok, "failed": failed}
-    import numpy as np
     from rdkit import Chem
-    from rdkit.Geometry import Point3D
 
-    from ..pose_select import BondAssignError, match_smiles
-    from .qmmm_oracle import parse_pdb
-
-    atoms = [a for a in parse_pdb(complex_pdb).atoms if a.is_heavy]
-    mine = [a for a in atoms if a.chain == chain.strip() and a.resseq == resseq]
+    whole = _load_mol_from_pdb(Path(complex_pdb), proximityBonding=False)
+    mine = _filter_by_chain(whole, chain, f"{number}{icode}")
+    if mine is None:
+        return {**record, "ok": False, "failed": {"presence": {"error": "no such residue"}}}
     failed = {}
+    ref = Chem.MolFromSmiles(smiles)
     try:
-        ref, match = match_smiles([a.element.upper() for a in mine],
-                                  np.array([a.coord for a in mine]), smiles)
-    except BondAssignError as exc:
-        failed["valence"] = {"error": str(exc)}
+        heavy = Chem.RemoveHs(mine, sanitize=False)
+        Chem.SanitizeMol(heavy)
+        Chem.AssignStereochemistryFrom3D(heavy)
+    except (ValueError, RuntimeError) as exc:
+        failed["chemistry"] = {"error": str(exc)}
     else:
-        mol = Chem.MolFromSmiles(smiles)
-        conf = Chem.Conformer(mol.GetNumAtoms())
-        for i, k in enumerate(match):
-            conf.SetAtomPosition(i, Point3D(*map(float, mine[k].coord)))
-        mol.AddConformer(conf, assignId=True)
-        Chem.AssignStereochemistryFrom3D(mol)
-        if not mol.HasSubstructMatch(Chem.MolFromSmiles(smiles), useChirality=True):
+        same = (heavy.GetNumAtoms() == ref.GetNumAtoms() and heavy.GetNumBonds() == ref.GetNumBonds()
+                and Chem.GetFormalCharge(heavy) == Chem.GetFormalCharge(ref))
+        if not (same and heavy.HasSubstructMatch(ref)):
+            failed["valence"] = {"error": "atoms, bonds, bond orders or charges differ from the SMILES; "
+                                          "explicit CONECT bond orders required"}
+        elif not heavy.HasSubstructMatch(ref, useChirality=True):
             failed["stereo"] = {"error": "3D stereochemistry differs from the SMILES"}
-    others = [a for a in atoms if not (a.chain == chain.strip() and abs(a.resseq - resseq) <= 1)
-              and a.element.strip().upper() not in METALS]
-    d = [float(np.linalg.norm(np.array([a.coord for a in others]) - m.coord, axis=1).min()) for m in mine]
-    if min(d, default=9.9) <= 2.0:
-        failed["clash"] = {"closest_A": round(min(d), 3)}
+    conf = whole.GetConformer()
+    own, others = [], []
+    for atom in whole.GetAtoms():
+        info = atom.GetPDBResidueInfo()
+        if atom.GetAtomicNum() == 1 or info is None:
+            continue
+        p = conf.GetAtomPosition(atom.GetIdx())
+        if _is_ligand(info, chain, f"{number}{icode}"):
+            own.append((p.x, p.y, p.z))
+        elif atom.GetSymbol().upper() not in METALS and not (
+                info.GetChainId().strip() == chain and abs(info.GetResidueNumber() - number) <= 1):
+            others.append((p.x, p.y, p.z))
+    closest = min((math.dist(a, b) for a in own for b in others), default=None)
+    if closest is not None and closest <= 2.0:
+        failed["clash"] = {"closest_A": round(closest, 3)}
     return {**record, "ok": not failed, "failed": failed}

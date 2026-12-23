@@ -33,6 +33,7 @@ from ..defaults import (
     DEFAULT_ASSEMBLY_CONTACT_FACTOR,
     DEFAULT_ASSEMBLY_CONFORMERS,
     DEFAULT_ASSEMBLY_DUPLICATE_RMSD_A,
+    DEFAULT_ASSEMBLY_FRAME_SHIFT_A,
     DEFAULT_ASSEMBLY_KEEP,
     DEFAULT_ASSEMBLY_NAC_SCORE_WEIGHT,
     DEFAULT_ASSEMBLY_NAC_TARGET_A,
@@ -45,6 +46,7 @@ from ..defaults import (
     DEFAULT_VDW_RADII,
 )
 
+from ..validation.qmmm_oracle import parse_residue_id, residue_id
 from ..validation.structure_check import METALS as _METALS
 
 log = logging.getLogger(__name__)
@@ -75,9 +77,14 @@ class Component:
     chain: str
     resseq: int
     names: dict[int, str]          # atom row -> PDB atom name
+    icode: str = ""
     in_receptor: bool = False      # seed state: the coordinates come from the receptor
     linked: bool = False           # part of the protein chain (joined by a peptide bond)
     label: str = ""
+
+    @property
+    def residue(self) -> str:
+        return f"{self.chain}:{self.resseq}{self.icode}"
 
     @property
     def heavy(self) -> list[int]:
@@ -137,11 +144,12 @@ def parse_entry(value, base: Path | None = None) -> Entry:
     path = Path(str(sdf)) if sdf else None
     if path is not None and base is not None and not path.is_absolute():
         path = base / path
-    if residue is not None and not re.fullmatch(r"[^:]?:-?\d+", str(residue)):
-        raise ValueError(f"receptor residue must be CHAIN:RESSEQ, got {residue!r}")
+    if residue is not None:
+        chain, number, icode = parse_residue_id(residue)
+        residue = f"{chain}:{number}{icode}"
     if resname is not None and not re.fullmatch(r"[A-Za-z0-9]{1,3}", str(resname)):
         raise ValueError(f"residue name must have 1 to 3 letters or digits, got {resname!r}")
-    return Entry(path, str(residue) if residue else None, str(resname).upper() if resname else None)
+    return Entry(path, residue, str(resname).upper() if resname else None)
 
 
 # --------------------------------------------------------------------------- PDB text
@@ -161,8 +169,7 @@ def _line_element(line: str) -> str:
     return (line[76:78].strip() or _guess_element(line[12:16])).upper()
 
 
-def _residue_key(line: str) -> str:
-    return f"{line[21:22].strip()}:{line[22:26].strip()}"
+_residue_key = residue_id
 
 
 _PLACE = "REMARK place of residue "
@@ -186,7 +193,7 @@ def _without_residues(text: str, residues: set[str]) -> str:
             continue
         if line.startswith(("LINK", "SSBOND")):
             ends = _link_residues(line) if line.startswith("LINK") else _ssbond_residues(line)
-            if ends and any(f"{c.strip()}:{r}" in residues for c, r in ends):
+            if ends and any(f"{c.strip()}:{r.replace(' ', '')}" in residues for c, r in ends):
                 continue
         if line.startswith("CONECT"):
             serials = _conect_serials(line)
@@ -228,7 +235,7 @@ def component_records(comp: Component, xyz: np.ndarray, first: int) -> tuple[lis
         el, q, p = atom.GetSymbol().upper(), atom.GetFormalCharge(), xyz[row]
         charge = f"{abs(q)}{'+' if q > 0 else '-'}" if q else ""
         atoms.append(f"{record}{serial[row]:5d} {_pdb_name(comp.names[row], el)} {comp.resname:>3s} "
-                     f"{comp.chain or ' '}{comp.resseq:4d}    {p[0]:8.3f}{p[1]:8.3f}{p[2]:8.3f}"
+                     f"{comp.chain or ' '}{comp.resseq:4d}{comp.icode or ' '}   {p[0]:8.3f}{p[1]:8.3f}{p[2]:8.3f}"
                      f"  1.00  0.00          {el:>2s}{charge}")
     bonds = sorted((serial[b.GetBeginAtomIdx()], serial[b.GetEndAtomIdx()], int(b.GetBondTypeAsDouble()))
                    for b in kek.GetBonds()
@@ -253,7 +260,7 @@ def write_state(base_text: str, parts: list[tuple[Component, np.ndarray]], out: 
         serial += len(atoms)
         conect += bonds
         if comp.linked:
-            in_chain[f"{comp.chain}:{comp.resseq}"] = atoms
+            in_chain[comp.residue] = atoms
         else:
             after += [*atoms, "TER"]
     lines: list[str] = []
@@ -306,7 +313,7 @@ def _names(mol, given: dict[int, str] | None = None) -> dict[int, str]:
     for atom in mol.GetAtoms():
         if atom.GetIdx() in names:
             continue
-        el = atom.GetSymbol().upper()
+        el = atom.GetSymbol()          # Cl1, not CL1: antechamber and tleap tell the case
         while True:
             count[el] = count.get(el, 0) + 1
             name = f"{el}{count[el]}"
@@ -322,10 +329,11 @@ def _names(mol, given: dict[int, str] | None = None) -> dict[int, str]:
 def _read_sdf(path: Path):
     from rdkit import Chem
 
-    mol = next(iter(Chem.SDMolSupplier(str(path), removeHs=False)), None)
+    records = Chem.SDMolSupplier(str(path), removeHs=False)
+    mol = records[0] if len(records) else None
     if mol is None:
         raise ValueError(f"cannot read {path}")
-    if len(Chem.GetMolFrags(mol)) != 1:
+    if len(records) > 1 or len(Chem.GetMolFrags(mol)) != 1:
         raise ValueError(f"{path} holds several molecules; list one SDF per molecule")
     Chem.AssignStereochemistryFrom3D(mol)
     return mol
@@ -373,8 +381,16 @@ def _fragments(smiles: str, state: str) -> list:
 
 
 def load_components(state: str, entries: list[Entry], mapped_smiles: str, receptor_text: str,
-                    *, seed_state: bool) -> list[Component]:
-    """Pair every molecule of the mapped SMILES with one entry of the state."""
+                    *, seed_state: bool, seed: list[Component] | None = None,
+                    changed: list[dict] | None = None) -> list[Component]:
+    """Pair every molecule of the mapped SMILES with one entry of the state.
+
+    Copies of the same molecule are taken in the order of the mapped SMILES,
+    unless an SDF carries map numbers. ``seed``: the components of the seed
+    state, by which a residue without an SDF is recognised in the other state.
+    ``changed`` collects residues whose recorded charge or hydrogens differ
+    from the SMILES.
+    """
     from rdkit import Chem
 
     from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, chain_residues
@@ -410,6 +426,9 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
             if found is None:
                 raise ValueError(f"state {state}: " + (errors[-1] if errors else entry.label))
             i, position, given = found
+            difference = _state_change(lines, fragments[i])
+            if difference and changed is not None:
+                changed.append({"residue": entry.residue, **difference})
             mol = _with_coordinates(fragments[i], position)
             Chem.AssignStereochemistryFrom3D(mol)
             if not _same_molecule(mol, fragments[i]):
@@ -418,7 +437,11 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
         else:
             if entry.sdf is not None:
                 given_mol = _read_sdf(entry.sdf)
-                i = next((i for i in left if _same_molecule(given_mol, fragments[i])), None)
+                same = [i for i in left if _same_molecule(given_mol, fragments[i])]
+                numbers = {a.GetAtomMapNum() for a in given_mol.GetAtoms()} - {0}
+                same.sort(key=lambda i: bool(numbers) and numbers != {
+                    a.GetAtomMapNum() for a in fragments[i].GetAtoms()} - {0})
+                i = same[0] if same else None
                 if i is None:
                     raise ValueError(f"state {state}: {entry.sdf.name} ({_canonical(given_mol)}) is not a molecule of the "
                                      f"mapped SMILES ({', '.join(_canonical(fragments[i]) for i in left)})")
@@ -431,12 +454,16 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
         out[k] = _component(entry, fragments[i], mol, given, state, by_residue, free, in_receptor, in_chain)
     for k, entry in enumerate(entries):
         if out[k] is None:
-            i = left.pop(0) if len(left) == 1 else None
-            if i is None:
+            before = {m for c in seed or [] if c.residue == entry.residue for m in c.maps}
+            shared = {i: len(before & {a.GetAtomMapNum() for a in fragments[i].GetAtoms()}) for i in left}
+            best = [i for i in left if shared[i] == max(shared.values())]
+            if len(best) != 1:
                 raise ValueError(f"state {state}: give an SDF for {entry.label}, so that it can be told "
                                  "apart from the other molecules")
+            i = best[0]
+            left.remove(i)
             out[k] = _component(entry, fragments[i], None, None, state, by_residue, free, False, in_chain)
-    places = [(c.chain, c.resseq) for c in out]
+    places = [c.residue for c in out]
     if len(set(places)) != len(places):
         raise ValueError(f"state {state}: two molecules are written to the same chain and residue number")
     for comp in out:
@@ -448,6 +475,22 @@ def load_components(state: str, entries: list[Entry], mapped_smiles: str, recept
     return out
 
 
+def _state_change(lines: list[str], fragment) -> dict | None:
+    """Charge and hydrogens recorded for a receptor residue, if they differ from the SMILES."""
+    from rdkit import Chem
+
+    texts = [ln[78:80].strip() for ln in lines]
+    charge = sum(int(t[0]) * (1 if t[1] == "+" else -1) for t in texts if len(t) == 2 and t[0].isdigit())
+    hydrogens = sum(_line_element(ln) in {"H", "D"} for ln in lines)
+    want_h = sum(a.GetTotalNumHs() for a in fragment.GetAtoms())
+    out = {}
+    if any(texts) and charge != Chem.GetFormalCharge(fragment):
+        out["formal_charge"] = {"receptor": charge, "smiles": Chem.GetFormalCharge(fragment)}
+    if hydrogens and hydrogens != want_h:
+        out["hydrogens"] = {"receptor": hydrogens, "smiles": want_h}
+    return out or None
+
+
 def _component(entry, fragment, mol, given, state, by_residue, free, in_receptor, in_chain) -> Component:
     from rdkit import Chem
 
@@ -457,20 +500,19 @@ def _component(entry, fragment, mol, given, state, by_residue, free, in_receptor
     mol = _plain(mol)
     linked = False
     if entry.residue is not None:
-        chain, _, number = entry.residue.partition(":")
+        chain, resseq, icode = parse_residue_id(entry.residue)
         lines = by_residue.get(entry.residue, [])
         linked = entry.residue in in_chain
         resname = entry.resname or (lines[0][17:20].strip() if lines else None)
-        resseq = int(number)
     else:
         if not free:
             raise ValueError("no free chain ID is left for the molecules")
-        chain, resseq = free.pop(0), 1
+        chain, resseq, icode = free.pop(0), 1, ""
         resname = entry.resname or re.sub(r"[^A-Za-z0-9]", "", entry.sdf.stem)[:3].upper()
     if not resname:
         raise ValueError(f"state {state}: set resname for {entry.label}")
     return Component(mol, _canonical(mol), maps, resname, chain, resseq, _names(mol, given),
-                     in_receptor, linked, entry.label)
+                     icode, in_receptor, linked, entry.label)
 
 
 def _refuse_duplicates(state, components, entries, by_residue) -> None:
@@ -524,7 +566,8 @@ def check_balance(seed: list[Component], other: list[Component]) -> None:
         for c in components:
             rows = {row: m for m, row in c.maps.items()}
             for row in c.heavy:
-                el = c.mol.GetAtomWithIdx(row).GetSymbol()
+                atom = c.mol.GetAtomWithIdx(row)
+                el = (atom.GetSymbol(), atom.GetIsotope())
                 if row in rows:
                     out[rows[row]] = el
                 else:
@@ -538,7 +581,7 @@ def check_balance(seed: list[Component], other: list[Component]) -> None:
         problems.append(f"map numbers on one side only: {sorted(set(a) ^ set(b))[:12]}")
     wrong = [m for m in set(a) & set(b) if a[m] != b[m]]
     if wrong:
-        problems.append(f"map numbers that change element: {sorted(wrong)[:12]}")
+        problems.append(f"map numbers that change element or isotope: {sorted(wrong)[:12]}")
     if problems:
         raise ValueError("the reaction is not balanced: " + "; ".join(problems)
                          + ". Add the missing molecules (leaving group, water, proton acceptor) to both "
@@ -641,14 +684,18 @@ def build_seed(components: list[Component], changes: BondChanges, base_text: str
         beams = [Assembly({**b.xyz, k: xyz}, names={**b.names, k: names})
                  for b in beams for xyz, names in _roles(components[k], start[k], reactive)]
     report_roles = len(beams)
+    unmet = [_unmet(components, b, changes, spec) for b in beams]
+    if all(unmet):
+        raise RuntimeError(f"the molecules in the receptor do not meet the conditions: {'; '.join(unmet[0])}. "
+                           "Correct their positions, or change nac_threshold_aa / angles")
+    beams = [b for b, problem in zip(beams, unmet) if not problem]
     for k, comp in enumerate(components):
         if comp.in_receptor:
             continue
         found, closest, docked, narrow = [], float("inf"), {}, 0
         for beam in beams:
             # beams that differ only in the reading of the same atoms share the docking
-            key = b"".join(np.sort(np.round(beam.xyz[i][components[i].heavy], 3), axis=0).tobytes()
-                           for i in sorted(beam.xyz))
+            key = b"".join(_rows_sorted(beam.xyz[i][components[i].heavy]).tobytes() for i in sorted(beam.xyz))
             if key not in docked:
                 work = spec.out_dir / "assembly" / f"{k + 1}_{comp.resname}" / f"start{len(docked) + 1}"
                 work.mkdir(parents=True, exist_ok=True)
@@ -692,6 +739,30 @@ def build_seed(components: list[Component], changes: BondChanges, base_text: str
                                "docked": report}
 
 
+def _unmet(components: list[Component], beam: Assembly, changes: BondChanges, spec: AssemblySpec) -> list[str]:
+    """Distance and angle conditions between placed molecules that a beam does not meet."""
+    position = _positions(components, beam.xyz)
+    owner = {m: k for k in beam.xyz for m in components[k].maps}
+    out = []
+    for i, j in [*changes.forming, *spec.contacts]:
+        if i in owner and j in owner and owner[i] != owner[j]:
+            d = float(np.linalg.norm(position[i] - position[j]))
+            if d > spec.nac_threshold_aa:
+                out.append(f"atoms {i} and {j} are {d:.2f} A apart (limit {spec.nac_threshold_aa})")
+    for i, j, m, least in spec.angles:
+        if {i, j, m} <= set(owner):
+            angle = _angle(position[i], position[j], position[m])
+            if angle < least:
+                out.append(f"the angle {i}-{j}-{m} is {angle:.0f} degrees (minimum {least:.0f})")
+    return out
+
+
+def _rows_sorted(x: np.ndarray) -> np.ndarray:
+    """The rows in a fixed order, whole rows together."""
+    x = np.round(x, 3)
+    return x[np.lexsort(x.T[::-1])]
+
+
 def _placed(components: list[Component], beam: Assembly) -> list[tuple[Component, np.ndarray]]:
     return [(replace(components[i], names=beam.names.get(i, components[i].names)), beam.xyz[i])
             for i in sorted(beam.xyz)]
@@ -702,7 +773,7 @@ def _distinct(found: list[Assembly], components: list[Component], k: int, keep: 
     heavy = components[k].heavy
     for a in found:
         # two readings of the same receptor atoms are one placement; the better score is kept
-        same = any(all(np.allclose(np.sort(a.xyz[i], axis=0), np.sort(b.xyz[i], axis=0)) for i in a.xyz if i != k)
+        same = any(all(np.allclose(_rows_sorted(a.xyz[i]), _rows_sorted(b.xyz[i])) for i in a.xyz if i != k)
                    and np.sqrt(((a.xyz[k][heavy] - b.xyz[k][heavy]) ** 2).sum(1).mean())
                    < DEFAULT_ASSEMBLY_DUPLICATE_RMSD_A for b in out)
         if not same:
@@ -1008,19 +1079,38 @@ def _is_backbone(components: list[Component], number: int) -> bool:
 
 def _keep_names(seed: list[Component], other: list[Component]) -> None:
     """A molecule that keeps a receptor residue also keeps the atom names of that residue."""
-    names = {m: (c.chain, c.resseq, c.names[row]) for c in seed if c.in_receptor for m, row in c.maps.items()}
+    names = {m: (c.residue, c.names[row]) for c in seed if c.in_receptor for m, row in c.maps.items()}
     for comp in other:
-        given = {row: names[m][2] for m, row in comp.maps.items()
-                 if m in names and names[m][:2] == (comp.chain, comp.resseq)}
+        given = {row: names[m][1] for m, row in comp.maps.items()
+                 if m in names and names[m][0] == comp.residue}
         if given:
             comp.names = _names(comp.mol, given)
 
 
 def _component_table(components: list[Component]) -> list[dict]:
-    return [{"residue": f"{c.chain}:{c.resseq}", "resname": c.resname, "smiles": c.smiles,
+    return [{"residue": c.residue, "resname": c.resname, "smiles": c.smiles,
              "source": c.label, "part_of_protein": c.linked,
              "atoms": [{"name": c.names[row], "map": m} for m, row in sorted(c.maps.items())]}
             for c in components]
+
+
+def _require_same_frame(seed: Path, other: Path, seed_text: str, other_text: str) -> None:
+    """Two receptors must already be superposed: positions are carried from one to the other."""
+    from .receptor_align import align_protein_backbone
+
+    def alpha(text):
+        return {_residue_key(ln): _line_xyz(ln) for ln in _atom_lines(text) if ln[12:16].strip() == "CA"}
+    a, b = alpha(seed_text), alpha(other_text)
+    try:
+        rot, trans, _ = align_protein_backbone(other, seed)
+        xyz = np.array(list(b.values()))
+        shift = float(np.median(np.linalg.norm(xyz @ rot.T + trans - xyz, axis=1)))
+    except ValueError:              # too short to superpose: compare residues of the same number
+        shared = [np.linalg.norm(a[k] - b[k]) for k in set(a) & set(b)]
+        shift = float(np.median(shared)) if shared else 0.0
+    if shift > DEFAULT_ASSEMBLY_FRAME_SHIFT_A:
+        raise ValueError(f"the receptors {seed.name} and {other.name} are not superposed (median CA shift "
+                         f"{shift:.1f} A); superpose them first, because positions are carried from one to the other")
 
 
 def run_assembly(spec: AssemblySpec, *, run_gnina_fn=None) -> dict:
@@ -1036,18 +1126,41 @@ def run_assembly(spec: AssemblySpec, *, run_gnina_fn=None) -> dict:
     spec.out_dir.mkdir(parents=True, exist_ok=True)
     seed_name = spec.seed_state
     other_name = next(s for s in spec.states if s != seed_name)
-    texts = {s: Path(spec.receptors[s]).read_text() for s in spec.states}
-    parts = {s: load_components(s, [parse_entry(e) for e in spec.states[s]], spec.mapped_smiles[s],
-                                texts[s], seed_state=s == seed_name) for s in spec.states}
-    seed_parts, other_parts = parts[seed_name], parts[other_name]
+    from ..validation.structure_io import read_as_pdb_text, require_single_model
+
+    texts = {s: read_as_pdb_text(spec.receptors[s]) for s in spec.states}
+    for s in spec.states:
+        require_single_model(texts[s], str(spec.receptors[s]))
+    one_file = Path(spec.receptors[seed_name]).resolve() == Path(spec.receptors[other_name]).resolve()
+    if not one_file:
+        _require_same_frame(Path(spec.receptors[seed_name]), Path(spec.receptors[other_name]),
+                            texts[seed_name], texts[other_name])
+    changed: list[dict] = []
+    entries = {s: [parse_entry(e) for e in spec.states[s]] for s in spec.states}
+    seed_parts = load_components(seed_name, entries[seed_name], spec.mapped_smiles[seed_name], texts[seed_name],
+                                 seed_state=True, changed=changed)
+    other_parts = load_components(other_name, entries[other_name], spec.mapped_smiles[other_name],
+                                  texts[other_name], seed_state=False, seed=seed_parts)
+    for c in changed:
+        log.warning("residue %s takes the state of the mapped SMILES: %s", c["residue"],
+                    {k: v for k, v in c.items() if k != "residue"})
     check_balance(seed_parts, other_parts)
     changes = bond_changes(spec.mapped_smiles[seed_name], spec.mapped_smiles[other_name])
     known = {m for c in seed_parts for m in c.maps}
     if any(m not in known for group in [*spec.contacts, *(a[:3] for a in spec.angles)] for m in group):
         raise ValueError(f"contacts or angles name a map number that state {seed_name} does not have")
-    gone = {f"{c.chain}:{c.resseq}" for c in seed_parts if c.in_receptor}
-    base = {s: _without_residues(texts[s], gone) for s in spec.states}
+    gone = {c.residue for c in seed_parts if c.in_receptor}
+    gone_other = gone
+    if not one_file:
+        # the receptor of the other state has its own residues: take out those that the state lists,
+        # and a seed molecule only where it is that molecule and not something else with the same number
+        there = {_residue_key(ln): ln[17:20].strip() for ln in _atom_lines(texts[other_name])}
+        gone_other = {e.residue for e in entries[other_name] if e.residue in there} | {
+            c.residue for c in seed_parts if c.in_receptor and there.get(c.residue) == c.resname}
+    base = {seed_name: _without_residues(texts[seed_name], gone),
+            other_name: _without_residues(texts[other_name], gone_other)}
     beams, report = build_seed(seed_parts, changes, base[seed_name], spec, run_gnina_fn)
+    report["receptor_state_changes"] = changed
 
     candidates = []
     for n, beam in enumerate(beams, start=1):
@@ -1065,7 +1178,7 @@ def run_assembly(spec: AssemblySpec, *, run_gnina_fn=None) -> dict:
             seed_name: write_state(base[seed_name], seed_now, spec.out_dir / f"complex_{seed_name}_top{n}.pdb"),
             other_name: write_state(base[other_name], list(zip(now, coords)),
                                     spec.out_dir / f"complex_{other_name}_top{n}.pdb")}
-        checks = {s: [validate_component(files[s], c.smiles, c.chain, c.resseq, linked=c.linked)
+        checks = {s: [validate_component(files[s], c.smiles, c.residue, linked=c.linked)
                       for c in comps] for s, comps in ((seed_name, seed_parts), (other_name, now))}
         final = {m: xyz[row] for c, xyz in zip(now, coords) for m, row in c.maps.items()}
         candidates.append({

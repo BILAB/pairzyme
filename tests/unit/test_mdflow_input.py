@@ -317,6 +317,13 @@ def test_charge_calculation_that_does_not_converge_is_explained(tmp_path):
     spec = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "CC(=O)[O-]"}])
     with pytest.raises(ValueError, match="did not converge.*Give prep and frcmod"):
         build_mdflow_input(spec, tmp_path / "out", parameterize_components=True, amber_bin=tmp_path)
+# ---------------------------------------------------------------- ions
+
+
+def _ion(name, resname, element, chain="M", xyz=(30.0, 30.0, 30.0)):
+    return Atom("HETATM", name, resname, chain, 1, "", "", np.array(xyz), element)
+
+
 # ---------------------------------------------------------------- system.yaml
 
 
@@ -423,6 +430,32 @@ def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp
     build_mdflow_input(spec, tmp_path / "half")
     with pytest.raises(ValueError, match="0 translations put all 48 heavy solute atoms"):
         resolve_restraints(tmp_path / "half", prepared(b))
+
+
+def test_ligand_of_mmpbsa_is_written_or_asked_for(tmp_path):
+    """Without a mask mdflow takes the second chain, here protein, as the ligand."""
+    a = _protein()
+    b = [Atom(x.record, x.name, x.resname, "B", x.resseq, "", "", x.xyz + [0, 40, 0], x.element) for x in a]
+    lig, second = _ligand_atoms("CCO", "LIG", "X", 1), _ligand_atoms("CCN", "AMN", "Y", 1, shift=(8.0, 25.0, 0.0))
+    zinc, chains = _ion("ZN", "ZN", "Zn"), {"chains": ["A", "B"]}
+    comps = [{"from": "M:1", "smiles": "[Zn+2]"}, {"from": "X:1", "smiles": "CCO"}]
+
+    def build(out, atoms, comps, **extra):
+        m = build_mdflow_input(_spec(tmp_path, a + b + atoms, comps, protein=chains, **extra), tmp_path / out)
+        text = (tmp_path / out / "system.yaml").read_text()
+        return (yaml.safe_load(text).get("mmpbsa") or {}), text, " ".join(m["next"])
+    cfg, _, steps = build("one", [zinc] + lig, comps)
+    assert cfg == {"ligand_mask": ":LIG"} and "ligand_mask" not in steps
+    two = comps + [{"from": "Y:1", "smiles": "CCN"}]
+    cfg, text, steps = build("two", [zinc] + lig + second, two)
+    assert cfg == {} and all("set mmpbsa.ligand_mask" in t and ":AMN, :LIG" in t for t in (text, steps))
+    cfg, _, steps = build("given", [zinc] + lig + second, two, mdflow={"mmpbsa": {"ligand_mask": ":AMN"}})
+    assert cfg == {"ligand_mask": ":AMN"} and "ligand_mask" not in steps
+    cfg, _, _ = build("chains", [zinc] + lig, comps, mdflow={"mmpbsa": {"ligand_chains": ["X"]}})
+    assert cfg == {"ligand_chains": ["X"]}                       # mdflow refuses a mask together with chains
+    named = [Atom(x.record, x.name, "017", x.chain, x.resseq, "", "", x.xyz, x.element) for x in lig]
+    cfg, _, steps = build("digits", named, [{"from": "X:1", "smiles": "CCO"}])
+    assert cfg == {} and "set mmpbsa.ligand_mask" in steps       # :017 is residue 17 for AMBER
 
 
 @pytest.mark.parametrize("held", [True, False])

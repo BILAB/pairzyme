@@ -643,6 +643,17 @@ def apply_protonation(protein: list[Atom], states: dict) -> list[dict]:
     return out
 
 
+def _residues(atoms: list[Atom]) -> list[list[Atom]]:
+    """Consecutive atoms of the same residue."""
+    out: list[list[Atom]] = []
+    for a in atoms:
+        if out and (a.chain, a.resseq, a.icode) == (out[-1][0].chain, out[-1][0].resseq, out[-1][0].icode):
+            out[-1].append(a)
+        else:
+            out.append([a])
+    return out
+
+
 # keys of the spec; a list holds entries of the same form, and None is any value
 _SELECTOR = dict.fromkeys(("chain", "resname", "resseq", "icode", "name"))
 _SPEC = {
@@ -735,6 +746,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     supplied: dict[tuple[str, str], str] = {}
     aliases: dict[str, str] = {}        # atoms renamed for the force field: selector -> selector
     atom_types: set[str] = set()        # gaff or gaff2, from the charge methods
+    molecules: list[str] = []           # residue names of the components with more than one heavy atom
     for entry in spec.get("components") or []:
         sel = entry["from"]
         if isinstance(sel, str):
@@ -828,6 +840,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         comps.append(rec)
         out_atoms += c_atoms
         blocks.append(c_atoms)
+        if molh.GetNumHeavyAtoms() > 1:
+            molecules.append(resname)
     inventory = _check_inventory(atoms, chains, used, spec)
     placement = None
     if spec.get("placed"):
@@ -876,6 +890,15 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         cfg["forcefield"] = {"custom_prep": preps, "custom_frcmod": frcmods}
     if atom_types == {"gaff"}:
         cfg["forcefield"]["general"] = "gaff"       # mdflow's default is gaff2
+    # Without a mask, mdflow takes the second chain of the file as the ligand of MM/PBSA
+    mmpbsa = (spec.get("mdflow") or {}).get("mmpbsa") or {}
+    names = [res[0].resname for res in _residues(out_atoms)]
+    ligand_mask = None
+    if (len(molecules) == 1 and names.count(molecules[0]) == 1 and not molecules[0].isdigit()
+            and not any(mmpbsa.get(k) for k in ("ligand_mask", "ligand_chains", "receptor_chains", "receptor_extra"))):
+        ligand_mask = f":{molecules[0]}"
+        cfg["mmpbsa"] = {"ligand_mask": ligand_mask}
+    no_ligand = not (ligand_mask or mmpbsa.get("ligand_mask") or mmpbsa.get("ligand_chains"))
     if req and not held:
         # Without these two stages the restraints end with the equilibration, and production starts
         # from a pose that was never released stepwise.
@@ -885,15 +908,21 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     on = [text for key, text in stages.items() if ((cfg.get("md") or {}).get(key) or {}).get("enabled", True)]
     acting = (f"Restraints act in {', '.join(['equilibrate', *on])}{'' if on else ' only'}. "
               "The production run is not restrained.")
+    set_ligand = ("set mmpbsa.ligand_mask in system.yaml to the substrate (AMBER mask) before MM/PBSA; without it "
+                  "mdflow takes the second chain of complex_md.pdb as the ligand. Molecules: "
+                  + (", ".join(f":{m}" for m in sorted(set(molecules))) or "none"))
     header = ("# mdflow config written by `pairzyme mdflow-input`.\n"
               + ("# Restraints are added by `pairzyme mdflow-restraints` after `mdflow run --to prepare`.\n"
-                 f"# {acting}\n" if req else ""))
+                 f"# {acting}\n" if req else "")
+              + (f"# To do: {set_ligand}\n" if no_ligand else ""))
     (out_dir / "system.yaml").write_text(header + yaml.safe_dump(cfg, sort_keys=False))
     missing_params = sorted({c["resname"] for c in comps if not c.get("parameters")})
     steps = []
     if missing_params:
         steps.append(f"supply prep/frcmod for {missing_params} (or rerun with --parameterize) and list them "
                      "under forcefield.custom_prep / custom_frcmod")
+    if no_ligand:
+        steps.append(set_ligand)
     steps.append("mdflow run -c system.yaml -w run --to prepare")
     if req:
         steps.append("pairzyme mdflow-restraints --input . --prepared run/a_top/complex.pdb")
@@ -911,6 +940,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],
         "altloc_residues_resolved": altlocs, **inventory,
         "components": comps, "placement": placement,
+        "mmpbsa_ligand_mask": ligand_mask or mmpbsa.get("ligand_mask"),
         "restraints": len(req), **({"restraint_stages": acting} if req else {}),
         "net_charge_ligands": sum(c["net_charge"] for c in comps),
         "status": "stereo_mismatch" if stereo_bad else "ready_for_mdflow_prepare",

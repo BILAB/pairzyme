@@ -253,13 +253,13 @@ def _dichloromethane(distance, angle):
 
 def test_the_angle_filters_and_the_score_ranks(tmp_path):
     poses = [(-0.4, _dichloromethane(4.95, 174)), (-7.5, _dichloromethane(3.2, 168)),
-             (-9.0, _dichloromethane(3.1, 150)), (-7.4, _dichloromethane(4.6, 170)), (-7.9, _dichloromethane(2.3, 172))]
+             (-9.0, _dichloromethane(3.1, 148)), (-7.4, _dichloromethane(4.6, 170)), (-7.9, _dichloromethane(2.3, 172))]
     _write_poses(tmp_path, "ClCCl", poses)
     result, rows, chosen = _select(tmp_path, ASP, *SN2)
     assert result.exit_code == 0, result.output
-    # affinity + |d - 3.0|: 1.55, -7.3, (150 deg), -5.8, -7.2
+    # affinity + |d - 3.0|: 1.55, -7.3, (148 deg), -5.8, -7.2
     assert [r["score"] for r in rows] == pytest.approx([1.55, -7.3, -8.9, -5.8, -7.2], abs=0.01)
-    assert chosen["chosen"]["mode"] == 2 and chosen["n_kept"] == 4 and chosen["min_angle"] == 165
+    assert chosen["chosen"]["mode"] == 2 and chosen["n_kept"] == 4 and chosen["min_angle"] == 150
 
 
 def test_no_pose_in_line_stops_and_names_the_largest_angle(tmp_path):

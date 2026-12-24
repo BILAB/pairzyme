@@ -54,7 +54,7 @@ receptor atom; or `--angle-ligand-index k`, vertex on the ligand atom, with
 atom `k` of the same SMARTS match as the third atom, e.g. `--ligand-smarts
 '[CX4]Cl' --angle-ligand-index 1` for Asp OD2···C–Cl) and the closest
 ligand-protein distance for every pose, keeps poses within `--max-distance`
-(5 Å), with an angle of at least `--min-angle` (150°, the widest published in-line criterion, for attack on phosphorus (Lee et al. 2008, doi:10.1021/ja076529e);
+(5 Å), with an angle of at least `--min-angle` (150°, a published criterion for in-line attack on phosphorus (Lee et al. 2008, doi:10.1021/ja076529e);
 methyl transfer is closer to linear, over 165°; set the angle of the mechanism for an attack
 that is not in line) and with clearance above `--min-clearance` (2.0 Å). Metal–donor contacts use the same cutoff as `validate`. If several atoms match as the reactive ligand atom, distance and angle must hold for the same one; `poses.json` lists all of them under `acceptors`. The command ranks eligible poses by affinity + 1 kcal/mol per Å between the distance and 3.0 Å (or `--rank angle|distance|affinity`) and drops poses with affinity above `--max-affinity` (0). To write a specific model, use `--pose FILE:SEED:MODE`, or `SEED:MODE` if unique. The complex has RDKit hydrogens and CONECT records whose
 bonds and bond orders come from the SMILES graph, so `validate` and `handoff`

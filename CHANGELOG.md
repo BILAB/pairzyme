@@ -63,6 +63,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   with confidence 0.
 - `build` with one receptor per state compares every chain that both files hold. A displaced subunit passed before if any
   other chain was in place.
+- `run` fails if the build result has no complex or no molecules for the reactant or the product. It passed with one of them.
 
 ## [0.1.0] — 2026-12-24
 

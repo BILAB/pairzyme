@@ -1002,7 +1002,9 @@ def run(
         if final is not None:
             validation = _validate_endpoints(final, payload["mapped_smiles"])
             if not validation["overall_ok"]:
-                problem = "a complex failed the validation"
+                missing = [s for s, e in validation["endpoints"].items() if e["status"] == "missing"]
+                problem = (f"the build result has no complex of state {', '.join(missing)}" if missing
+                           else "a complex failed the validation")
             result["complex_pdb_by_state"] = final["complex_pdb_by_state"]
             report += [f"- Complex {s}: {p}" for s, p in final["complex_pdb_by_state"].items()]
         validation_json = out_dir / "validate" / "validation.json"
@@ -1022,14 +1024,20 @@ def run(
 
 
 def _validate_endpoints(final: dict, mapped_smiles: dict[str, str]) -> dict:
-    """Check every molecule that the build placed, and that it placed all molecules of the reaction."""
+    """Check every molecule that the build placed, and that it placed all molecules of both states."""
     from rdkit import Chem
 
     from .validation.structure_check import validate_component
 
     endpoints = {}
-    for state, path in final["complex_pdb_by_state"].items():
-        built = final["components_by_state"][state]
+    paths, components = final["complex_pdb_by_state"], final["components_by_state"]
+    for state in dict.fromkeys([*mapped_smiles, *paths]):
+        path, built = paths.get(state), components.get(state)
+        if not path or not built:
+            endpoints[state] = {"complex_pdb": path and str(path), "reference_smiles": mapped_smiles.get(state),
+                                "components": [], "status": "missing",
+                                "reason": f"the build result has no {'molecules' if path else 'complex'} for state {state}"}
+            continue
         checks = [validate_component(Path(path), c["smiles"], c["residue"], linked=c["part_of_protein"]) for c in built]
         entry = {"complex_pdb": str(path), "reference_smiles": mapped_smiles.get(state), "components": checks,
                  "status": "passed" if all(c["ok"] for c in checks) else "failed"}

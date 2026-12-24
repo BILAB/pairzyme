@@ -653,6 +653,87 @@ def test_salt_ions_and_waters_follow_the_ligand(tmp_path):
     assert order[7:] == ["W"]
 
 
+# ---------------------------------------------------------------- the protein chain
+
+
+def _chain(steps: list[float], numbers: list[int], resname="GLY") -> list[Atom]:
+    """Residues along x; ``steps``: C-N distance from each residue to the next one."""
+    atoms, x0 = [], 0.0
+    for k, number in enumerate(numbers):
+        for name, d, el in (("N", (0, 0, 0), "N"), ("CA", (1.2, 0.9, 0.0), "C"), ("C", (2.4, 0.0, 0.0), "C"),
+                            ("O", (2.6, -1.2, 0.0), "O")):
+            atoms.append(Atom("ATOM", name, resname, "A", number, "", "", np.array([x0, 0, 0]) + np.array(d, float), el))
+        x0 += 2.4 + (steps[k] if k < len(steps) else 0)
+    return atoms
+
+
+def _joined(path: Path) -> list[bool]:
+    """For neighbours of chain A in the file: whether no TER is between them and SEQRES has them side by side."""
+    import gemmi
+
+    lines = path.read_text().splitlines()
+    ters, last, seen = set(), None, []
+    for ln in lines:
+        if ln.startswith("ATOM") and ln[21] == "A":
+            if ln[22:27] != last:
+                seen.append(ln[22:27])
+            last = ln[22:27]
+        elif ln.startswith("TER") and last is not None:
+            ters.add(last)
+    st = gemmi.read_structure(str(path))
+    st.setup_entities()
+    st.assign_label_seq_id()
+    label = {f"{r.seqid.num:4d}{r.seqid.icode}": r.label_seq for r in st[0]["A"]}
+    return [a not in ters and label[a] is not None and label[b] == label[a] + 1 for a, b in zip(seen, seen[1:])]
+
+
+@pytest.mark.parametrize("steps, numbers, joined", [
+    ([1.33, 8.2, 1.33], [10, 11, 12, 13], [True, False, True]),            # a gap that the numbers hide
+    ([1.33, 8.2, 1.33], [10, 11, 41, 42], [True, False, True]),            # missing residues
+    ([1.33, 1.33, 1.33], [124, 125, 127, 128], [True, True, True]),        # a complete chain that skips a number
+    ([1.75, 6.4, 1.33, 9.0], [5, 6, 9, 11, 12], [True, False, True, False])])
+def test_chain_breaks_follow_the_coordinates(tmp_path, steps, numbers, joined):
+    m = build_mdflow_input(_spec(tmp_path, _chain(steps, numbers), []), tmp_path / "out")
+    assert _joined(tmp_path / "out/complex_md.pdb") == joined
+    assert [round(b["distance_A"], 1) for b in m["chain_breaks"]] == [round(s, 1) for s in steps if s > 3]
+
+
+def test_breaks_of_a_nucleic_acid_strand(tmp_path):
+    """O3'-P joins nucleotides: residues 1-2 are bonded, 2-3 are apart, 4 starts without phosphate."""
+    atoms = []
+    for k, x in enumerate((0.0, 6.1, 22.0, 28.1), start=1):
+        for name, d, el in (("P", 0.0, "P"), ("O5'", 1.5, "O"), ("C5'", 2.8, "C"), ("C3'", 3.8, "C"), ("O3'", 4.5, "O")):
+            if (k, name) != (4, "P"):
+                atoms.append(Atom("ATOM", name, "DA", "A", k, "", "", np.array([x + d, 0.0, 0.0]), el))
+    spec = _spec(tmp_path, atoms, [], mdflow={"forcefield": {"general": "DNA.OL15"}})
+    protein = [Atom("ATOM", "CA", "GLY", "B", 1, "", "", np.array([0.0, 40.0, 0.0]), "C")]
+    _write(tmp_path / "complex.pdb", atoms + protein)
+    spec.write_text(yaml.safe_dump({**yaml.safe_load(spec.read_text()), "protein": {"chains": ["A", "B"]}}))
+    m = build_mdflow_input(spec, tmp_path / "out")
+    assert [b["between"] for b in m["chain_breaks"]] == [["DA A:2", "DA A:3"], ["DA A:3", "DA A:4"]]
+    assert (tmp_path / "out/complex_md.pdb").read_text().count("TER\n") == 4
+
+
+def test_chain_ends_that_are_neither_bonded_nor_apart_stop(tmp_path):
+    with pytest.raises(ValueError, match="GLY A:11 and GLY A:12: the chain ends are 2.70 A apart"):
+        build_mdflow_input(_spec(tmp_path, _chain([1.33, 2.7], [10, 11, 12]), []), tmp_path / "out")
+
+
+@pytest.mark.parametrize("cap", ["ACE", "NME"])
+def test_cap_in_hetatm_records_belongs_to_the_chain(tmp_path, cap):
+    prot = _chain([1.33] * 3, [10, 11, 12, 13])
+    x = 2.4 * 4 + 1.33 * 4
+    atoms = (("C", (-1.33, 0, 0), "C"), ("O", (-1.9, 1.1, 0), "O"), ("CH3", (-2.1, -1.3, 0), "C")) if cap == "ACE" else (
+        ("N", (x, 0, 0), "N"), ("C", (x + 1.2, 0.9, 0), "C"))
+    caps = [Atom("HETATM", n, cap, "A", 9 if cap == "ACE" else 14, "", "", np.array(p, float), e) for n, p, e in atoms]
+    build_mdflow_input(_spec(tmp_path, caps + prot if cap == "ACE" else prot + caps, []), tmp_path / "out")
+    lines = [ln for ln in (tmp_path / "out/complex_md.pdb").read_text().splitlines() if ln[:6] in ("ATOM  ", "HETATM", "TER")]
+    assert sum(ln[17:20] == cap for ln in lines) == len(atoms) and lines.count("TER") == 1 and lines[-1] == "TER"
+    free = [Atom("HETATM", a.name, "GLY", "X", 1, "", "", a.xyz + [0, 30, 0], a.element) for a in _chain([], [1])]
+    with pytest.raises(ValueError, match="GLY X:1"):             # a free amino acid is still not the chain
+        build_mdflow_input(_spec(tmp_path, prot + free, []), tmp_path / "free")
+
+
 # ---------------------------------------------------------------- system.yaml
 
 

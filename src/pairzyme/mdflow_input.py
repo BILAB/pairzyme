@@ -13,7 +13,7 @@ coordinating waters) copied from a cited structure. It writes:
   mdflow_input.json       charges, stereo check, placement report, hashes, next steps
 
 Every residue of the complex must be a component or listed under ``omit``;
-disulfides are carried over as SSBOND records.
+disulfides are carried over as SSBOND records, and a chain break gets a TER.
 Hydrogens of the input decide which of two equivalent atoms of a component has
 the proton; what the input leaves open stops the run.
 
@@ -42,7 +42,7 @@ import gemmi
 import numpy as np
 import yaml
 
-from .validation.qmmm_oracle import parse_residue_id
+from .validation.qmmm_oracle import PEPTIDE_BOND_A, STANDARD_AMINO_ACIDS, parse_residue_id
 from .validation.structure_io import decode_pdb_number, encode_pdb_number, pdb_element, read_as_pdb_text
 
 METALS = {"LI", "NA", "K", "MG", "CA", "MN", "FE", "CO", "NI", "CU", "ZN", "CD"}
@@ -854,8 +854,6 @@ def _ssbond_line(k: int, a: Atom, b: Atom) -> str:
 
 def _in_chain(residue: list[Atom], atoms: list[Atom]) -> bool:
     """True if a peptide bond joins the residue to another one."""
-    from .validation.qmmm_oracle import PEPTIDE_BOND_A
-
     own = {(a.chain, a.resseq, a.icode) for a in residue}
     return any({a.name, b.name} == {"N", "C"} and np.linalg.norm(a.xyz - b.xyz) < PEPTIDE_BOND_A
                for a in residue if a.name in {"N", "C"}
@@ -881,8 +879,6 @@ def _modified_residues(spec: dict, atoms: list[Atom], chains: list[str]) -> list
 
 def _check_inventory(atoms: list[Atom], chains: list[str], used: set, spec: dict) -> dict:
     """Every residue of the complex is a component, listed under ``omit``, or an omitted chain."""
-    from .validation.qmmm_oracle import STANDARD_AMINO_ACIDS
-
     omit = [dict(s) for s in spec.get("omit") or []]
     omitted: set[str] = set()
     left: dict = {}
@@ -975,6 +971,65 @@ def _residues(atoms: list[Atom]) -> list[list[Atom]]:
     return out
 
 
+# C-N or O3'-P: a bond up to the first distance, a chain break from the second one on. Among 16000 neighbours of
+# 27 PDB entries the longest bond has 1.83 A and the closest ends of a gap are 3.25 A apart.
+_JOINED_A, _BREAK_A = 2.5, 3.0
+
+
+def chain_breaks(polymer: list[Atom]) -> list[tuple[Atom, Atom, float]]:
+    """Neighbours in the file and the chain that no bond joins, with the distance of the ends.
+
+    tleap bonds every residue to the next one unless a TER stands between them, whatever the distance.
+    """
+    out = []
+    residues = _residues(polymer)
+    for first, second in zip(residues, residues[1:]):
+        a, b = {x.name: x for x in first}, {x.name: x for x in second}
+        if first[0].chain != second[0].chain:
+            continue
+        where = f"{_sel_text(first[0])} and {_sel_text(second[0])}"
+        ends = [float(np.linalg.norm(a[u].xyz - b[v].xyz)) for u, v in (("C", "N"), ("O3'", "P")) if u in a and v in b]
+        if ends:
+            gap, joined, broken = min(ends), _JOINED_A, _BREAK_A
+        elif "CA" in a and "CA" in b:             # an end atom is missing in the model
+            gap = float(np.linalg.norm(a["CA"].xyz - b["CA"].xyz))
+            joined = broken = 4.3
+        elif "O3'" in a or "O3'" in b:            # a strand that starts without phosphate, or next to protein
+            gap, joined, broken = min(float(np.linalg.norm(x.xyz - y.xyz)) for x in first for y in second), 0.0, 0.0
+        else:
+            raise ValueError(f"{where} follow each other in chain {first[0].chain}, but they lack the atoms that "
+                             "show whether they are bonded. Complete them in the model")
+        if joined < gap < broken:
+            raise ValueError(f"{where}: the chain ends are {gap:.2f} A apart, too far for a bond and too close for "
+                             "a gap in the model. Repair the model there")
+        if gap > joined:
+            out.append((first[0], second[0], gap))
+    return out
+
+
+def _polymer_lines(polymer: list[Atom], breaks: list[tuple[Atom, Atom, float]]) -> tuple[list[str], list[list[Atom]]]:
+    """SEQRES records and the segments of the chains.
+
+    mdflow joins two residues whose numbers skip only if SEQRES has them next to each other, and separates
+    them at a TER. SEQRES therefore lists the residues of this file, without the missing ones.
+    """
+    starts = {id(b) for _, b, _ in breaks}
+    segments: list[list[Atom]] = []
+    chains: dict[str, list[str]] = {}
+    for res in _residues(polymer):
+        new = not segments or segments[-1][-1].chain != res[0].chain or id(res[0]) in starts
+        if new:
+            segments.append([])
+        segments[-1] += res
+        chains.setdefault(res[0].chain, []).append(res[0].resname)
+    lines = []
+    for chain, names in chains.items():
+        for k in range(0, len(names), 13):
+            lines.append(f"SEQRES {k // 13 + 1:3d} {chain or ' '} {len(names):4d}  "
+                         + " ".join(f"{n:>3s}" for n in names[k:k + 13]) + "\n")
+    return lines, segments
+
+
 # keys of the spec; a list holds entries of the same form, and None is any value
 _SELECTOR = dict.fromkeys(("chain", "resname", "resseq", "icode", "name"))
 _SPEC = {
@@ -1038,6 +1093,13 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                (a.chain in chains and a.record == "ATOM" and not a.is_h
                 and (residue_info[a.resname].is_amino_acid() or a.resname in PROTONATION_STATES
                      or a.resname in {"CYX", "ACE", "NME", "NHE"}))]
+    # caps and other force-field residues of the chain that are HETATM records
+    kept = {id(a) for a in protein}
+    for res in _residues([a for a in atoms if a.chain in chains and a.record == "HETATM" and not a.is_h
+                          and a.resname in STANDARD_AMINO_ACIDS and id(a) not in kept]):
+        if _in_chain(res, atoms):
+            kept |= {id(a) for a in res}
+    protein = [a for a in atoms if id(a) in kept]
     if not protein:
         raise ValueError(f"no protein atoms in protein.chains {chains}. Select a protein chain.")
     omit = spec.get("omit") or []
@@ -1056,12 +1118,13 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     protonation = apply_protonation(protein, spec.get("protein", {}).get("protonation") or {})
     keep_ids = {id(a) for a in protein + nucleic}
     polymer = [a for a in atoms if id(a) in keep_ids]
+    breaks = chain_breaks(polymer)
     used = {(a.chain, a.resseq, a.icode, a.resname) for a in polymer}
     ions, ion_source = ion_units(amber_bin)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "components").mkdir()
     out_atoms: list[Atom] = list(polymer)
-    blocks: list[list[Atom]] = [polymer]
+    blocks: list[list[Atom]] = []
     comps = []
     comp_mols: dict = {}
     by_resname: dict[str, dict] = {}
@@ -1211,9 +1274,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             out_atoms.append(a)
             blocks.append([a])
     # complex_md.pdb; mdflow expects the residues that it counts as solvent after all others
+    seqres, segments = _polymer_lines(polymer, breaks)
     blocks.sort(key=lambda b: 2 if b[0].resname in WATER_NAMES else int(_is_salt(b)))
-    lines, serial = [], 0
-    for block in blocks:
+    lines, serial = seqres, 0
+    for block in segments + blocks:
         for a in block:
             serial += 1
             lines.append(pdb_line(serial, a))
@@ -1298,6 +1362,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         "nucleic_acid_heavy_atoms": len(nucleic),
         "other_heavy_atoms": sum(not a.is_h for a in out_atoms) - sum(not a.is_h for a in polymer),
         "protonation": protonation,
+        "chain_breaks": [{"between": [_sel_text(a), _sel_text(b)], "distance_A": round(d, 2)} for a, b, d in breaks],
         "modified_residues": [{"residue": m["residue"], "resname": m["resname"]} for m in modified],
         "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],
         "altloc_residues_resolved": altlocs, **inventory,

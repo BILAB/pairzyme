@@ -64,6 +64,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `build` with one receptor per state compares every chain that both files hold. A displaced subunit passed before if any
   other chain was in place.
 - `run` fails if the build result has no complex or no molecules for the reactant or the product. It passed with one of them.
+- `multipass` scores the deviation from `nac_target_aa` in both directions, as documented; the target had no effect on the
+  ranking. `pass_rate` counts every pose that gnina returned, also those that are not the ligand.
 
 ## [0.1.0] — 2026-12-24
 

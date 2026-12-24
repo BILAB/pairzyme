@@ -175,7 +175,7 @@ def _translated_pose(block, affinity, origin, target):
 def test_run_multipass_seed_dock_smoke(tmp_path: Path) -> None:
     """End-to-end smoke with a fake gnina that emits one pose per seed.
 
-    seed=1 -> NAC 1.5 Å, affinity -8.0  (good — kept top1)
+    seed=1 -> NAC 1.5 Å, affinity -8.4  (good — kept top1)
     seed=2 -> NAC 7.0 Å, affinity -9.5  (REJECTED, exceeds threshold 5.0)
     seed=3 -> NAC 3.5 Å, affinity -7.0  (kept, mid-pack)
     seed=4 -> NAC 2.0 Å, affinity -6.0  (kept)
@@ -192,7 +192,7 @@ def test_run_multipass_seed_dock_smoke(tmp_path: Path) -> None:
     # Per-seed pose definitions (acceptor xyz placed at distance d from origin
     # cofactor; we set acceptor at (d, 0, 0) so NAC == d exactly).
     seed_to_pose = {
-        1: (-8.0, (1.5, 0.0, 0.0)),
+        1: (-8.4, (1.5, 0.0, 0.0)),
         2: (-9.5, (7.0, 0.0, 0.0)),
         3: (-7.0, (3.5, 0.0, 0.0)),
         4: (-6.0, (2.0, 0.0, 0.0)),
@@ -237,17 +237,11 @@ def test_run_multipass_seed_dock_smoke(tmp_path: Path) -> None:
     assert summary["nac_min"] == pytest.approx(1.5)
     assert summary["nac_max"] == pytest.approx(7.0)
 
-    # Top-K reranked by combined = affinity + 1.0*(nac - 3.0).
-    # seed=1: -8.0 + (1.5-3.0) = -9.5
-    # seed=3: -7.0 + (3.5-3.0) = -6.5
-    # seed=4: -6.0 + (2.0-3.0) = -7.0
-    # → rank 1 = seed=1 (-9.5), rank 2 = seed=4 (-7.0), rank 3 = seed=3 (-6.5)
+    # Top-K reranked by combined = affinity + 1.0*|nac - 3.0|.
+    # seed=1: -8.4 + 1.5 = -6.9, seed=3: -7.0 + 0.5 = -6.5, seed=4: -6.0 + 1.0 = -5.0
     top = summary["top_k"]
-    assert len(top) == 3
-    assert top[0]["seed"] == 1
+    assert [(r["seed"], round(r["combined_score"], 3)) for r in top] == [(1, -6.9), (3, -6.5), (4, -5.0)]
     assert top[0]["nac_distance_aa"] == pytest.approx(1.5)
-    assert top[1]["seed"] == 4
-    assert top[2]["seed"] == 3
 
     # PDBQT contains 3 contiguous MODEL blocks (rank 1..3).
     out_text = out_pdbqt.read_text()
@@ -529,3 +523,47 @@ def test_reacting_atom_of_either_state() -> None:
     assert reacting_map_numbers(both, "P", {1, 3, 4, 5}) == [1]
     ring = {"R": "[CH2:1]=[CH:2][CH2:3][CH2:4][OH:5]", "P": "[CH3:1][CH:2]1[CH2:3][CH2:4][O:5]1"}
     assert reacting_map_numbers(ring, "R", {1, 2, 3, 4, 5}) == [2]
+
+
+# ---------------------------------------------------------------------------
+# Score and pass rate
+# ---------------------------------------------------------------------------
+
+
+def _run_poses(tmp_path, poses, **settings):
+    """One gnina run that returns ``poses``: (affinity, distance of the acceptor from CE, whether it is another molecule)."""
+    (tmp_path / "map.json").write_text(json.dumps(_methyl_transfer_map_json()))
+    ligand, mol, block, origin = _multipass_ligand(tmp_path)
+
+    def fake_gnina(receptor, _, out, **kwargs):
+        models = []
+        for k, (affinity, distance, strange) in enumerate(poses, start=1):
+            model = _translated_pose(block, affinity, origin, (distance, 0.0, 0.0)).replace("MODEL 1", f"MODEL {k}", 1)
+            if strange:         # the first atom is missing
+                rows = model.splitlines(keepends=True)
+                rows.remove(next(ln for ln in rows if ln.startswith(("ATOM", "HETATM"))))
+                model = "".join(rows)
+            models.append(model)
+        Path(out).write_text("".join(models))
+    return run_multipass_seed_dock(
+        tmp_path / "fake.pdbqt", _sam_receptor(tmp_path), ligand, tmp_path / "out.pdbqt", ligand_mol=mol,
+        spec=MultipassSpec(**ATOM, n_seeds=1, return_top_k=9, **settings), pocket_center=(0, 0, 0),
+        pocket_size=(20, 20, 20), map_json_path=tmp_path / "map.json", num_modes=9, exhaustiveness=1, cpu=1,
+        run_gnina_fn=fake_gnina)
+
+
+@pytest.mark.parametrize("target, order", [(3.1, [2, 1, 3]), (2.0, [1, 2, 3]), (4.5, [3, 2, 1])])
+def test_the_target_distance_changes_the_ranking(tmp_path, target, order):
+    """Poses of equal affinity at 2.0, 3.0 and 4.5 A: the closest to the target is first."""
+    distances = {1: 2.0, 2: 3.0, 3: 4.5}
+    summary = _run_poses(tmp_path, [(-5.0, d, False) for d in distances.values()], nac_target_aa=target)
+    assert [r["mode"] for r in summary["top_k"]] == order
+    assert [r["combined_score"] for r in summary["top_k"]] == pytest.approx(
+        [-5.0 + abs(distances[k] - target) for k in order], abs=2e-3)
+
+
+def test_pass_rate_counts_every_pose_that_gnina_returned(tmp_path):
+    """One of four poses is close enough, one is too far, and two are not the ligand."""
+    summary = _run_poses(tmp_path, [(-6.0, 3.2, False), (-5.0, 8.0, False), (-7.0, 3.1, True), (-7.0, 3.3, True)])
+    assert (summary["n_total_poses"], summary["n_skipped_oob"], summary["n_passed"]) == (4, 2, 1)
+    assert summary["pass_rate"] == pytest.approx(0.25)

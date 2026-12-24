@@ -42,14 +42,33 @@ def _elements(mapped):
      [("breaking", "CC"), ("breaking", "CS"), ("forming", "CC")]),
 ])
 def test_known_reactions(rxn, expected):
-    res = map_minimal_change(rxn)
-    assert _elements(res.mapped_rxn) == expected
-    assert res.n_bonds_changed == len(expected) and res.n_unmapped == 0
+    """The bonds that change, for the molecules in the given and in the reverse order."""
+    sides = [side.split(".") for side in rxn.split(">>")]
+    centres = []
+    for order in (1, -1):
+        res = map_minimal_change(">>".join(".".join(side[::order]) for side in sides))
+        assert _elements(res.mapped_rxn) == expected
+        assert res.n_bonds_changed == len(expected) and res.n_unmapped == 0
+        centres.append(_broken_carbons(res.mapped_rxn))
+    assert centres[0] == centres[1]
 
 
-def test_right_substrate_loses_the_diphosphate():
-    """Both substrates of prenyl transfer have the same skeleton; the allylic one is the donor."""
-    r = map_minimal_change(f"CC(C)=CC{PP}.CC(=C)CC{PP}>>CC(C)=CCC/C(C)=C/C{PP}.[O-]P(=O)([O-])OP(=O)([O-])[O-]")
+def _broken_carbons(mapped):
+    """The carbons of the bonds that break: SMILES of their molecule, written from this atom."""
+    mol = Chem.MolFromSmiles(mapped.split(">>")[0])
+    index = {a.GetAtomMapNum(): a.GetIdx() for a in mol.GetAtoms()}
+    for a in mol.GetAtoms():
+        a.SetAtomMapNum(0)
+    ends = {index[m] for c in extract_bond_changes(mapped) if c.kind == "breaking" for m in (c.map_i, c.map_j)}
+    return sorted(Chem.MolToSmiles(molecule, rootedAtAtom=rows.index(i))
+                  for rows, molecule in zip(Chem.GetMolFrags(mol), Chem.GetMolFrags(mol, asMols=True))
+                  for i in rows if i in ends and mol.GetAtomWithIdx(i).GetSymbol() == "C")
+
+
+@pytest.mark.parametrize("substrates", [f"CC(C)=CC{PP}.CC(=C)CC{PP}", f"CC(=C)CC{PP}.CC(C)=CC{PP}"])
+def test_right_substrate_loses_the_diphosphate(substrates):
+    """Both substrates of prenyl transfer have the same skeleton; the allylic one is the donor, in either order."""
+    r = map_minimal_change(f"{substrates}>>CC(C)=CCC/C(C)=C/C{PP}.[O-]P(=O)([O-])OP(=O)([O-])[O-]")
     mol = Chem.MolFromSmiles(r.mapped_rxn.split(">>")[0])
     (broken,) = [c for c in extract_bond_changes(r.mapped_rxn) if c.kind == "breaking"]
     carbon = next(a for a in mol.GetAtoms() if a.GetAtomMapNum() in (broken.map_i, broken.map_j)

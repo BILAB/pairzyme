@@ -127,11 +127,21 @@ def mdflow_restraints_cli(input_dir: Path, prepared: Path, config: Path | None) 
     click.echo(json.dumps(result, indent=2))
 
 
-def _given_map(mapped: str) -> str:
-    """Check the map numbers that the user wrote: unique on each side, and the same element on both."""
+def _mapped_side(smiles: str):
+    """One side of a reaction SMILES; hydrogens with a map number stay atoms."""
     from rdkit import Chem
 
-    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>")]
+    from .aam.bond_changes import _read_mapped_smiles
+
+    mol = _read_mapped_smiles(smiles, ignore_h=False)
+    keep = Chem.RemoveHsParameters()
+    keep.removeMapped = False
+    return mol if mol is None else Chem.RemoveHs(mol, keep)
+
+
+def _given_map(mapped: str) -> str:
+    """Check the map numbers that the user wrote: unique on each side, and the same element on both."""
+    sides = [_mapped_side(s) for s in mapped.split(">>")]
     if len(sides) != 2 or None in sides:
         raise click.ClickException("--mapper given needs a valid reaction SMILES with map numbers")
     elements = []
@@ -158,7 +168,7 @@ def _number_all_atoms(mapped: str) -> str:
     """
     from rdkit import Chem
 
-    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>", 1)]
+    sides = [_mapped_side(s) for s in mapped.split(">>", 1)]
     if None in sides or all(a.GetAtomMapNum() for m in sides for a in m.GetAtoms()):
         return mapped
     number = max(a.GetAtomMapNum() for m in sides for a in m.GetAtoms())
@@ -204,6 +214,10 @@ def _map_payload(reaction_smiles: str, mapper: str) -> dict:
         if result.n_unmapped:
             click.echo(f"map: {result.n_unmapped} heavy atoms have no partner; add the missing molecules "
                        "(leaving group, water) to the reaction SMILES", err=True)
+        if result.n_unmapped_h:
+            click.echo(f"map: {result.n_unmapped_h} hydrogen(s) written as an atom of their own, such as [H+], are part of "
+                       "a molecule on the other side; the mapping does not say where they go. To follow a proton, write "
+                       "it with a map number on both sides and use --mapper given", err=True)
         if result.alternatives:
             click.echo(f"map: {len(result.alternatives)} other mappings change as few bonds; the structures alone do "
                        "not decide between them. Compare `bond_changes` with the known mechanism and take the "

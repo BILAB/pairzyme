@@ -22,7 +22,8 @@ class MCSMapResult:
     confidence: float              # MCS coverage ratio (0-1)
     migration_pairs: list[tuple[int, int]]  # [(R_map_num, P_map_num), ...]
     alternatives: list[str] = field(default_factory=list)  # other mappings with as few bond changes
-    n_unmapped: int = 0
+    n_unmapped: int = 0           # heavy atoms without a partner
+    n_unmapped_h: int = 0         # H+, H- or H2 that is bonded to a heavy atom on the other side
 
 
 def _frag_element_signature(mol) -> tuple:
@@ -101,6 +102,7 @@ def map_reaction_mcs(reaction_smiles: str) -> MCSMapResult:
         migration_pairs=[],
         alternatives=res.alternatives,
         n_unmapped=res.n_unmapped,
+        n_unmapped_h=res.n_unmapped_h,
     )
 
 

@@ -39,6 +39,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   a neighbouring residue at 0.2 Å passed before.
 - `build-rp` finds C=O and C–OH, and other atoms with the same connectivity, for every order of the PDB rows. It took the
   first match. If the reference holds several copies of a ligand, a bond to the wrong copy is rejected.
+- `map --mapper given` keeps the number of a proton when other atoms have none, and checks it like the other numbers.
+- `map --mapper mcs` reports `[H+]` that becomes part of a molecule as hydrogen. It was reported as a missing heavy atom,
+  with confidence 0.
 
 ## [0.1.0] — 2026-12-24
 

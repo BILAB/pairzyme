@@ -79,3 +79,54 @@ def test_missing_molecule_is_reported(tmp_path):
     r = CliRunner().invoke(cli, ["map", "-r", "CC(=O)OC>>CC(=O)[O-]", "--mapper", "mcs", "--out", str(out)])
     assert r.exit_code == 0 and "heavy atoms have no partner" in r.output
     assert json.loads(out.read_text())["confidence"] == 0
+
+
+def _hydrogen_partners(mapped):
+    """{map number of a hydrogen: element of the atom it is bonded to} for each side, from RDKit."""
+    params = Chem.SmilesParserParams()
+    params.removeHs = False
+    sides = []
+    for side in mapped.split(">>"):
+        mol = Chem.MolFromSmiles(side, params)
+        sides.append({a.GetAtomMapNum(): [n.GetSymbol() for n in a.GetNeighbors()]
+                      for a in mol.GetAtoms() if a.GetAtomicNum() == 1 and a.GetAtomMapNum()})
+    return sides
+
+
+@pytest.mark.parametrize("reaction, partners", [
+    ("[CH3:1][O:2][H:3].N>>[CH3:1][O-:2].[NH3+][H:3]", [{3: ["O"]}, {3: ["N"]}]),
+    ("CC(=O)[S:1][H:9].[OH2:3]>>CC(=O)[S-:1].[OH2+:3][H:9]", [{9: ["S"]}, {9: ["O"]}]),
+    ("C[C:1]([H:7])([OH:2])C.[NH2+:4]=C>>C[C:1](=[OH+:2])C.[NH2+:4]C[H:7]", [{7: ["C"]}, {7: ["C"]}]),     # hydride
+])
+def test_given_proton_keeps_its_number(reaction, partners):
+    result = CliRunner().invoke(cli, ["map", "-r", reaction, "--mapper", "given"])
+    assert result.exit_code == 0, result.output
+    mapped = json.loads(result.stdout)["mapped_rxn"]
+    assert _hydrogen_partners(mapped) == partners
+    for side in mapped.split(">>"):         # every heavy atom has a number of its own
+        numbers = [a.GetAtomMapNum() for a in Chem.MolFromSmiles(side).GetAtoms()]
+        assert 0 not in numbers and len(set(numbers)) == len(numbers) and not set(numbers) & set(partners[0])
+
+
+@pytest.mark.parametrize("reaction, message", [
+    ("[CH3:1][O:2][H:3].N>>[CH3:1][O-:2].[NH3+:3]", "different elements"),
+    ("[CH3:1][O:2][H:3].N[H:3]>>[CH3:1][O-:2].[NH3+][H:3]", "occurs twice on the reactant side")])
+def test_given_proton_numbers_are_checked(reaction, message):
+    result = CliRunner().invoke(cli, ["map", "-r", reaction, "--mapper", "given"])
+    assert result.exit_code == 1 and message in result.output
+
+
+@pytest.mark.parametrize("reaction, heavy, hydrogens", [
+    ("O=C=O.O([H])[H]>>O=C([O-])O[H].[H+]", 0, 1),              # carbonic anhydrase
+    ("[O][O-].[O][O-].[H+].[H+]>>O=O.O([H])O[H]", 0, 2),        # superoxide dismutase
+    ("CC(=O)OC>>CC(=O)[O-].[H+]", 1, 1),                        # the methyl group is missing
+    ("CC(=O)O.CO>>CC(=O)OC.O", 0, 0)])
+def test_missing_protons_are_no_heavy_atoms(reaction, heavy, hydrogens):
+    result = CliRunner().invoke(cli, ["map", "-r", reaction, "--mapper", "mcs"])
+    assert result.exit_code == 0
+    counts = [sum(a.GetAtomicNum() > 1 for a in Chem.MolFromSmiles(s).GetAtoms()) for s in reaction.split(">>")]
+    assert abs(counts[0] - counts[1]) == heavy
+    assert (f"{heavy} heavy atoms have no partner" in result.stderr) == (heavy > 0)
+    assert ("heavy atoms have no partner" in result.stderr) == (heavy > 0)
+    assert (f"{hydrogens} hydrogen(s)" in result.stderr) == (hydrogens > 0)
+    assert (json.loads(result.stdout)["confidence"] == 0) == (heavy > 0)

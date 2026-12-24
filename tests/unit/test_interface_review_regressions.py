@@ -249,7 +249,7 @@ def run_control(tmp_path, monkeypatch, *, mode="valid", multi=False):
     if multi:
         mapped = "[CH3:1][OH:2].[NH3:3]>>[CH2:1]=[O:2].[NH3:3]"
     monkeypatch.setattr(mapper, "map_reaction_mcs", lambda _: SimpleNamespace(
-        mapped_rxn=mapped, confidence=1.0, alternatives=[], n_unmapped=0))
+        mapped_rxn=mapped, confidence=1.0, alternatives=[], n_unmapped=0, n_unmapped_h=0))
     cfg, out = tmp_path / "build.yaml", tmp_path / "run"
     cfg.write_text(yaml.safe_dump({"states": {"R": "r.sdf", "P": "p.sdf"}}))
     (out / "build").mkdir(parents=True)

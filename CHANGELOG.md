@@ -3,6 +3,14 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `mdflow-input` keeps mdflow's restrained NPT (`rest_pr`) and stepwise release (`pre_pr`) when restraints are given.
+  Both stages were switched off, so the restraints ended with the equilibration. `restrained_production: false` in the spec
+  gives the former behaviour.
+
 ## [0.1.0] — 2026-12-24
 
 First release.

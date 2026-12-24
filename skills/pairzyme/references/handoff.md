@@ -106,7 +106,7 @@ placed:                        # optional
     - select: {resname: WAT, name: O, near: {resname: MG}, within: 2.6}
       chain: W
       adjust: {donors: ["M:1@MG"], target: 2.1, min_other: 2.6}
-restraints:                    # optional; min/eq only unless restrained_production: true
+restraints:                    # optional; held up to production, which runs without them
   - {atoms: ["M:1@MG", "A:277@OG"], r2: 1.9, r3: 2.3, r4: 4.0, k: 20.0}
   - {atoms: ["M:1@MG", "X:1@smarts:[O-]P(=O)(OC)OP"], r2: 1.9, r3: 2.3, r4: 4.0, k: 20.0}
 mdflow:                        # merged into system.yaml
@@ -126,10 +126,12 @@ mdflow run -c system.yaml -w run --from minimize
 set) and parmchk2, moves the rounding residual onto one atom so the net
 charge is an integer, and reports ATTN lines and the largest penalty. The
 parameters are not validated; follow mdflow's ligand-parameter guidance.
-Without it, give `prep:` and `frcmod:` per component. With restraints, the
-written `system.yaml` switches off mdflow's restrained NPT (`rest_pr`) and
-release ladder (`pre_pr`), which mdflow otherwise adds whenever distance
-restraints are set.
+Without it, give `prep:` and `frcmod:` per component. With restraints, mdflow
+also runs restrained NPT (`rest_pr`, 50 ns) and a stepwise release (`pre_pr`,
+about 10 ns) before the unrestrained production. `restrained_production: false`
+in the spec leaves both out: the restraints then end with the equilibration, and
+the reactive pose can be lost at the start of production. To shorten the first
+stage instead, set `md: {rest_pr: {total_steps: ...}}` under `mdflow:`.
 
 ## Before passing a docked complex to mdflow
 

@@ -187,6 +187,19 @@ def test_placement_needs_citation(tmp_path):
         build_mdflow_input(spec, tmp_path / "out")
 
 
+@pytest.mark.parametrize("held", [None, True, False])
+def test_restrained_stages(tmp_path, held):
+    """The stages that hold and release the restraints run unless the spec leaves them out."""
+    extra = {} if held is None else {"restrained_production": held}
+    spec = _spec(tmp_path, _protein() + _ligand_atoms("CCO", "ETH", "X", 1),
+                 [{"from": {"chain": "X"}, "smiles": "CCO"}],
+                 restraints=[{"atoms": ["A:12@O", "X:1@O1"], "r2": 2.5, "r3": 3.0, "r4": 5.0, "k": 10.0}], **extra)
+    build_mdflow_input(spec, tmp_path / "out")
+    md = yaml.safe_load((tmp_path / "out" / "system.yaml").read_text()).get("md", {})
+    off = {"rest_pr": {"enabled": False}, "pre_pr": {"enabled": False}}
+    assert md == (off if held is False else {})
+
+
 def test_restraints_resolved_after_prepare(tmp_path):
     """mdflow moves the system, puts ions before waters and may print hybrid-36 residue numbers."""
     lig = _ligand_atoms("CCO", "ETH", "X", 1)
@@ -203,7 +216,7 @@ def test_restraints_resolved_after_prepare(tmp_path):
     assert m["restraints"] == 2
     out = tmp_path / "out"
     cfg = yaml.safe_load((out / "system.yaml").read_text())
-    assert cfg["md"] == {"rest_pr": {"enabled": False}, "pre_pr": {"enabled": False}}
+    assert "md" not in cfg  # mdflow's restrained stages stay on
     # fake prepared PDB: shifted, solute, 2 ions, 9998 waters with the target water last (hybrid-36)
     shift = np.array([-11.0, 4.0, 7.5])
     written = read_pdb(out / "complex_md.pdb")

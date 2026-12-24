@@ -823,14 +823,19 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     frcmods = list(dict.fromkeys(f"components/{p['frcmod']}" for p in own))
     if preps:
         cfg["forcefield"] = {"custom_prep": preps, "custom_frcmod": frcmods}
-    if req and not spec.get("restrained_production", False):
-        # mdflow adds restrained NPT (rest_pr) and a release ladder (pre_pr) whenever distance
-        # restraints are set; restraints meant for min/eq only must switch both off.
+    held = spec.get("restrained_production", True)
+    if not isinstance(held, bool):
+        raise ValueError(f"restrained_production must be true or false, not {held!r}")
+    if req and not held:
+        # Without these two stages the restraints end with the equilibration, and production starts
+        # from a pose that was never released stepwise.
         cfg["md"] = {"rest_pr": {"enabled": False}, "pre_pr": {"enabled": False}}
     cfg = _merge(cfg, spec.get("mdflow") or {})
     header = ("# mdflow config written by `pairzyme mdflow-input`.\n"
               + ("# Restraints are added by `pairzyme mdflow-restraints` after `mdflow run --to prepare`.\n"
-                 if req else ""))
+                 if req else "")
+              + ("# mdflow holds them through rest_pr (50 ns by default) and releases them in pre_pr (about 10 ns)\n"
+                 "# before the unrestrained production.\n" if req and held else ""))
     (out_dir / "system.yaml").write_text(header + yaml.safe_dump(cfg, sort_keys=False))
     missing_params = sorted({c["resname"] for c in comps if not c.get("parameters")})
     steps = []

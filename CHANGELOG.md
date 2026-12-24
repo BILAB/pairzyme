@@ -50,6 +50,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   phosphodiester P. Atoms with the same connectivity are told apart by hydrogens and bond lengths; `check-stereo` could
   give either answer, depending on the order of the atoms.
 - `curate` carries the bond orders of an mmCIF component table into the receptor, so `--verify-smiles` works for mmCIF.
+  Aromatic, delocalized and pi bonds are written as single and double bonds.
 - `curate`, `add-ligand-conect`, `validate`, `cofactor-state`, `check-stereo` and `select-pose` read and write atom serials
   above 99999 (hybrid-36).
 - `handoff` compares the bond orders and charge of each mapped atom. Exchanged map numbers of C=O and C–OH passed before.

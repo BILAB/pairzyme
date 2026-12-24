@@ -528,3 +528,90 @@ def test_curation_keeps_the_bond_table_of_mmcif(tmp_path, smiles, aromatic, sele
     kept = Chem.MolFromPDBFile(str(tmp_path / "out/receptor.pdb"), proximityBonding=False)
     ligand = max(Chem.GetMolFrags(kept, asMols=True), key=lambda m: m.GetNumAtoms())
     assert Chem.MolToSmiles(ligand) == Chem.MolToSmiles(mol)
+
+
+def _mmcif(root, smiles, word, *, table_hydrogens=True, table_charges=True, name="LIG"):
+    """A complex with the component table of ``smiles``, whose bonds are named by ``word(bond)``."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(mol, randomSeed=1) == 0
+    names = [f"{a.GetSymbol()}{a.GetIdx() + 1}" for a in mol.GetAtoms()]
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    text = "".join(f"{ln[:46]}{p[2]:8.3f}{ln[54:]}" for ln, p in (
+        (atom(i + 2, names[i], name, "X", 1, p[0], mol.GetAtomWithIdx(i).GetSymbol(), y=p[1]), p)
+        for i, p in enumerate(mol.GetConformer().GetPositions()) if i in heavy))
+    document = gemmi.read_structure(str(put(root, "a.pdb", PROTEIN + text + "END\n"))).make_mmcif_document()
+    atoms = document.sole_block().init_loop("_chem_comp_atom.", ["comp_id", "atom_id", "type_symbol", "charge"])
+    for a in mol.GetAtoms():
+        if table_hydrogens or a.GetIdx() in heavy:
+            atoms.add_row([name, names[a.GetIdx()], a.GetSymbol(), str(a.GetFormalCharge()) if table_charges else "?"])
+    bonds = document.sole_block().init_loop("_chem_comp_bond.", ["comp_id", "atom_id_1", "atom_id_2", "value_order"])
+    for b in mol.GetBonds():
+        i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        if table_hydrogens or {i, j} <= set(heavy):
+            bonds.add_row([name, names[i], names[j], word(b)])
+    document.write_file(str(root / "a.cif"))
+    return root / "a.cif"
+
+
+def _delocalized(value, terminal=True):
+    """Aromatic bonds and those of carboxylates, phosphates, nitro and guanidinium groups are ``value``."""
+    def word(b):
+        ends = (b.GetBeginAtom(), b.GetEndAtom())
+        plain = {1.0: "SING", 2.0: "DOUB", 3.0: "TRIP"}
+        if b.GetIsAromatic():
+            return value
+        if terminal and "H" not in {a.GetSymbol() for a in ends}:
+            for centre, end in (ends, ends[::-1]):
+                heavy = [n for n in centre.GetNeighbors() if n.GetAtomicNum() > 1 and n.GetSymbol() == end.GetSymbol()
+                         and n.GetDegree() - n.GetTotalNumHs(includeNeighbors=True) == 1]
+                order = {b.GetOwningMol().GetBondBetweenAtoms(centre.GetIdx(), n.GetIdx()).GetBondTypeAsDouble() for n in heavy}
+                if end.GetIdx() in {n.GetIdx() for n in heavy} and len(heavy) > 1 and 2.0 in order:
+                    return value
+        return plain[b.GetBondTypeAsDouble()]
+    return word
+
+
+@pytest.mark.parametrize("value", ["DELO", "AROM", "PI", "delo"])
+@pytest.mark.parametrize("smiles", [
+    "c1ccccc1", "Oc1ccccc1", "CC(=O)[O-]", "O=C([O-])c1ccc[nH]1", "Cc1c[nH]cn1", "O=[N+]([O-])c1ccccc1",
+    "NC(=[NH2+])NC", "COP(=O)([O-])[O-]", "CS(=O)(=O)[O-]", "NC(=O)c1ccc[n+](C)c1", "Cc1ncc(C)s1", "Nc1ncnc2c1ncn2C",
+    "COP(=O)(O)[O-]", "O=S([O-])CCN"])
+def test_curation_writes_delocalized_bonds_of_mmcif_as_a_valid_molecule(tmp_path, smiles, value):
+    path = _mmcif(tmp_path, smiles, _delocalized(value))
+    assert value in path.read_text()
+    result = invoke("curate", "--pdb", path, "--mode", "product", "--verify-smiles", smiles, "--out", tmp_path / "out")
+    assert result.exit_code == 0, result.output
+    kept = Chem.MolFromPDBFile(str(tmp_path / "out/receptor.pdb"), proximityBonding=False)
+    ligand = max(Chem.GetMolFrags(kept, asMols=True), key=lambda m: m.GetNumAtoms())
+    assert Chem.MolToSmiles(ligand, isomericSmiles=False) == Chem.CanonSmiles(smiles)
+
+
+@pytest.mark.parametrize("smiles", ["c1ccccc1", "Oc1ccccc1", "c1ccncc1", "c1cc[nH]c1", "c1ccoc1", "Cc1ccc2ccccc2c1"])
+@pytest.mark.parametrize("value", ["DELO", "AROM"])
+def test_delocalized_rings_without_hydrogens_or_charges(tmp_path, smiles, value):
+    path = _mmcif(tmp_path, smiles, _delocalized(value), table_hydrogens=False, table_charges=False)
+    result = invoke("curate", "--pdb", path, "--mode", "product", "--verify-smiles", smiles, "--out", tmp_path / "out")
+    assert result.exit_code == 0, result.output
+
+
+def test_other_values_of_the_mmcif_bond_order(tmp_path):
+    """The dictionary has sing, doub, trip, quad, arom, poly, delo and pi; `.` stands for the default, sing."""
+    def orders(root, smiles, word):
+        root.mkdir()
+        invoke("curate", "--pdb", _mmcif(root, smiles, word), "--mode", "product", "--ligand", "LIG", "--out", root / "out")
+        counts = {}
+        for ln in (root / "out/receptor.pdb").read_text().splitlines():
+            if ln.startswith("CONECT"):
+                a, *others = ln[6:].split()
+                counts.update({(a, b): others.count(b) for b in others})
+        return sorted(counts.values())
+    assert orders(tmp_path / "a", "CC#N", _delocalized("DELO")) == [1, 3]
+    assert orders(tmp_path / "b", "CCO", lambda b: ".") == [1, 1]
+    assert orders(tmp_path / "c", "CCO", lambda b: "POLY") == [1, 1]
+    assert orders(tmp_path / "d", "CC", lambda b: "QUAD" if b.GetBeginAtom().GetSymbol() == b.GetEndAtom().GetSymbol() else "SING") == [4]
+    # an unknown order, or a nitro group without charges, is not guessed
+    assert orders(tmp_path / "e", "CCO", lambda b: "?") == []
+    (tmp_path / "f").mkdir()
+    path = _mmcif(tmp_path / "f", "C[N+](=O)[O-]", _delocalized("DELO"), table_charges=False)
+    result = invoke("curate", "--pdb", path, "--mode", "product", "--verify-smiles", "C[N+](=O)[O-]", "--out", tmp_path / "f/out")
+    assert result.exit_code == 1

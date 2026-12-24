@@ -37,7 +37,9 @@ def _finish(rw: Chem.RWMol) -> Chem.Mol:
     return m
 
 
-def _candidate_graph(elems: list[str], xyz: np.ndarray, multiplier: float) -> Chem.Mol:
+def _candidate_graph(elems: list[str], xyz: np.ndarray, multiplier: float,
+                     recorded: set[tuple[int, int]] | None = None) -> Chem.Mol:
+    """Bonds between close atoms, or the recorded ones."""
     rw = Chem.RWMol()
     for el in elems:
         a = Chem.Atom(el.capitalize() if len(el) > 1 else el)
@@ -46,7 +48,8 @@ def _candidate_graph(elems: list[str], xyz: np.ndarray, multiplier: float) -> Ch
     for i in range(len(elems)):
         for j in range(i + 1, len(elems)):
             d = float(np.linalg.norm(xyz[i] - xyz[j]))
-            if 0.4 < d < (covalent_radius(elems[i]) + covalent_radius(elems[j])) * multiplier:
+            if ((i, j) in recorded if recorded
+                    else 0.4 < d < (covalent_radius(elems[i]) + covalent_radius(elems[j])) * multiplier):
                 rw.AddBond(i, j, Chem.BondType.SINGLE)
     return _finish(rw)
 
@@ -153,11 +156,13 @@ class Assignment:
 def assign_atoms(
     elems: list[str], xyz: np.ndarray, smiles: str | Chem.Mol, multiplier: float = 1.30,
     known: dict[int, int] | None = None, orders: dict[tuple[int, int], int] | None = None,
+    skip_stray_h: bool = False,
 ) -> Assignment:
     """`match_smiles` with the choices that the input leaves open, and without its stop on hydrogens.
 
     ``orders``: recorded bond orders, {(i, j) with i < j: order}. They are used instead of the
     distances. A choice is open if bond lengths that differ by less than about 0.05 A decide it.
+    ``skip_stray_h``: ignore a hydrogen that lies at no heavy atom.
     """
     ref = Chem.Mol(smiles) if isinstance(smiles, Chem.Mol) else Chem.MolFromSmiles(smiles)
     if ref is None:
@@ -173,7 +178,8 @@ def assign_atoms(
         raise BondAssignError(
             f"heavy-atom count {len(heavy)} != SMILES heavy-atom count {ref.GetNumAtoms()}")
     hxyz = xyz[heavy]
-    cand = _candidate_graph([elems[i] for i in heavy], hxyz, multiplier)
+    cand = _candidate_graph([elems[i] for i in heavy], hxyz, multiplier, orders and {
+        (heavy.index(i), heavy.index(j)) for i, j in orders if i in heavy and j in heavy})
 
     def measured(a, b):
         """What tells the order of the bond between two places: its length, or the recorded order."""
@@ -199,6 +205,8 @@ def assign_atoms(
         d = np.linalg.norm(hxyz - xyz[h], axis=1)
         k = int(np.argmin(d))
         if float(d[k]) > _H_REACH * (covalent_radius(elems[heavy[k]]) + covalent_radius("H")):
+            if skip_stray_h:
+                continue
             raise BondAssignError(f"H atom {h} is {d[k]:.2f} A from any heavy atom")
         near[h] = k
     got = [0] * len(heavy)
@@ -249,12 +257,11 @@ def assign_atoms(
     ties = [m for m in matches if h_mismatch(m) == h_mismatch(best) and misfit(m)[0] - misfit(best)[0] < _SAME_FIT
             and any(kinds[i] != kinds[atom_at[k]] for i, k in enumerate(m))]
     undecided = {i for m in ties for i, k in enumerate(m) if kinds[i] != kinds[atom_at[k]]}
-    if not hyd:
-        for i, j in combinations(ends, 2):
-            if ends[i] == ends[j] and kinds[i] != kinds[j]:
-                gap = measured(best[i], best[ends[i]]) - measured(best[j], best[ends[i]])
-                if abs(2 * gap * ((length[i] or 0) - (length[j] or 0))) < _SAME_FIT:
-                    undecided |= {i, j}
+    for i, j in combinations(ends, 2):
+        if ends[i] == ends[j] and kinds[i] != kinds[j] and got[best[i]] == got[best[j]]:
+            gap = measured(best[i], best[ends[i]]) - measured(best[j], best[ends[i]])
+            if abs(2 * gap * ((length[i] or 0) - (length[j] or 0))) < _SAME_FIT:
+                undecided |= {i, j}
     if orders is None:
         for i, j in end_atoms_to_exchange(ref, hxyz[best]):
             if got[best[i]] == got[best[j]] and not {i, j} & known.keys():

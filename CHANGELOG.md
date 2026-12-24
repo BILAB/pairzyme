@@ -37,6 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `handoff` compares the bond orders and charge of each mapped atom. Exchanged map numbers of C=O and C–OH passed before.
 - The clash check of a reacting protein residue exempts only the atoms bonded to it, at the distance of a bond. An atom of
   a neighbouring residue at 0.2 Å passed before.
+- `build-rp` finds C=O and C–OH, and other atoms with the same connectivity, for every order of the PDB rows. It took the
+  first match. If the reference holds several copies of a ligand, a bond to the wrong copy is rejected.
 
 ## [0.1.0] — 2026-12-24
 

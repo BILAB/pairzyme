@@ -24,6 +24,8 @@ Pair scores compare pose geometry. Their default weights are RMSD 1.0, reactive 
 
 `build-rp` checks that the reactant and product SDFs match the mapped molecules. It checks the distance of each projected forming bond within 0.1 Å. With `--metal-spec`, each metal is placed at the centroid of its listed donors.
 
+`build-rp` finds the atoms of the map in the docked complex by connectivity. Atoms with the same connectivity but another role, such as the O of C=O and C–OH, are told apart by CONECT bond orders, hydrogens or bond lengths. If the file does not decide, the command stops and names the atoms; write the bond orders with `add-ligand-conect`. If the reference (`--oracle-a`) holds several residues with the name of the ligand, the docked ligand is compared with the one of the same chain, number and insertion code.
+
 In a `project-curated` spec, use `CHAIN:RESSEQ` with the insertion code when present, for example `A:42B`. A unique residue name also works. The command updates retained connection records when atoms are renamed and removes connections to dropped atoms.
 
 ## QM/MM Reference Comparison

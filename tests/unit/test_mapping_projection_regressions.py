@@ -5,9 +5,11 @@ from dataclasses import replace
 from math import dist, inf, nan
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from click.testing import CliRunner
 from rdkit import Chem
+from rdkit.Chem import AllChem, rdMolTransforms
 
 from pairzyme.aam import auto_mapper, mcs_mapper
 from pairzyme.aam.atom_flow import classify_atom_flow
@@ -456,3 +458,88 @@ def test_top_k_keeps_tie_order_and_drops_nonfinite():
              ("pos_inf", inf), ("neg_inf", -inf)]
     assert [name for name, score in select_top_k(items, k=2, score_fn=lambda row: row[1])] == ["first", "second"]
     assert len(select_top_k(items, k=10, score_fn=lambda row: row[1])) == 3
+
+
+def _conformer(smiles, seed=2, hydrogens=False):
+    """Names, elements and coordinates (RDKit) of a molecule with map numbers; the name tells the map number."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(mol, randomSeed=seed) == 0
+    numbers = {a.GetIdx(): a.GetAtomMapNum() for a in mol.GetAtoms()}
+    rows = [(f"{a.GetSymbol()}{numbers[a.GetIdx()] or 40 + a.GetIdx()}", a.GetSymbol(), tuple(p))
+            for a, p in zip(mol.GetAtoms(), mol.GetConformer().GetPositions()) if hydrogens or a.GetAtomicNum() > 1]
+    return mol, rows
+
+
+@pytest.mark.parametrize("evidence", ["lengths", "hydrogens", "orders"])
+@pytest.mark.parametrize("smiles", [
+    "[CH3:1][C:2](=[O:3])[OH:4]", "[CH3:1][O:2][P:3](=[O:4])([OH:5])[S:6][CH3:7]", "[CH3:1][C:2](=[NH:3])[NH2:4]",
+    "[O:1]=[CH:2][CH2:3][CH:4]([CH3:5])[CH2:6][CH2:7][OH:8]"])
+def test_projection_does_not_depend_on_the_order_of_the_rows(tmp_path, smiles, evidence):
+    """Atoms with the same connectivity keep their role: C=O and C-OH, =NH and NH2, CHO and CH2OH."""
+    mol, rows = _conformer(smiles, hydrogens=evidence == "hydrogens")
+    if evidence != "lengths":       # all bonds between heavy atoms of one pair of elements have the same length
+        flat = Chem.Mol(mol)
+        mean = {}
+        for b in flat.GetBonds():
+            mean.setdefault(frozenset(a.GetSymbol() for a in (b.GetBeginAtom(), b.GetEndAtom())), []).append(
+                rdMolTransforms.GetBondLength(mol.GetConformer(), b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+        for b in flat.GetBonds():
+            kind = frozenset(a.GetSymbol() for a in (b.GetBeginAtom(), b.GetEndAtom()))
+            if "H" not in kind:
+                rdMolTransforms.SetBondLength(flat.GetConformer(), b.GetBeginAtomIdx(), b.GetEndAtomIdx(),
+                                              sum(mean[kind]) / len(mean[kind]))
+        rows = [(name, el, tuple(p)) for (name, el, _), p in zip(rows, flat.GetConformer().GetPositions())]
+    template = Chem.RemoveHs(mol)
+    for a in template.GetAtoms():
+        a.SetAtomMapNum(0)
+    kekule = Chem.Mol(Chem.RemoveHs(mol))
+    for order in range(6):
+        shuffled = [rows[i] for i in np.random.default_rng(order).permutation(len(rows))]
+        lines = [atom(i, name, "LIG", "X", 1, el, xyz) for i, (name, el, xyz) in enumerate(shuffled, start=1)]
+        if evidence == "orders":
+            serial = {name: i for i, (name, _, _) in enumerate(shuffled, start=1)}
+            for b in kekule.GetBonds():
+                i, j = (serial[f"{a.GetSymbol()}{a.GetAtomMapNum()}"] for a in (b.GetBeginAtom(), b.GetEndAtom()))
+                lines.append(f"CONECT{i:5d}" + f"{j:5d}" * int(b.GetBondTypeAsDouble()))
+        mapped = proj.resolve_map_to_pdb(pdb(tmp_path, "c", lines), {"LIG": template}, smiles)
+        assert {n: a.name for n, a in mapped.items()} == {
+            a.GetAtomMapNum(): f"{a.GetSymbol()}{a.GetAtomMapNum()}" for a in Chem.MolFromSmiles(smiles).GetAtoms()}
+
+
+def test_projection_leaves_out_atoms_that_the_file_does_not_tell_apart(tmp_path, caplog):
+    """Acetic acid with two C-O of 1.29 A: either O can be the one that reacts. In acetate they are the same."""
+    rows = [("C1", "C", (-1.5, 0, 0)), ("C2", "C", (0, 0, 0)), ("O3", "O", (0.645, 1.117, 0)), ("O4", "O", (0.645, -1.117, 0))]
+    path = pdb(tmp_path, "acid", [atom(i, n, "LIG", "X", 1, e, x) for i, (n, e, x) in enumerate(rows, start=1)])
+    mapped = proj.resolve_map_to_pdb(path, {"LIG": Chem.MolFromSmiles("CC(=O)O")}, "[CH3:1][C:2](=[O:3])[OH:4]")
+    assert {n: a.name for n, a in mapped.items()} == {1: "C1", 2: "C2"}
+    assert "O3, O4" in caplog.text and "add-ligand-conect" in caplog.text
+    move = [proj.AtomMove(4, 1, (), 1.4, "O", "C")]
+    with pytest.raises(ValueError, match=r"unresolved projection map ids: \[4\]"):
+        proj.project_state(path, move, mapped, tmp_path / "p.pdb", strict=True)
+    with pytest.raises(ValueError, match="O3, O4"):
+        proj.canonicalize_ligand_names(path, Chem.MolFromSmiles("CC(=O)O"), tmp_path / "n.pdb", target_resname="ACY",
+                                       src_resname="LIG", ref_pdb=path, ref_resname="LIG")
+    anion = proj.resolve_map_to_pdb(path, {"LIG": Chem.MolFromSmiles("CC(=O)[O-]")}, "[CH3:1][C:2](=[O:3])[O-:4]")
+    assert sorted(anion) == [1, 2, 3, 4] and {anion[3].name, anion[4].name} == {"O3", "O4"}
+
+
+@pytest.mark.parametrize("second", [("B", 1, " "), ("A", 2, " "), ("A", 1, "C")])
+def test_reference_bond_belongs_to_one_copy_of_a_ligand(tmp_path, second):
+    """The donor moves from 4.0 to 1.45 A from the first copy, and away from the second one."""
+    def structure(name, x):
+        return pdb(tmp_path, name, [
+            atom(1, "O1", "DON", "D", 9, "O", (x, 0, 0)), atom(2, "C1", "LIG", "A", 1, "C", (0, 0, 0)),
+            atom(3, "C1", "LIG", second[0], second[1], "C", (10, 0, 0), ins=second[2])])
+    before, after = structure("a", 4.0), structure("b", 1.45)
+    donor, first, other = proj._parse_pdb(before)[0]
+    assert dist(donor.xyz, first.xyz) == 4.0 and dist(donor.xyz, other.xyz) == 6.0
+    move = [proj.AtomMove(1, 2, (), 1.43, "O", "C")]
+    right = proj.reconcile_moves_with_oracle(move, {1: donor, 2: first}, before, after)
+    assert right.kept == move and right.uncovered_oracle_bonds == []
+    wrong = proj.reconcile_moves_with_oracle(move, {1: donor, 2: other}, before, after)
+    assert wrong.kept == [] and wrong.uncovered_oracle_bonds == [("DON/O1", "LIG A:1/C1")]
+    # a docked complex has its own numbers: a unique residue is found by name, a repeated one is not guessed
+    strange = replace(first, chain="X", resseq="7")
+    assert proj.reconcile_moves_with_oracle(move, {1: replace(donor, chain="Y"), 2: first}, before, after).kept == move
+    result = proj.reconcile_moves_with_oracle(move, {1: donor, 2: strange}, before, after)
+    assert result.kept == [] and "LIG X:7" in result.dropped[0]["reason"]

@@ -257,16 +257,12 @@ def _told_apart(m: ResidueMapping, hydrogens: list[Atom]) -> ResidueMapping:
     if grows or len(rows) < len(m.atoms):
         hydrogens = []      # another state has other hydrogens
     known = {kept.index(t): rows.index(places[t]) for t in grows}
-    found = None
-    for extra in (hydrogens, []):       # without hydrogens that lie at no atom
-        atoms = [m.atoms[c] for c in rows] + extra
-        elements = [a.element.strip() if a.is_heavy else "H" for a in atoms]
-        try:
-            # 1.4: at least the bonds of crystal_mol
-            found = found or assign_atoms(elements, np.array([a.coord for a in atoms]), part.GetMol(), 1.4, known)
-        except BondAssignError:
-            continue
-    if found is None:       # a bond of the target is open in the crystal
+    atoms = [m.atoms[c] for c in rows] + hydrogens
+    elements = [a.element.strip() if a.is_heavy else "H" for a in atoms]
+    try:
+        # 1.4: at least the bonds of crystal_mol
+        found = assign_atoms(elements, np.array([a.coord for a in atoms]), part.GetMol(), 1.4, known, skip_stray_h=True)
+    except BondAssignError:       # a bond of the target is open in the crystal
         return m
     match, *ties = [{rows[k]: t for t, k in zip(kept, match)} for match in (found.match, *found.ties)]
     if grows:       # the configuration of a P next to the new part shows only in the whole target

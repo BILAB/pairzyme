@@ -72,7 +72,7 @@ class PoseRecord:
     mode: int                 # gnina output rank (1-based) within that seed
     affinity: float           # kcal/mol
     nac_distance_aa: float    # cofactor reactive atom -> substrate acceptor atom (Å)
-    combined_score: float     # affinity + nac_score_weight * (nac - nac_target)
+    combined_score: float     # affinity + nac_score_weight * |nac - nac_target|
     pdbqt_block: str          # the MODEL...ENDMDL block (for re-emission)
     # angle at the reacting atom, if a leaving atom is named
     nac_angle_deg: Optional[float] = None
@@ -302,6 +302,7 @@ def run_multipass_seed_dock(
             log.warning("multipass: seed=%d parse failed: %s", s, exc)
             continue
         for p in poses:
+            n_total += 1        # the poses skipped below count in the pass rate
             try:
                 pose_xyz = _pdbqt_coordinates_by_source(source, input_block, p.pdbqt_block)
             except ValueError as exc:
@@ -330,7 +331,7 @@ def run_multipass_seed_dock(
             d, angle = min(good or options, key=lambda o: o[0])
             combined = (
                 p.affinity
-                + spec.nac_score_weight * (d - spec.nac_target_aa)
+                + spec.nac_score_weight * abs(d - spec.nac_target_aa)
             )
             records.append(
                 PoseRecord(
@@ -343,7 +344,6 @@ def run_multipass_seed_dock(
                     nac_angle_deg=angle,
                 )
             )
-            n_total += 1
 
     if not records:
         raise RuntimeError(
@@ -352,7 +352,7 @@ def run_multipass_seed_dock(
             f"and gnina binary availability"
         )
 
-    # 4) NAC histogram (every harvested pose, pre-filter).
+    # 4) NAC histogram (every pose with the atoms of the ligand, pre-filter).
     nac_vals = [r.nac_distance_aa for r in records]
     histogram = _bin_distances(nac_vals, bins=(0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0, math.inf))
     angle_vals = [

@@ -186,10 +186,16 @@ def test_blank_chain_negative_number_and_insertion_code(tmp_path, selector, icod
     entries = [selector, "receptor:W:8"]
     s = run_assembly(spec(tmp_path, receptor, {"R": entries, "P": entries}))
     assert s["status"] == "success"
-    lines = [ln for ln in open(s["final_candidate"]["complex_pdb_by_state"]["P"]) if ln[17:20] == "MOH"]
-    own = [ln for ln in lines if ln[26] == icode and ln[76:78].strip() != "H"]
-    assert {ln[21:27] for ln in own} == {f"{chain}{number:4d}{icode}"}
-    assert min(float(ln[38:46]) for ln in own) < 1.0
+    for state in "RP":
+        final = s["final_candidate"]
+        assert final["components_by_state"][state][0]["residue"] == f"{chain.strip()}:{number}{icode.strip()}"
+        lines = [ln for ln in open(final["complex_pdb_by_state"][state]) if ln[17:20] == "MOH"]
+        # the molecule of the build, near y = 0, is the one that gets hydrogens; the other stays as it was
+        built = [ln for ln in lines if ln[76:78].strip() == "H"]
+        assert len(built) == 4 and {ln[21:27] for ln in built} == {f"{chain}{number:4d}{icode}"}
+        assert max(abs(float(ln[38:46])) for ln in lines if ln[21:27] == built[0][21:27]) < 2.0
+        others = [ln for ln in lines if ln[21:27] != built[0][21:27]]
+        assert [float(ln[38:46]) for ln in others] == ([] if icode == " " else [9.0, 9.0])
     with pytest.raises(ValueError, match="CHAIN:RESSEQ"):
         parse_entry("receptor:Q")
 

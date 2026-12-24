@@ -17,8 +17,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   it must be set.
 - `validate` and `handoff` take the limits of a bond length from the covalent radii of its two elements, instead of
   0.9–2.0 Å for all. S–S, C–I, C–Br, P–S and S–H bonds of normal length pass now, and a C–C bond of 1.8 Å fails.
-- `select-pose` uses the attack angle as a limit (`--min-angle`, 150° by default when an angle is measured) and ranks the
-  remaining poses by affinity and distance (`--rank score`, the new default). It ranked by the angle alone.
+- `select-pose` uses the attack angle as a limit (`--min-angle`; 150° by default when an angle is measured, the widest
+  published criterion for an in-line displacement) and ranks the remaining poses by affinity and distance (`--rank score`,
+  the new default). It ranked by the angle alone.
 - `curate` keeps every component but the ligand and water, and lists them. It removed cofactors whose name was not on a
   list. If the structure holds several molecules, `--ligand` (`--ligand-resname` of `predict`) is required; the largest one
   was taken as the ligand. Additives leave with `--drop-resname`.
@@ -52,6 +53,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   phosphodiester P. Atoms with the same connectivity are told apart by hydrogens and bond lengths; `check-stereo` could
   give either answer, depending on the order of the atoms.
 - `curate` carries the bond orders of an mmCIF component table into the receptor, so `--verify-smiles` works for mmCIF.
+  Aromatic, delocalized and pi bonds are written as single and double bonds.
 - `curate`, `add-ligand-conect`, `validate`, `cofactor-state`, `check-stereo` and `select-pose` read and write atom serials
   above 99999 (hybrid-36).
 - `handoff` compares the bond orders and charge of each mapped atom. Exchanged map numbers of C=O and C–OH passed before.
@@ -64,6 +66,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   with confidence 0.
 - `build` with one receptor per state compares every chain that both files hold. A displaced subunit passed before if any
   other chain was in place.
+- `run` fails if the build result has no complex or no molecules for the reactant or the product. It passed with one of them.
+- `multipass` scores the deviation from `nac_target_aa` in both directions, as documented; the target had no effect on the
+  ranking. `pass_rate` counts every pose that gnina returned, also those that are not the ligand.
 
 ## [0.1.0] — 2026-12-24
 

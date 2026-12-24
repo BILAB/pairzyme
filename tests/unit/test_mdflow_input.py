@@ -734,6 +734,160 @@ def test_cap_in_hetatm_records_belongs_to_the_chain(tmp_path, cap):
         build_mdflow_input(_spec(tmp_path, prot + free, []), tmp_path / "free")
 
 
+# ---------------------------------------------------------------- protonation states
+
+
+def _peptide(sequence: str, change=None) -> list[Atom]:
+    """RDKit peptide with all hydrogens and PDB names. RDKit draws HID or HIE, ASP and GLU with a proton on the
+    second oxygen, and LYS and ARG neutral; ``change(mol)`` edits the charges first."""
+    mol = Chem.MolFromSequence(sequence)
+    if change:
+        change(mol)
+        Chem.SanitizeMol(mol)
+    mol = Chem.AddHs(mol, addResidueInfo=True)
+    AllChem.EmbedMolecule(mol, randomSeed=2)
+    AllChem.MMFFOptimizeMolecule(mol)
+    out = []
+    for a, x in zip(mol.GetAtoms(), mol.GetConformer().GetPositions()):
+        info = a.GetPDBResidueInfo()
+        out.append(Atom("ATOM", info.GetName().strip(), info.GetResidueName(), "A", info.GetResidueNumber(), "", "",
+                        np.round(x, 3), a.GetSymbol()))
+    return out
+
+
+def _states(path: Path) -> dict[int, str]:
+    return {a.resseq: a.resname for a in read_pdb(path) if a.record == "ATOM"}
+
+
+def _charge(name, charge):
+    def change(mol):
+        for a in mol.GetAtoms():
+            if a.GetPDBResidueInfo().GetName().strip() == name:
+                a.SetFormalCharge(charge)
+                a.SetNoImplicit(False)
+    return change
+
+
+@pytest.mark.parametrize("sequence, change, states", [
+    ("GDG", None, {2: "ASH"}), ("GEG", None, {2: "GLH"}), ("GKG", None, {2: "LYN"}), ("GCG", None, {2: "CYS"}),
+    ("GDG", _charge("OD2", -1), {2: "ASP"}), ("GEG", _charge("OE2", -1), {2: "GLU"}),
+    ("GKG", _charge("NZ", 1), {2: "LYS"}), ("GCG", _charge("SG", -1), {2: "CYM"})])
+def test_state_shown_by_the_hydrogens_is_kept(tmp_path, sequence, change, states):
+    m = build_mdflow_input(_spec(tmp_path, _peptide(sequence, change), []), tmp_path / "out")
+    written = _states(tmp_path / "out/complex_md.pdb")
+    assert {k: written[k] for k in states} == states
+    assert [s["to"] for s in m["protonation_states"]] == [s for s in states.values() if s in ("ASH", "GLH", "LYN", "CYM")]
+    bare = [a for a in _peptide(sequence, change) if a.element != "H"]
+    build_mdflow_input(_spec(tmp_path, bare, []), tmp_path / "bare")
+    assert _states(tmp_path / "bare/complex_md.pdb")[2] in ("ASP", "GLU", "LYS", "CYS")
+
+
+def _histidine(protons: set[str]) -> list[Atom]:
+    """GHG with hydrogens on the given ring nitrogens, from the protonated ring."""
+    def change(mol):
+        ring = {a.GetPDBResidueInfo().GetName().strip(): a for a in mol.GetAtoms()}
+        for name in ("ND1", "NE2"):
+            ring[name].SetNoImplicit(False)
+            ring[name].SetNumExplicitHs(0)
+        for a, b, kind in (("CG", "CD2", "DOUBLE"), ("ND1", "CE1", "DOUBLE"), ("CG", "ND1", "SINGLE"),
+                           ("CD2", "NE2", "SINGLE"), ("CE1", "NE2", "SINGLE")):
+            mol.GetBondBetweenAtoms(ring[a].GetIdx(), ring[b].GetIdx()).SetBondType(getattr(Chem.BondType, kind))
+        ring["ND1"].SetFormalCharge(1)
+    atoms = _peptide("GHG", change)
+    out = []
+    for a in atoms:
+        on = [n.name for n in atoms if n.resseq == 2 and n.name in ("ND1", "NE2") and np.linalg.norm(n.xyz - a.xyz) < 1.15]
+        if a.element == "H" and on and on[0] not in protons:
+            continue
+        out.append(a)
+    return out
+
+
+@pytest.mark.parametrize("protons, state", [({"ND1"}, "HID"), ({"NE2"}, "HIE"), ({"ND1", "NE2"}, "HIP")])
+def test_histidine_state_is_read_from_the_ring_nitrogens(tmp_path, protons, state):
+    build_mdflow_input(_spec(tmp_path, _histidine(protons), []), tmp_path / "out")
+    assert _states(tmp_path / "out/complex_md.pdb")[2] == state
+
+
+def test_hydrogens_that_fit_no_amber_residue_stop(tmp_path):
+    with pytest.raises(ValueError, match="HIS A:2 \\(0 H on ND1, 0 H on NE2\\)"):
+        build_mdflow_input(_spec(tmp_path, _histidine(set()), []), tmp_path / "a")
+    tyrosinate = _peptide("GYG", _charge("OH", -1))
+    with pytest.raises(ValueError, match="TYR A:2 \\(0 H on OH\\).*protein.modified"):
+        build_mdflow_input(_spec(tmp_path, tyrosinate, []), tmp_path / "b")
+    spec = _spec(tmp_path, tyrosinate, [], protein={"chains": ["A"], "protonation": {"A:2": "TYR"}})
+    build_mdflow_input(spec, tmp_path / "c")                   # the user says that the neutral residue is meant
+    assert _states(tmp_path / "c/complex_md.pdb")[2] == "TYR"
+    named = _histidine({"ND1"})
+    for a in named:
+        a.resname = "HIE" if a.resname == "HIS" else a.resname
+    with pytest.raises(ValueError, match="HIE A:2 \\(its hydrogens show HID\\)"):
+        build_mdflow_input(_spec(tmp_path, named, []), tmp_path / "d")
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_proton_of_an_acid_stays_on_its_oxygen(tmp_path, first):
+    """AMBER has the proton of ASH on OD2, so an acid with the proton on OD1 swaps the two names."""
+    atoms = _peptide("GDG")
+    if first:
+        for a in atoms:
+            a.name = {"OD1": "OD2", "OD2": "OD1"}.get(a.name, a.name) if a.resseq == 2 else a.name
+    proton_on = "OD1" if first else "OD2"
+    oxygen = next(a for a in atoms if a.name == proton_on and a.resseq == 2)
+    assert any(a.element == "H" and np.linalg.norm(a.xyz - oxygen.xyz) < 1.1 for a in atoms)
+    spec = _spec(tmp_path, atoms, [], restraints=[
+        {"atoms": [f"A:2@{proton_on}", "A:1@CA"], "r2": 2.0, "r3": 9.0, "r4": 12.0, "k": 1.0}])
+    build_mdflow_input(spec, tmp_path / "out")
+    written, = [a for a in read_pdb(tmp_path / "out/complex_md.pdb") if a.resseq == 2 and a.name == "OD2"]
+    assert written.resname == "ASH" and np.allclose(written.xyz, oxygen.xyz, atol=2e-3)
+    request = json.loads((tmp_path / "out/restraints.request.json").read_text())[0]["atoms"][0]
+    assert request["name"] == "OD2" and np.allclose(request["xyz"], oxygen.xyz, atol=2e-3)
+
+
+def _with_metal(atoms, donors, distance=2.1, element="Zn"):
+    """A metal on the side of the donors that points away from their residue."""
+    ring = {a.name: a.xyz for a in atoms if a.resseq == 2}
+    out = []
+    for k, d in enumerate(donors, start=1):
+        near = np.mean([ring[n] for n in ring if n != d and np.linalg.norm(ring[n] - ring[d]) < 1.9 and n[0] != "H"], axis=0)
+        u = (ring[d] - near) / np.linalg.norm(ring[d] - near)
+        ion = _ion(element.upper(), element.upper(), element, xyz=tuple(ring[d] + distance * u))
+        ion.resseq = k
+        out.append(ion)
+    return out
+
+
+@pytest.mark.parametrize("sequence, donor, state", [("GHG", "NE2", "HID"), ("GHG", "ND1", "HIE"), ("GCG", "SG", "CYM")])
+def test_metal_on_a_side_chain_sets_its_state(tmp_path, sequence, donor, state):
+    """Without hydrogens in the input, tleap would put one between the donor and the metal."""
+    bare = [a for a in _peptide(sequence) if a.element != "H"]
+    zinc = _with_metal(bare, [donor])
+    zn = [{"from": "M:1", "smiles": "[Zn+2]"}]
+    m = build_mdflow_input(_spec(tmp_path, bare + zinc, zn), tmp_path / "out")
+    assert _states(tmp_path / "out/complex_md.pdb")[2] == state
+    row, = m["protonation_states"]
+    assert (row["residue"], row["to"]) == ("A:2", state) and f"{donor} is 2.10 A from ZN" in row["reason"]
+
+
+def test_metal_and_hydrogen_on_one_nitrogen_stop(tmp_path):
+    zn = [{"from": "M:1", "smiles": "[Zn+2]"}]
+    shown = _histidine({"NE2"})
+    with pytest.raises(ValueError, match="HIE has a hydrogen on NE2, but NE2 is 2.10 A from ZN"):
+        build_mdflow_input(_spec(tmp_path, shown + _with_metal(shown, ["NE2"]), zn), tmp_path / "a")
+    bare = [a for a in shown if a.element != "H"]
+    both = _with_metal(bare, ["ND1", "NE2"])
+    with pytest.raises(ValueError, match="HIS A:2 \\(ND1 is 2.10 A from ZN M:1, NE2 is 2.10 A from ZN M:2"):
+        build_mdflow_input(_spec(tmp_path, bare + both, [*zn, {"from": "M:2", "smiles": "[Zn+2]"}]), tmp_path / "b")
+    cys = [a for a in _peptide("GCG") if a.element != "H"]
+    with pytest.raises(ValueError, match="CYS A:2 \\(SG is 2.90 A"):
+        build_mdflow_input(_spec(tmp_path, cys + _with_metal(cys, ["SG"], 2.9), zn), tmp_path / "c")
+
+
+def test_state_without_a_terminal_residue_stops_at_a_chain_end(tmp_path):
+    with pytest.raises(ValueError, match="ASH A:3 is at a chain end"):
+        build_mdflow_input(_spec(tmp_path, _peptide("GGD"), []), tmp_path / "out")
+
+
 # ---------------------------------------------------------------- system.yaml
 
 

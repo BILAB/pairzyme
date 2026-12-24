@@ -14,8 +14,8 @@ coordinating waters) copied from a cited structure. It writes:
 
 Every residue of the complex must be a component or listed under ``omit``;
 disulfides are carried over as SSBOND records, and a chain break gets a TER.
-Hydrogens of the input decide which of two equivalent atoms of a component has
-the proton; what the input leaves open stops the run.
+Hydrogens of the input decide the protonation states and which of two equivalent
+atoms of a component has the proton; what the input leaves open stops the run.
 
 mdflow numbers residues of its tleap topology sequentially and places ions
 before solvent, so a water's residue number is known only after ``mdflow run
@@ -951,13 +951,27 @@ def apply_protonation(protein: list[Atom], states: dict) -> list[dict]:
             raise ValueError(f"protein.protonation: {key} must match one protein residue. Use CHAIN:RESSEQ.")
         old = res[0].resname
         new = str(new).upper()
-        if new not in PROTONATION_STATES.get(old, set()):
+        if new not in PROTONATION_STATES.get(old, {old}):
             raise ValueError(f"protonation: {key} is {old}; allowed states "
                              f"{sorted(PROTONATION_STATES.get(old, {old}))}, got {new}")
         for a in res:
             a.resname = new
         out.append({"residue": key, "from": old, "to": new})
     return out
+
+
+# Side-chain atoms that gain or lose a hydrogen, and the AMBER residue for the number of hydrogens on each.
+# A count that is not listed has no residue in the protein force field.
+_SIDE_CHAIN_H = {
+    "HIS": (("ND1", "NE2"), {(1, 0): "HID", (0, 1): "HIE", (1, 1): "HIP"}),
+    "ASP": (("OD1", "OD2"), {(0, 0): "ASP", (1, 0): "ASH", (0, 1): "ASH"}),
+    "GLU": (("OE1", "OE2"), {(0, 0): "GLU", (1, 0): "GLH", (0, 1): "GLH"}),
+    "LYS": (("NZ",), {(3,): "LYS", (2,): "LYN"}),
+    "CYS": (("SG",), {(1,): "CYS", (0,): "CYM"}),
+    "ARG": (("NE", "NH1", "NH2"), {(1, 2, 2): "ARG"}),
+    "TYR": (("OH",), {(1,): "TYR"}),
+}
+_FREE_A = 3.2     # beyond this distance a donor does not bind the metal; below it a hydrogen has no room there
 
 
 def _residues(atoms: list[Atom]) -> list[list[Atom]]:
@@ -968,6 +982,84 @@ def _residues(atoms: list[Atom]) -> list[list[Atom]]:
             out[-1].append(a)
         else:
             out.append([a])
+    return out
+
+
+def protonation_states(protein: list[Atom], atoms: list[Atom], others: list[Atom], explicit: dict,
+                       disulfides: list[tuple[Atom, Atom]], aliases: dict[str, str]) -> list[dict]:
+    """Set the residue names of the states that the input shows, and list them.
+
+    A state comes from ``explicit`` (`protein.protonation`, already applied), from the hydrogens of the
+    input (``atoms``), or from a metal (in ``others``) on the side chain. Only heavy atoms are written, so
+    what is not in the residue name is lost: a state that cannot be read or has no AMBER residue stops the
+    run. ASH and GLH have their proton on the second oxygen; ``aliases`` gets the oxygens that change places.
+    """
+    from .validation.structure_check import is_metal_donor_pair
+
+    hydrogens: dict[str, list[Atom]] = {}
+    for a in atoms:
+        if a.is_h:
+            hydrogens.setdefault(_place(a), []).append(a)
+    given = {f"{c}:{n}{i}" for c, n, i in map(parse_residue_id, explicit)}
+    bridged = {_place(a) for pair in disulfides for a in pair}
+    out, unclear = [], []
+    for res in _residues(protein):
+        place, name = _place(res[0]), res[0].resname
+        family = next((f for f in _SIDE_CHAIN_H if name in PROTONATION_STATES.get(f, {f})), None)
+        if family is None or place in bridged:
+            continue
+        donors, states = _SIDE_CHAIN_H[family]
+        hs = hydrogens.get(place, [])
+        shown = None
+        if hs and {a.name for a in res} >= set(donors):
+            on = {a.name: len(h) for a, h in zip(res, _attached(res, hs, _sel_text(res[0])))}
+            count = tuple(on.get(d, 0) for d in donors)
+            shown = states.get(count)
+            bare = not any(n for atom, n in on.items() if atom not in ("N", "CA", "C", "O", "OXT"))
+            if place not in given and (shown is None or bare and shown != family):
+                unclear.append(f"{_sel_text(res[0])} ({', '.join(f'{n} H on {d}' for d, n in zip(donors, count))})")
+                continue
+            if place not in given and name not in (family, shown):
+                unclear.append(f"{_sel_text(res[0])} (its hydrogens show {shown})")
+                continue
+        near = {a.name: min(((float(np.linalg.norm(a.xyz - m.xyz)), _sel_text(m)) for m in others
+                             if is_metal_donor_pair(a.element.upper(), m.element.upper())), default=(99.0, ""))
+                for a in res if a.name in donors}
+        bound = {d for d, (r, _) in near.items() if r <= COORDINATION_A}
+        close = {d for d, (r, _) in near.items() if r <= _FREE_A}
+        metal = ", ".join(f"{d} is {near[d][0]:.2f} A from {near[d][1]}" for d in donors if d in close)
+        state, reason = name, "protein.protonation" if place in given else "residue name"
+        if place not in given and name == family:
+            if shown:
+                state, reason = shown, "hydrogens of the input"
+            elif metal and family in ("HIS", "CYS"):
+                # His: the hydrogen is on the other nitrogen. Cys: a thiolate, if the bond is one
+                state = states.get(tuple(int(d not in close) for d in donors))
+                if state is None or family == "CYS" and not bound:
+                    unclear.append(f"{_sel_text(res[0])} ({metal})")
+                    continue
+                reason = metal
+            elif family == "HIS":
+                state, reason = "HIS", "not shown by the input; tleap builds HIE"
+        blocked = bound & {"HID": {"ND1"}, "HIE": {"NE2"}, "HIP": {"ND1", "NE2"}, "HIS": {"NE2"},
+                           "LYS": {"NZ"}}.get(state, set())
+        if blocked:
+            unclear.append(f"{_sel_text(res[0])} ({state} has a hydrogen on {'/'.join(sorted(blocked))}, but {metal})")
+            continue
+        if state in ("ASH", "GLH") and shown == state and count[0]:
+            first, second = donors
+            aliases.update({f"{place}@{first}": f"{place}@{second}", f"{place}@{second}": f"{place}@{first}"})
+            for a in res:
+                a.name = {first: second, second: first}.get(a.name, a.name)
+        for a in res:
+            a.resname = state
+        if state != family or family == "HIS":
+            out.append({"residue": place, "from": family, "to": state, "reason": reason})
+    if unclear:
+        raise ValueError(f"the protonation state of these residues is not clear or has no AMBER residue: "
+                         f"{'; '.join(unclear)}. Name the state under protein.protonation (e.g. {{\"A:94\": HID}}), "
+                         "or remove the hydrogens of a residue to get its usual state. A state that AMBER lacks, "
+                         "such as a tyrosinate, needs protein.modified with its own prep and frcmod")
     return out
 
 
@@ -1028,6 +1120,16 @@ def _polymer_lines(polymer: list[Atom], breaks: list[tuple[Atom, Atom, float]]) 
             lines.append(f"SEQRES {k // 13 + 1:3d} {chain or ' '} {len(names):4d}  "
                          + " ".join(f"{n:>3s}" for n in names[k:k + 13]) + "\n")
     return lines, segments
+
+
+def _check_segment_ends(segments: list[list[Atom]]) -> None:
+    """tleap has no terminal form of these residues and would leave the backbone open there."""
+    for segment in segments:
+        residues = _residues(segment)
+        for res in (residues[0], residues[-1]):
+            if res[0].resname in {"ASH", "GLH", "LYN", "CYM"}:
+                raise ValueError(f"{_sel_text(res[0])} is at a chain end, and AMBER has {res[0].resname} only inside a "
+                                 "chain. Name another state under protein.protonation, or cap the chain (ACE, NME)")
 
 
 # keys of the spec; a list holds entries of the same form, and None is any value
@@ -1273,8 +1375,13 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         for a in placed:
             out_atoms.append(a)
             blocks.append([a])
+    polymer_ids = {id(a) for a in polymer}
+    states = protonation_states([a for a in protein if id(a) not in custom_atoms], atoms,
+                                [a for a in out_atoms if id(a) not in polymer_ids],
+                                spec["protein"].get("protonation") or {}, disulfides, aliases)
     # complex_md.pdb; mdflow expects the residues that it counts as solvent after all others
     seqres, segments = _polymer_lines(polymer, breaks)
+    _check_segment_ends(segments)
     blocks.sort(key=lambda b: 2 if b[0].resname in WATER_NAMES else int(_is_salt(b)))
     lines, serial = seqres, 0
     for block in segments + blocks:
@@ -1361,7 +1468,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         "protein_heavy_atoms": sum(not a.is_h for a in protein),
         "nucleic_acid_heavy_atoms": len(nucleic),
         "other_heavy_atoms": sum(not a.is_h for a in out_atoms) - sum(not a.is_h for a in polymer),
-        "protonation": protonation,
+        "protonation": protonation, "protonation_states": states,
         "chain_breaks": [{"between": [_sel_text(a), _sel_text(b)], "distance_A": round(d, 2)} for a, b, d in breaks],
         "modified_residues": [{"residue": m["residue"], "resname": m["resname"]} for m in modified],
         "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],

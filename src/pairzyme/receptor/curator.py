@@ -77,10 +77,21 @@ def _residue_label(key: str) -> str:
     return f"{key[4].strip()}:{decode_pdb_number(key[5:9])}{key[9:].strip()}"
 
 
-def _only_molecule(text: str, in_chain: set[str], enzyme: list[str]) -> str | None:
+# Common additives of crystals, glycans and cofactors. The list only makes curation ask: a molecule on it
+# marks the pocket if the user names it, and is never removed for being on it.
+_ASK_FIRST = {
+    "GOL", "EDO", "PEG", "PGE", "PG4", "1PE", "P6G", "MPD", "DMS", "SO4", "PO4", "ACT", "ACY", "FMT", "CIT",
+    "TRS", "MES", "EPE", "IMD", "BME", "DTT", "NO3", "NAG", "NDG", "BMA", "MAN", "FUC", "GAL", "SIA", "UNX", "UNL",
+    "FAD", "FMN", "NAD", "NAP", "NAI", "NDP", "SAM", "SAH", "PLP", "HEM", "COA", "TPP", "SF4", "FES",
+}
+
+
+def _only_molecule(text: str, in_chain: set[str], enzyme: list[str], between: list) -> str | None:
     """The residue name of the one molecule that can be the ligand; several stop the curation.
 
     Ions (one atom of a metal or halogen), protein, water and residues named in ``enzyme`` are none.
+    A molecule that is bonded to the protein (``between``: the bonds between residues) or usually is an
+    additive or a cofactor is not taken either.
     """
     sizes: dict[str, dict[str, int]] = {}
     ions = set()
@@ -98,6 +109,13 @@ def _only_molecule(text: str, in_chain: set[str], enzyme: list[str]) -> str | No
                            for name, copies in found.items())
         raise ValueError(f"several molecules can be the ligand that marks the pocket: {listed}. Name it with --ligand "
                          "(predict: --ligand-resname); the others stay in the receptor, unless --drop-resname removes them")
+    for name, copies in found.items():
+        bonded = any({a, b} & copies.keys() and any(_is_protein(r[:3].strip()) for r in (a, b))
+                     for (a, _), (b, _) in between)
+        if bonded or name in _ASK_FIRST:
+            raise ValueError(f"the only molecule is {name} {_residue_label(next(iter(copies)))}, which "
+                             + ("is bonded to the protein" if bonded else "usually is an additive or a cofactor")
+                             + ". If it marks the pocket, name it with --ligand (predict: --ligand-resname)")
     return next(iter(found), None)
 
 
@@ -444,8 +462,9 @@ def curate_receptor(
 
     `chain` keeps only that chain; `drop_resnames` removes residues (e.g.
     crystallization additives) before anything else, together with their
-    LINK records; bonds that this cuts are listed in `pocket.json`. LINK records to metal ions are coordination, not bonds, and
-    are accepted, as `metalc` is for mmCIF. Disulfides are kept; any other bond
+    LINK records; bonds that this cuts are listed in `pocket.json`. LINK records
+    to metal ions are coordination, not bonds, and are accepted, as `metalc` is
+    for mmCIF. Disulfides are kept; any other bond
     between residues stops the curation. One alternate location is kept per
     residue (the most complete, then the highest occupancy). All other residues
     stay and are listed as `static_entities_kept`; a modified amino acid stops the
@@ -492,12 +511,15 @@ def curate_receptor(
             log.warning("%d selenomethionine residue(s) written as methionine: %s", len(selenium), ", ".join(selenium))
     in_chain = chain_residues([ln for ln in text.splitlines() if ln.startswith(("ATOM", "HETATM"))])
 
+    connections = _connection_records(text)
+    between = _bonds_between_residues(text)
+
     # Mode → ligand resnames resolution
     if source_mode == "apo":
         ligand_resnames = ligand_resnames or []
     else:
         if not ligand_resnames:
-            primary = _only_molecule(text, in_chain, keep_static)
+            primary = _only_molecule(text, in_chain, keep_static, between)
             if primary:
                 log.warning("no ligand was named; %s, the only molecule, marks the pocket", primary)
             ligand_resnames = [primary] if primary else []
@@ -515,8 +537,6 @@ def curate_receptor(
     n_ligand_kept = 0
     water_atoms_kept = 0
     water_atoms_dropped = 0
-    connections = _connection_records(text)
-    between = _bonds_between_residues(text)
     bridges, links = _pair_records(text)
     header = [*(ln for ln in text.splitlines() if ln.startswith("SSBOND")), *bridges,
               *(ln for ln in text.splitlines() if ln.startswith("LINK")), *links]

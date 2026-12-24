@@ -102,7 +102,7 @@ _USUAL_LENGTH = {
 }
 
 
-_H_REACH = 1.21     # times the sum of the covalent radii: 1.29 A for C-H, 1.65 A for S-H
+_H_REACH = 1.21     # times the sum of the covalent radii, 1.65 A for S-H, and at least 1.3 A
 _MAX_MATCHES = 100000
 _NO_BOND = 1e9      # cost of a place that an atom cannot take
 # A^2. Exchanging the atoms of a double and a single bond, 0.2 A apart in length, changes the
@@ -204,7 +204,7 @@ def assign_atoms(
     for h in hyd:
         d = np.linalg.norm(hxyz - xyz[h], axis=1)
         k = int(np.argmin(d))
-        if float(d[k]) > _H_REACH * (covalent_radius(elems[heavy[k]]) + covalent_radius("H")):
+        if float(d[k]) > max(1.3, _H_REACH * (covalent_radius(elems[heavy[k]]) + covalent_radius("H"))):
             if skip_stray_h:
                 continue
             raise BondAssignError(f"H atom {h} is {d[k]:.2f} A from any heavy atom")

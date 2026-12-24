@@ -404,6 +404,18 @@ def test_the_name_of_a_molecule_decides_nothing(tmp_path, cofactor):
     assert counts == {cofactor: 12, "SUB": 0, "CD": 1}
 
 
+@pytest.mark.parametrize("name, bonded", [("GOL", False), ("SAM", False), ("LIG", True)])
+def test_a_lone_additive_cofactor_or_bonded_molecule_is_not_taken(tmp_path, name, bonded):
+    text = (_chain(["ALA", "ASN"]) + atom(20, "ND2", "ASN", "A", 2, (5, 22, 20), "N", record="ATOM")
+            + atom(21, "C1", name, "B", 1, (5, 23.4, 20), "C") + atom(22, "C2", name, "B", 1, (5, 24.9, 20), "C")
+            + ("CONECT   20   21\n" if bonded else "") + "CONECT   21   22\nEND\n")
+    path = put(tmp_path / "a.pdb", text)
+    with pytest.raises(ValueError, match=f"the only molecule is {name} B:1.*--ligand"):
+        curate_receptor(path, tmp_path / "a", source_mode="analogue")
+    res = curate_receptor(path, tmp_path / "b", source_mode="analogue", ligand_resnames=[name])
+    assert res.pocket_center == pytest.approx((5, 24.15, 20))
+
+
 # ---------------------------------------------------------------- superposition and cofactors
 
 

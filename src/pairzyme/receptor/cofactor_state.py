@@ -276,9 +276,10 @@ def _told_apart(m: ResidueMapping, hydrogens: list[Atom]) -> ResidueMapping:
 
 def _stop_on_open_stereo(m: ResidueMapping, stereo: dict, residue: str) -> None:
     """Stop if another mapping, as good as ``m``, gives another answer for the stereochemistry."""
+    def differs(report):
+        return any(c["observed"] is not None and not c["ok"] for c in report["centres"] + report["bonds"])
     for pairs in m.ties:
-        other = check_stereo_mapping(ResidueMapping(m.atoms, m.target, pairs, m.source))
-        if other["ok"] != stereo["ok"]:
+        if differs(check_stereo_mapping(ResidueMapping(m.atoms, m.target, pairs, m.source))) != differs(stereo):
             moved = sorted(m.atoms[c].name for c, t in pairs.items() if m.pairs[c] != t)
             raise ValueError(
                 f"{residue}: the stereochemistry depends on which of {', '.join(moved)} are which atoms of the SMILES, "
@@ -562,12 +563,12 @@ def build_cofactor_state(pdb_path: Path | str, chain: str | None, resseq: int | 
         raise ValueError("--out-resname needs one to three characters.")
     mappings = map_residue(res, smiles, mapping_csv, any_element, min_fraction)
     pre = check_stereo_mapping(mappings[0])
+    _stop_on_open_stereo(mappings[0], pre, f"{resname} {chain}:{resseq}{icode}")
     bad = [str(c.get("atom", c.get("atoms"))) for c in pre["centres"] + pre["bonds"]
            if c["observed"] is not None and not c["ok"]]
     if bad:
         raise ValueError(f"crystal {resname} {chain} {resseq} disagrees with the SMILES "
                          f"stereo at {', '.join(bad)}")
-    _stop_on_open_stereo(mappings[0], pre, f"{resname} {chain}:{resseq}{icode}")
 
     # waters come second: they fill the place of a group that the crystal molecule does not have
     others = [a for a in atoms if a.is_heavy and (a.chain, a.resseq, a.icode) != (chain, resseq, icode)]

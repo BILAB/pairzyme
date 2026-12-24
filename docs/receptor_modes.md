@@ -14,7 +14,7 @@
 
 Curation keeps everything but the ligand and the waters (`--keep-waters` keeps these, too):
 
-- Name the ligand with `--ligand`. Without it, the structure must hold one molecule besides protein, water and ions; if there are several, curation stops and lists them, because the name of a molecule does not tell a substrate from a cofactor or an additive. `--keep-resname` names a molecule as part of the enzyme, which leaves the others as candidates.
+- Name the ligand with `--ligand`. Without it, the structure must hold one molecule besides protein, water and ions; if there are several, curation stops and lists them, because the name of a molecule does not tell a substrate from a cofactor or an additive. A single molecule is also not taken if it is bonded to the protein or is a common additive or cofactor. `--keep-resname` names a molecule as part of the enzyme, which leaves the others as candidates.
 - Metals, cofactors and additives stay and are listed. Remove what is not part of the enzyme with `--drop-resname`, such as glycerol in the pocket; `pocket.json` lists what was removed and the bonds that this cut.
 - Disulfides, and the bonds inside kept residues, are carried over, for mmCIF also the bond orders of its component table. Coordination bonds to metals are accepted. Any other bond between residues stops the curation, because the receptor would lose it.
 - Of the alternate locations of a residue, the most complete one is kept, and of equally complete ones the one with the highest occupancy.

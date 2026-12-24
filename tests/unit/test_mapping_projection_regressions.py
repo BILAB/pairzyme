@@ -543,3 +543,27 @@ def test_reference_bond_belongs_to_one_copy_of_a_ligand(tmp_path, second):
     assert proj.reconcile_moves_with_oracle(move, {1: replace(donor, chain="Y"), 2: first}, before, after).kept == move
     result = proj.reconcile_moves_with_oracle(move, {1: donor, 2: strange}, before, after)
     assert result.kept == [] and "LIG X:7" in result.dropped[0]["reason"]
+
+
+def test_metal_is_placed_among_its_donors_in_a_crystal_site(tmp_path):
+    """PDB 1HCK: Mg of the ATP site, taken out first, so that the ion in the output is the placed one."""
+    from tests.unit.test_cofactor_state import PDB_1HCK_ATP_SITE
+
+    rows = [ln for ln in PDB_1HCK_ATP_SITE.splitlines() if ln.startswith(("ATOM", "HETATM"))]
+    xyz = {(f"A:{int(ln[22:26])}", ln[12:16].strip()): np.array([float(ln[k:k + 8]) for k in (30, 38, 46)]) for ln in rows}
+    true = xyz.pop(("A:401", "MG"))
+    source = pdb(tmp_path, "source", rows)
+    empty = pdb(tmp_path, "empty", [ln for ln in rows if ln[17:20].strip() != "MG"])
+    donors = {k: v for k, v in xyz.items() if k[1][0] in "ONS"}
+    near = [k for k, v in donors.items() if k[0] == "A:400" and np.linalg.norm(v - true) <= 2.8]
+    centre = np.mean([donors[k] for k in near], axis=0)
+    protein = [k for k, v in donors.items() if k[0] != "A:400" and np.linalg.norm(v - centre) <= 3.5]
+    assert near == [("A:400", "O2B"), ("A:400", "O1A")] and protein     # ATP
+    chosen = {"spec": [{"element": "MG", "donor_atoms": [list(k) for k in (*near, *protein)]}]}
+    expected = np.mean([donors[k] for k in (*near, *protein)], axis=0)
+    for name, kwargs in (("named", chosen), ("found", {})):
+        out = tmp_path / f"{name}.pdb"
+        proj.place_metals(empty, None if kwargs else source, out, **kwargs)
+        (ion,) = [a for a in parse_pdb(out).atoms if a.element == "MG"]
+        assert np.linalg.norm(ion.coord - expected) < 0.01
+        assert np.linalg.norm(ion.coord - true) < 2.0

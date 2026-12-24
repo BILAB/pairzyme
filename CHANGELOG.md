@@ -42,6 +42,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `map --mapper given` keeps the number of a proton when other atoms have none, and checks it like the other numbers.
 - `map --mapper mcs` reports `[H+]` that becomes part of a molecule as hydrogen. It was reported as a missing heavy atom,
   with confidence 0.
+- `build` with one receptor per state compares every chain that both files hold. A displaced subunit passed before if any
+  other chain was in place.
 
 ## [0.1.0] — 2026-12-24
 

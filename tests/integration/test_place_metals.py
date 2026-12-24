@@ -22,6 +22,18 @@ def _parse(p):
     return _parse_pdb(Path(p))[0]
 
 
+def _without_metal(source: Path, element: str, path: Path) -> Path:
+    """The structure without its ions, so that an ion found in the result was placed there."""
+    path.write_text("\n".join(ln for ln in source.read_text().splitlines() if not (
+        ln.startswith(("ATOM", "HETATM")) and (ln[76:78].strip() or ln[12:16].strip()).upper().startswith(element))) + "\n")
+    assert not _ions(path, element)
+    return path
+
+
+def _ions(path: Path, element: str) -> list[np.ndarray]:
+    return [np.array(a.xyz) for a in _parse(path) if a.elem.strip().upper() == element]
+
+
 def test_bezA_mg_anchored_on_gpp_diphosphate(tmp_path):
     if not _Q:
         pytest.skip("PAIRZYME_QMMM_DIR not set")
@@ -31,18 +43,15 @@ def test_bezA_mg_anchored_on_gpp_diphosphate(tmp_path):
     if not src.exists():
         pytest.skip("bezA oracle not found")
     out = tmp_path / "bezA_mg.pdb"
-    rep = place_metals(src, src, out)  # self: docked-frame == source frame
+    rep = place_metals(_without_metal(src, "MG", tmp_path / "no_mg.pdb"), src, out)  # docked frame == source frame
     assert rep["placed"] == 1
     m = rep["metals"][0]
     assert m["status"] == "ok"
     # anchored on the GPP diphosphate oxygens (the user-specified site)
     assert all(a.startswith("GPP/O") for a in m["anchored"]), m["anchored"]
-    pa = _parse(out)
-    mg = [np.array(a.xyz) for a in pa if a.elem.strip().upper() == "MG"]
     # placed Mg sits within 2 A of the true Mg (downstream-refinable)
-    omg = [np.array(a.xyz) for a in _parse(src)
-           if a.elem.strip().upper() == "MG"]
-    assert np.linalg.norm(mg[0] - omg[0]) < 2.0
+    (placed,), (true,) = _ions(out, "MG"), _ions(src, "MG")
+    assert np.linalg.norm(placed - true) < 2.0
 
 
 def test_vim1_binuclear_zinc_recovered(tmp_path):
@@ -82,18 +91,24 @@ def test_spec_mode_matches_source_mode(tmp_path):
     if not _Q:
         pytest.skip("PAIRZYME_QMMM_DIR not set")
     from pairzyme.docking.aam_projection import place_metals
+    from pairzyme.validation.qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES
 
     src = Path(_Q) / "bezA" / "model" / "1.R.pdb"
     if not src.exists():
         pytest.skip("bezA oracle not found")
-    spec = [{"element": "MG", "resname": "MG", "name": "MG",
-             "donor_atoms": [["GPP", "O1B"], ["GPP", "O2A"], ["GPP", "O2B"],
-                             [":293", "OG"], [":297", "OD1"]]}]
-    a = place_metals(src, None, tmp_path / "a.pdb", spec=spec)
-    b = place_metals(src, src, tmp_path / "b.pdb")
-    assert a["placed"] == b["placed"] == 1
-    pa = [np.array(x.xyz) for x in _parse(tmp_path / "a.pdb")
-          if x.elem.strip().upper() == "MG"][0]
-    pb = [np.array(x.xyz) for x in _parse(tmp_path / "b.pdb")
-          if x.elem.strip().upper() == "MG"][0]
-    assert np.linalg.norm(pa - pb) < 0.5
+    empty = _without_metal(src, "MG", tmp_path / "no_mg.pdb")
+    # the donors, from the coordinates: O, N and S of the substrate around the true ion, and those
+    # of the protein around the centre of these
+    (true,) = _ions(src, "MG")
+    donors = [a for a in _parse(empty) if a.elem in {"O", "N", "S"} and a.resname not in WATER_RESNAMES]
+    substrate = [a for a in donors if a.resname not in STANDARD_AMINO_ACIDS and np.linalg.norm(a.xyz - true) <= 2.8]
+    centre = np.mean([a.xyz for a in substrate], axis=0)
+    protein = [a for a in donors if a.resname in STANDARD_AMINO_ACIDS and np.linalg.norm(a.xyz - centre) <= 3.5]
+    assert len(substrate) > 1 and protein
+    spec = [{"element": "MG", "donor_atoms": [
+        [f"{a.chain.strip()}:{a.resseq}{a.icode}", a.name] for a in (*substrate, *protein)]}]
+    assert place_metals(empty, None, tmp_path / "a.pdb", spec=spec)["placed"] == 1
+    assert place_metals(empty, src, tmp_path / "b.pdb")["placed"] == 1
+    (named,), (found,) = _ions(tmp_path / "a.pdb", "MG"), _ions(tmp_path / "b.pdb", "MG")
+    assert np.linalg.norm(named - found) < 0.01
+    assert np.linalg.norm(named - np.mean([a.xyz for a in (*substrate, *protein)], axis=0)) < 0.01

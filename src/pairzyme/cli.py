@@ -1758,10 +1758,11 @@ def cofactor_state_cli(pdb_in: Path, chain: str | None, resseq: str, resname: st
     """Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM).
 
     Matched atoms keep their crystal coordinates and names; only the missing
-    atoms are placed (constrained embedding, SMILES stereo enforced). Prints a
-    JSON report (mapping, added atoms with the closest protein heavy atom,
-    stereo check). Added atoms are not moved; review their contacts.
-    Exit status 1 if the stereo check of the written residue fails.
+    atoms are placed (constrained embedding, SMILES stereo enforced), where they
+    have the most room among all other heavy atoms. Prints a JSON report
+    (mapping, added atoms with the closest heavy atom of the protein and of
+    metals, ligands and waters, clashes, stereo check). Exit status 1 if the
+    stereo check of the written residue fails or an added atom clashes.
     """
     from .receptor.cofactor_state import build_cofactor_state
 
@@ -1773,7 +1774,7 @@ def cofactor_state_cli(pdb_in: Path, chain: str | None, resseq: str, resname: st
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(rep, indent=2))
-    raise SystemExit(0 if rep["stereo"]["ok"] else 1)
+    raise SystemExit(0 if rep["stereo"]["ok"] and not rep["clashes"] else 1)
 
 
 @cli.command("check-stereo")

@@ -14,6 +14,7 @@ from __future__ import annotations
 import glob
 import re
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -100,6 +101,9 @@ _USUAL_LENGTH = {
 _H_REACH = 1.21     # times the sum of the covalent radii: 1.29 A for C-H, 1.65 A for S-H
 _MAX_MATCHES = 100000
 _NO_BOND = 1e9      # cost of a place that an atom cannot take
+# A^2. Exchanging the atoms of a double and a single bond, 0.2 A apart in length, changes the
+# fit by 0.4 A times the difference of the two lengths found: this is 0.05 A
+_SAME_FIT = 0.02
 
 
 def _equal_end_atoms(ref: Chem.Mol) -> dict[int, int]:
@@ -128,26 +132,65 @@ def match_smiles(
     orders. If there are hydrogens, their number per heavy atom must agree with
     the SMILES. ``known`` fixes atoms: {atom of the SMILES: index in ``elems``}.
     """
+    found = assign_atoms(elems, xyz, smiles, multiplier, known)
+    if found.wrong_h:
+        raise BondAssignError(f"H count differs from the SMILES at {found.wrong_h} heavy atom(s)")
+    return found.ref, found.match
+
+
+@dataclass
+class Assignment:
+    """Atoms of a molecule found among atoms with coordinates."""
+
+    ref: Chem.Mol               # Kekule form
+    match: list[int]            # per atom of `ref`, the index of its place
+    wrong_h: int                # heavy atoms with another number of hydrogens than in `ref`
+    ties: list[list[int]]       # other matches, chemically different, that fit as well
+    undecided: set[int]         # atoms of `ref` whose place is not decided by the input
+
+
+def assign_atoms(
+    elems: list[str], xyz: np.ndarray, smiles: str | Chem.Mol, multiplier: float = 1.30,
+    known: dict[int, int] | None = None, orders: dict[tuple[int, int], int] | None = None,
+) -> Assignment:
+    """`match_smiles` with the choices that the input leaves open, and without its stop on hydrogens.
+
+    ``orders``: recorded bond orders, {(i, j) with i < j: order}. They are used instead of the
+    distances. A choice is open if bond lengths that differ by less than about 0.05 A decide it.
+    """
     ref = Chem.Mol(smiles) if isinstance(smiles, Chem.Mol) else Chem.MolFromSmiles(smiles)
     if ref is None:
         raise BondAssignError(f"cannot parse SMILES {smiles!r}")
+    known = known or {}
+    aromatic = {b.GetIdx() for b in ref.GetBonds() if b.GetIsAromatic()}
+    ends = _equal_end_atoms(ref)
+    kinds = _kinds(ref, ends)
     Chem.Kekulize(ref, clearAromaticFlags=True)
     heavy = [i for i, e in enumerate(elems) if e.upper() != "H"]
     hyd = [i for i, e in enumerate(elems) if e.upper() == "H"]
     if len(heavy) != ref.GetNumAtoms():
         raise BondAssignError(
             f"heavy-atom count {len(heavy)} != SMILES heavy-atom count {ref.GetNumAtoms()}")
-    cand = _candidate_graph([elems[i] for i in heavy], xyz[heavy], multiplier)
     hxyz = xyz[heavy]
+    cand = _candidate_graph([elems[i] for i in heavy], hxyz, multiplier)
+
+    def measured(a, b):
+        """What tells the order of the bond between two places: its length, or the recorded order."""
+        if orders is None:
+            return float(np.linalg.norm(hxyz[a] - hxyz[b]))
+        return float(orders.get((min(heavy[a], heavy[b]), max(heavy[a], heavy[b])), 0))
 
     usual = []
     for b in ref.GetBonds():
         pair = tuple(sorted((b.GetBeginAtom().GetSymbol(), b.GetEndAtom().GetSymbol())))
         by_order, order = _USUAL_LENGTH.get(pair, ()), int(b.GetBondTypeAsDouble())
-        usual.append((b.GetBeginAtomIdx(), b.GetEndAtomIdx(), by_order[order - 1] if 0 < order <= len(by_order) else None))
+        want = by_order[order - 1] if 0 < order <= len(by_order) else None
+        if orders is not None:
+            want = None if b.GetIdx() in aromatic else float(order)
+        usual.append((b.GetBeginAtomIdx(), b.GetEndAtomIdx(), want))
 
     def misfit(m):
-        d = [float(np.linalg.norm(hxyz[m[i]] - hxyz[m[j]])) for i, j, _ in usual]
+        d = [measured(m[i], m[j]) for i, j, _ in usual]
         return (round(sum((x - want) ** 2 for x, (_, _, want) in zip(d, usual) if want), 6), round(sum(d), 6))
 
     near: dict[int, int] = {}
@@ -160,15 +203,14 @@ def match_smiles(
     got = [0] * len(heavy)
     for k in near.values():
         got[k] += 1
-    want = [a.GetTotalNumHs() for a in ref.GetAtoms()]
+    want_h = [a.GetTotalNumHs() for a in ref.GetAtoms()]
 
     def h_mismatch(m):
-        return sum(got[k] != want[i] for i, k in enumerate(m)) if hyd else 0
+        return sum(got[k] != want_h[i] for i, k in enumerate(m)) if hyd else 0
 
     # Only the rest of the molecule is enumerated. The end atoms, such as the O of a phosphate,
     # then get the places with the smallest sum of their costs: with them, inositol
     # hexaphosphate would match in 559872 ways.
-    ends = _equal_end_atoms(ref)
     length = {i: want for a, b, want in usual for i in (a, b) if i in ends}
     core, inner = Chem.RWMol(_plain_template(ref)), [i for i in range(len(heavy)) if i not in ends]
     for i in sorted(ends, reverse=True):
@@ -181,15 +223,15 @@ def match_smiles(
         """h_mismatch and misfit of the end atom ``i`` at ``k``, in this order."""
         if (k in place.values() or cand.GetBondBetweenAtoms(place[ends[i]], k) is None
                 or cand.GetAtomWithIdx(k).GetAtomicNum() != ref.GetAtomWithIdx(i).GetAtomicNum()
-                or (known or {}).get(i, heavy[k]) != heavy[k]):
+                or known.get(i, heavy[k]) != heavy[k]):
             return _NO_BOND
-        d = float(np.linalg.norm(hxyz[place[ends[i]]] - hxyz[k]))
-        return 1e4 * (bool(hyd) and got[k] != want[i]) + ((d - length[i]) ** 2 if length[i] else 0.0) + 1e-6 * d
+        d = measured(place[ends[i]], k)
+        return 1e4 * (bool(hyd) and got[k] != want_h[i]) + ((d - length[i]) ** 2 if length[i] else 0.0) + 1e-6 * d
 
     matches = []
     for m in found:
         place = dict(zip(inner, m))
-        if any(heavy[place[i]] != k for i, k in (known or {}).items() if i in place):
+        if any(heavy[place[i]] != k for i, k in known.items() if i in place):
             continue
         if ends:
             cost = np.array([[end_cost(i, k, place) for k in range(len(heavy))] for i in ends])
@@ -202,10 +244,62 @@ def match_smiles(
         raise BondAssignError("SMILES bond graph not found among close heavy-atom pairs")
 
     best = min(matches, key=lambda m: (h_mismatch(m), misfit(m)))
-    if h_mismatch(best):
-        raise BondAssignError(
-            f"H count differs from the SMILES at {h_mismatch(best)} heavy atom(s)")
-    return ref, [heavy[k] for k in best]
+    atom_at = {k: i for i, k in enumerate(best)}
+    ties = [m for m in matches if h_mismatch(m) == h_mismatch(best) and misfit(m)[0] - misfit(best)[0] < _SAME_FIT
+            and any(kinds[i] != kinds[atom_at[k]] for i, k in enumerate(m))]
+    undecided = {i for m in ties for i, k in enumerate(m) if kinds[i] != kinds[atom_at[k]]}
+    if not hyd:
+        for i, j in combinations(ends, 2):
+            if ends[i] == ends[j] and kinds[i] != kinds[j]:
+                gap = measured(best[i], best[ends[i]]) - measured(best[j], best[ends[i]])
+                if abs(2 * gap * ((length[i] or 0) - (length[j] or 0))) < _SAME_FIT:
+                    undecided |= {i, j}
+    if orders is None:
+        for i, j in end_atoms_to_exchange(ref, hxyz[best]):
+            if got[best[i]] == got[best[j]] and not {i, j} & known.keys():
+                best[i], best[j] = best[j], best[i]
+    return Assignment(ref, [heavy[k] for k in best], h_mismatch(best), [[heavy[k] for k in m] for m in ties], undecided)
+
+
+def _kinds(ref: Chem.Mol, ends: dict[int, int]) -> list[int]:
+    """The same number for atoms that a symmetry of the molecule or a resonance form exchanges.
+
+    Two end atoms of one centre with the same number of hydrogens are resonance forms (the O
+    of a carboxylate); those with another number are not (C=O and C-OH).
+    """
+    mol = Chem.RWMol(ref)
+    for a in mol.GetAtoms():
+        a.SetAtomMapNum(0)
+        hydrogens = a.GetTotalNumHs()
+        a.SetNoImplicit(True)
+        a.SetNumExplicitHs(hydrogens)
+    for i, centre in ends.items():
+        mol.GetAtomWithIdx(i).SetFormalCharge(0)
+        mol.GetBondBetweenAtoms(i, centre).SetBondType(Chem.BondType.SINGLE)
+    mol.UpdatePropertyCache(strict=False)
+    return list(Chem.CanonicalRankAtoms(mol, breakTies=False, includeChirality=False))
+
+
+def end_atoms_to_exchange(ref: Chem.Mol, xyz: np.ndarray) -> list[tuple[int, int]]:
+    """Pairs of equal end atoms to exchange so that their centre has the configuration of ``ref``.
+
+    The positions of the heavy atoms do not tell which O of a phosphodiester has the double
+    bond, so R and S at this P depend only on the choice.
+    """
+    mol = Chem.Mol(ref)
+    Chem.RemoveStereochemistry(mol)
+    mol.RemoveAllConformers()
+    conf = Chem.Conformer(mol.GetNumAtoms())
+    for i, p in enumerate(xyz):
+        conf.SetAtomPosition(i, Point3D(*map(float, p)))
+    mol.AddConformer(conf, assignId=True)
+    Chem.AssignStereochemistryFrom3D(mol)
+    by_centre: dict[int, list[int]] = {}
+    for i, centre in _equal_end_atoms(ref).items():
+        by_centre.setdefault(centre, []).append(i)
+    unset = Chem.ChiralType.CHI_UNSPECIFIED
+    return [tuple(pair) for centre, pair in by_centre.items() if len(pair) == 2
+            and unset not in (tags := {m.GetAtomWithIdx(centre).GetChiralTag() for m in (ref, mol)}) and len(tags) == 2]
 
 
 def conect_lines(bonds: list[tuple[int, int, int]], serial: list[int]) -> list[str]:

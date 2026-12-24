@@ -52,8 +52,15 @@ When a component supplies a mapped SMILES, the atom table must match each atom's
 
 Select a residue for `cofactor-state` or `check-stereo` with `--resseq CHAIN:RESSEQ`. A plain residue number
 is accepted if it selects one residue. `cofactor-state` writes the target SMILES charges, bond orders and
-hydrogens and preserves links to other residues. `check-stereo` reports matches, differences and unspecified
-stereochemistry for atom centres and double bonds.
+hydrogens and preserves links to other residues. New atoms are placed where they have the most room among all other
+heavy atoms, metals and ligands included. The report gives the closest atom of the protein and of all else for each new
+atom. If one lies within bonding distance of another residue, it is listed under `clashes` and the exit code is 1; remove
+or move that residue, often a water, or choose another mapping with `--map`.
+
+`check-stereo` reports matches, differences and unspecified stereochemistry for atom centres and double bonds. Atoms with
+the same connectivity, such as CHO and CH₂OH, are told apart by hydrogens and bond lengths; if these do not decide, the
+command stops and asks for `--map`. The coordinates of a phosphodiester do not show which O is written as P=O, so either
+configuration of such a P is accepted. A P with S and O is checked.
 
 ## MD input
 

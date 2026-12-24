@@ -41,7 +41,9 @@ atoms (MCS, or a `--map` CSV) keep their crystal coordinates. The output has
 the target charges, bond orders and hydrogens. Check atom centres and double
 bonds with `pairzyme check-stereo`
 (rdCIPLabeler; the legacy RDKit `_CIPCode` can invert the SAM sulfonium).
-Review the reported contacts of the added atoms.
+Added atoms take the place with the most room among all other heavy atoms;
+exit 1 with `clashes` means that another residue occupies it. Review the
+reported contacts of the added atoms.
 
 For docking, install the separate `[docking]` extra and provide external
 `gnina` and `obabel` executables, then run:

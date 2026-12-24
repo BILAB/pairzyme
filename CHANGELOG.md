@@ -22,6 +22,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `add-ligand-conect` matches molecules with S–H, P–H, Se–H and silicon, and molecules with many equal end atoms such as
   inositol hexaphosphate, which stopped with a false hydrogen count.
 - `validate` accepts a ring with N and NH, such as imidazole, for every order of its atoms.
+- `cofactor-state` places new atoms where they have room among all other heavy atoms and reports the closest metal, ligand
+  or water. It looked at the protein only and could put a phosphate on a metal ion. A clash gives exit code 1.
+- `check-stereo`, `cofactor-state` and `add-ligand-conect` accept crystal cofactors whose SMILES names a configuration of a
+  phosphodiester P. Atoms with the same connectivity are told apart by hydrogens and bond lengths; `check-stereo` could
+  give either answer, depending on the order of the atoms.
 
 ## [0.1.0] — 2026-12-24
 

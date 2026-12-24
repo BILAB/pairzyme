@@ -996,6 +996,59 @@ def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp
         resolve_restraints(tmp_path / "half", prepared(b))
 
 
+def _prepared_dna_and_cystine(tmp_path):
+    """A DNA strand, a disulfide and a His, and the file that tleap writes for them with its own names."""
+    atoms = []
+    for k, (res, x) in enumerate((("DT", 0.0), ("DT", 6.1), ("DT", 12.2)), start=1):
+        for j, (name, el) in enumerate((("P", "P"), ("O1P", "O"), ("O2P", "O"), ("C5M", "C"), ("C3*", "C"), ("O3'", "O"))):
+            if k > 1 or j > 2:
+                atoms.append(Atom("ATOM", name, res, "D", k, "", "", np.array([x + 0.9 * j, 0.3 * (j % 2), 0.0]), el))
+    protein = _chain([1.33, 1.33], [1, 2, 3])
+    for a in protein:
+        a.xyz = a.xyz + [0.0, 30.0, 0.0]
+        a.resname = {1: "CYS", 2: "HIS", 3: "CYS"}[a.resseq]
+    sulfur = [Atom("ATOM", "SG", "CYS", "A", n, "", "", np.array([3.0 + dx, 33.5, 0.0]), "S") for n, dx in ((1, 0.0), (3, 2.05))]
+    protein = [x for n in (1, 2, 3) for x in protein + sulfur if x.resseq == n]
+    leap = {"O1P": "OP1", "O2P": "OP2", "C5M": "C7", "C3*": "C3'"}      # addPdbAtomMap of leaprc.DNA.OL15
+    ends = {("D", 1): "DT5", ("D", 3): "DT3", ("A", 1): "CYX", ("A", 2): "HIE", ("A", 3): "CYX"}
+    prepared = [Atom("ATOM", leap.get(a.name, a.name), ends.get((a.chain, a.resseq), a.resname), "", a.resseq, "", "",
+                     a.xyz + [5.0, -2.0, 1.0], a.element) for a in protein + atoms]
+    for a, b in zip(prepared, protein + atoms):
+        a.resseq += 3 * (b.chain == "D")
+    spec = _spec(tmp_path, protein + atoms, [], protein={"chains": ["A", "D"]},
+                 mdflow={"forcefield": {"general": "DNA.OL15"}},
+                 restraints=[{"atoms": ["A:2@CA", "D:2@O1P"], "r2": 2.5, "r3": 30.0, "r4": 35.0, "k": 10.0}])
+    text = (tmp_path / "complex.pdb").read_text()
+    (tmp_path / "complex.pdb").write_text("SSBOND   1 CYS A    1    CYS A    3\n" + text)
+    return spec, prepared
+
+
+def test_names_that_tleap_changes_on_purpose_are_accepted(tmp_path):
+    spec, prepared = _prepared_dna_and_cystine(tmp_path)
+    build_mdflow_input(spec, tmp_path / "out")
+    res = resolve_restraints(tmp_path / "out", _write(tmp_path / "prepared.pdb", prepared))
+    assert res["restraints"][0]["to"] == ["2@CA", "5@OP1"]
+
+
+@pytest.mark.parametrize("change", ["atoms", "nucleic", "residue", "residues"])
+def test_other_labels_in_the_prepared_pdb_stop(tmp_path, change):
+    """Every solute atom is where it was, but some labels that no restraint uses are exchanged."""
+    spec, prepared = _prepared_dna_and_cystine(tmp_path)
+    build_mdflow_input(spec, tmp_path / "out")
+    at = {(a.resseq, a.name): a for a in prepared}
+    if change == "atoms":
+        at[1, "N"].name, at[1, "C"].name = "C", "N"
+    elif change == "nucleic":
+        at[6, "OP1"].name, at[6, "OP2"].name = "OP2", "OP1"
+    elif change == "residue":
+        for a in prepared:
+            a.resname = "ALA" if a.resseq == 2 else a.resname
+    else:                                          # same residue and atom names, but in the neighbour's place
+        at[1, "O"].xyz, at[3, "O"].xyz = at[3, "O"].xyz, at[1, "O"].xyz
+    with pytest.raises(ValueError, match="names in the prepared PDB differ"):
+        resolve_restraints(tmp_path / "out", _write(tmp_path / "prepared.pdb", prepared))
+
+
 def test_ligand_of_mmpbsa_is_written_or_asked_for(tmp_path):
     """Without a mask mdflow takes the second chain, here protein, as the ligand."""
     a = _protein()

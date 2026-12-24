@@ -38,7 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the states.
 - `mdflow-input` writes salt ions and water after the ligand; mdflow stopped after the minimisation otherwise.
 - Lists under `mdflow:` are added to the generated ones, and `mdflow-restraints` keeps restraints that are already there.
-- `mdflow-restraints` finds the right copy of a residue if several have the same names.
+- `mdflow-restraints` finds the right copy of a residue if several have the same names, and stops if the prepared PDB has
+  other names at the same places.
 - `select-pose` measures distance and angle for each equivalent atom of the ligand. It took the closest atom and reported a
   wrong angle when another one is in line.
 - `add-ligand-conect` matches molecules with S–H, P–H, Se–H and silicon, and molecules with many equal end atoms such as

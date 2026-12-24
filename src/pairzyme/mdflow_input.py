@@ -1512,10 +1512,32 @@ def _merge(a: dict, b: dict) -> dict:
 # --------------------------------------------------------------------------- restraints after prepare
 
 
-def _translation(orig: list[Atom], prep: list[Atom], tol: float) -> np.ndarray:
-    """The shift from complex_md.pdb to the prepared PDB that puts every solute atom on an atom of the same name.
+# Names that prepare changes on purpose. tleap: HIS = HIE, and addPdbAtomMap of the nucleic acid leaprc files;
+# mdflow: the Cys of a disulfide, and its names for salt ions
+_PREPARED_RESIDUE = {"CYS": "CYX", "HIS": "HIE", "NA": "Na+", "CL": "Cl-", "K": "K+"}
+_PREPARED_ATOM = {"O1P": "OP1", "O2P": "OP2", "O3P": "OP3", "OA": "OP1", "OB": "OP2", "C5M": "C7", "O1'": "O4'"}
 
-    One matched atom does not give it: another copy of the residue has the same names.
+
+def _name_after_prepare(old: str, name: str, prepared: Atom) -> bool:
+    """Whether ``prepared`` has the names that mdflow and tleap give atom ``name`` of a residue ``old``."""
+    new = prepared.resname
+    if (old, name) == (new, prepared.name):
+        return True
+    if gemmi.find_tabulated_residue(old).is_nucleic_acid():
+        name = name.replace("*", "'")
+        return new in (old, f"{old}5", f"{old}3") and prepared.name in (name, _PREPARED_ATOM.get(name))
+    if new != old and new != _PREPARED_RESIDUE.get(old) and not {old, new} <= WATER_NAMES:
+        return False
+    ion = old == name and old in _PREPARED_RESIDUE
+    return prepared.name == (new if ion else name)
+
+
+def _translation(orig: list[Atom], prep: list[Atom], resid: list[int], tol: float) -> np.ndarray:
+    """The shift from complex_md.pdb to the prepared PDB that puts every solute atom on the same atom.
+
+    One matched atom does not give it: another copy of the residue has the same names. Nor do the
+    coordinates alone show that the atoms still have their names, which the restraints select.
+    ``resid``: residue index of each atom of ``prep``.
     """
     from scipy.spatial import cKDTree
 
@@ -1529,19 +1551,28 @@ def _translation(orig: list[Atom], prep: list[Atom], tol: float) -> np.ndarray:
     if not anchors:
         raise ValueError("the prepared PDB has none of the atom names of complex_md.pdb; is it of this input?")
     k = min(anchors, key=lambda k: len(where[heavy[k].name]))
-    fits: list[np.ndarray] = []
+    fits: list[tuple[np.ndarray, np.ndarray]] = []
     most = 0
     for i in where[heavy[k].name]:
         shift = target[i] - xyz[k]
-        found = int((tree.query(xyz + shift)[0] <= tol).sum())
+        distance, partner = tree.query(xyz + shift)
+        found = int((distance <= tol).sum())
         most = max(most, found)
-        if found == len(heavy) and all(np.linalg.norm(shift - f) > tol for f in fits):
-            fits.append(shift)
+        if found == len(heavy) and all(np.linalg.norm(shift - f) > tol for f, _ in fits):
+            fits.append((shift, partner))
     if len(fits) != 1:
         raise ValueError(f"{len(fits)} translations put all {len(heavy)} heavy solute atoms of complex_md.pdb on atoms "
                          f"of the prepared PDB, need 1 (best: {most} atoms within {tol} A). Give the "
                          "a_top/complex.pdb that mdflow prepared from this complex_md.pdb, before any MD")
-    return fits[0]
+    shift, partner = fits[0]
+    residue: dict[str, int] = {}          # residue of complex_md.pdb -> its residue in the prepared PDB
+    wrong = [f"{_sel_text(a)}@{a.name} is {prep[j].resname} {resid[j]}@{prep[j].name}" for a, j in zip(heavy, partner)
+             if not _name_after_prepare(a.resname, a.name, prep[j]) or residue.setdefault(a.reskey, resid[j]) != resid[j]]
+    if wrong:
+        raise ValueError(f"names in the prepared PDB differ from complex_md.pdb at the same places, for {len(wrong)} "
+                         f"atoms: {'; '.join(wrong[:4])}{' ...' if len(wrong) > 4 else ''}. Give the "
+                         "a_top/complex.pdb that mdflow prepared from this complex_md.pdb")
+    return shift
 
 
 def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None = None,
@@ -1560,7 +1591,7 @@ def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None 
             idx += 1
             prev = key
         resid.append(idx)
-    shift = _translation(read_pdb(input_dir / "complex_md.pdb"), prep, tol)
+    shift = _translation(read_pdb(input_dir / "complex_md.pdb"), prep, resid, tol)
     coords = np.array([a.xyz for a in prep])
     out = []
     for r in req:
@@ -1569,7 +1600,7 @@ def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None 
             target = np.array(at["xyz"]) + shift
             d = np.linalg.norm(coords - target, axis=1)
             j = int(np.argmin(d))
-            if d[j] > tol or prep[j].name != at["name"]:
+            if d[j] > tol or not _name_after_prepare(at.get("resname", prep[j].resname), at["name"], prep[j]):
                 raise ValueError(f"{at['selector']}: no atom {at['name']} within {tol} A in the prepared PDB "
                                  f"(nearest {prep[j].name} at {d[j]:.3f} A)")
             iat.append(f"{resid[j]}@{prep[j].name}")

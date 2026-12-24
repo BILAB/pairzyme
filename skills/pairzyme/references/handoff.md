@@ -184,7 +184,8 @@ leaves both out: the restraints then end with the equilibration, and
 the reactive pose can be lost at the start of production. To shorten the first
 stage instead, set `md: {rest_pr: {total_steps: ...}}` under `mdflow:`.
 
-`mdflow-restraints` finds the atoms by their coordinates. It needs the
+`mdflow-restraints` finds the atoms by their coordinates and compares the
+residue and atom names of the whole solute. It needs the
 `complex.pdb` that mdflow prepared from this `complex_md.pdb`. Restraints that
 you gave under `mdflow:` or wrote into `system.yaml` stay.
 

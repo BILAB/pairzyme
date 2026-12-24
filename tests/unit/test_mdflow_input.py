@@ -317,6 +317,266 @@ def test_charge_calculation_that_does_not_converge_is_explained(tmp_path):
     spec = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "CC(=O)[O-]"}])
     with pytest.raises(ValueError, match="did not converge.*Give prep and frcmod"):
         build_mdflow_input(spec, tmp_path / "out", parameterize_components=True, amber_bin=tmp_path)
+
+
+# ---------------------------------------------------------------- hydrogens, charges and double bonds
+
+
+def _mol3d(smiles: str, seed: int = 11):
+    """RDKit conformer with every hydrogen: the reference for where hydrogens are."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(mol, randomSeed=seed)
+    AllChem.MMFFOptimizeMolecule(mol)
+    return mol
+
+
+def _residue_of(mol, order=None, *, hydrogens=True, resname="LIG", shift=(8.0, 12.0, 0.0)) -> list[Atom]:
+    """The atoms of ``mol`` as a residue; ``order`` of the heavy atoms gives their names (C1, C2, O1, ...)."""
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    rows = list(order or heavy) + ([a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 1] if hydrogens else [])
+    xyz, counts, out = mol.GetConformer().GetPositions() + np.array(shift), {}, []
+    for i in rows:
+        el = mol.GetAtomWithIdx(int(i)).GetSymbol()
+        counts[el] = counts.get(el, 0) + 1
+        out.append(Atom("HETATM", f"{el}{counts[el]}", resname, "X", 1, "", "", xyz[i], el))
+    return out
+
+
+def _hydrogens_at(atoms: list[Atom], radius: float = 1.25) -> dict[str, int]:
+    """Number of hydrogens at each heavy atom, by distance."""
+    heavy, hyd = [a for a in atoms if a.element != "H"], [a for a in atoms if a.element == "H"]
+    return {a.name: sum(np.linalg.norm(a.xyz - h.xyz) < radius for h in hyd) for a in heavy}
+
+
+def _component(tmp_path, residue, smiles, out="out", **entry) -> tuple[dict, list[Atom]]:
+    spec = _spec(tmp_path, _protein() + residue, [{"from": {"chain": "X"}, "smiles": smiles, **entry}])
+    m = build_mdflow_input(spec, tmp_path / out)
+    return m, [a for a in read_pdb(tmp_path / out / "complex_md.pdb") if a.chain == "X"]
+
+
+@pytest.mark.parametrize("smiles", [
+    "CCC(=O)O", "C[C@H](O)C(=O)O", "COP(=O)(O)[O-]", "NC(=N)c1ccccc1", "C/C(O)=C/C(C)=O", "O=C(O)CCC(=O)[O-]",
+    "OC1=CC(O)CC(=O)C1"])
+def test_hydrogens_stay_where_the_input_has_them(tmp_path, smiles):
+    """Equivalent heavy atoms in any order of the file: every hydrogen keeps its atom and its place."""
+    mol = _mol3d(smiles)
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    for k in range(4):
+        order = [int(i) for i in np.random.default_rng(k).permutation(heavy)]
+        given = _residue_of(mol, order)
+        m, written = _component(tmp_path, given, smiles, out=f"out{k}")
+        assert m["status"] == "ready_for_mdflow_prepare"
+        assert _hydrogens_at(written) == _hydrogens_at(given)
+        where = sorted(tuple(np.round(a.xyz, 2)) for a in given if a.element == "H")
+        assert np.allclose(where, sorted(tuple(np.round(a.xyz, 2)) for a in written if a.element == "H"), atol=0.011)
+
+
+def test_deprotonated_oxygen_does_not_depend_on_how_the_smiles_is_written(tmp_path):
+    mol = _mol3d("[O-]c1ccccc1O")
+    given = _residue_of(mol)
+    for k, smiles in enumerate(("[O-]c1ccccc1O", "Oc1ccccc1[O-]")):
+        _, written = _component(tmp_path, given, smiles, out=f"a{k}")
+        assert _hydrogens_at(written) == _hydrogens_at(given)
+        charged = [ln for ln in (tmp_path / f"a{k}/complex_md.pdb").read_text().splitlines() if ln[78:80] == "1-"]
+        assert [ln[12:16].strip() for ln in charged] == ["O1"]
+    with pytest.raises(ValueError, match="which of O1, O2 carry the hydrogens"):
+        _component(tmp_path, _residue_of(mol, hydrogens=False), "Oc1ccccc1[O-]", out="b")
+
+
+def test_bond_lengths_place_the_proton_of_a_pose_without_hydrogens(tmp_path):
+    mol = _mol3d("CCC(=O)O")                    # C2, O3 (=O), O4 (-OH)
+    for k, order in enumerate(([0, 1, 2, 3, 4], [4, 3, 2, 1, 0])):
+        given = _residue_of(mol, order, hydrogens=False)
+        _, written = _component(tmp_path, given, "OC(=O)CC", out=f"a{k}")
+        carbon = min((a for a in given if a.element == "C"),
+                     key=lambda c: sum(np.linalg.norm(c.xyz - o.xyz) for o in given if o.element == "O"))
+        far = max((o for o in given if o.element == "O"), key=lambda o: np.linalg.norm(o.xyz - carbon.xyz))
+        assert {n for n, h in _hydrogens_at(written).items() if h and n[0] == "O"} == {far.name}
+
+
+def _equal_lengths(atoms: list[Atom], centre: str, ends: tuple[str, ...], length: float) -> list[Atom]:
+    """The ends at one distance from their neighbour, as refinement leaves them."""
+    by_name = {a.name: a for a in atoms}
+    for name in ends:
+        d = by_name[name].xyz - by_name[centre].xyz
+        by_name[name].xyz = by_name[centre].xyz + d * length / np.linalg.norm(d)
+    return atoms
+
+
+def test_acid_with_equal_oxygens_stops_unless_deprotonated(tmp_path):
+    given = _equal_lengths(_residue_of(_mol3d("CCC(=O)O"), hydrogens=False), "C3", ("O1", "O2"), 1.25)
+    with pytest.raises(ValueError, match="which of O1, O2 carry the hydrogens.*Give this residue the hydrogens"):
+        _component(tmp_path, given, "CCC(=O)O", out="a")
+    m, written = _component(tmp_path, given, "CCC(=O)[O-]", out="b")
+    assert m["net_charge_ligands"] == -1 and _hydrogens_at(written) == {"C1": 3, "C2": 2, "C3": 0, "O1": 0, "O2": 0}
+
+
+@pytest.mark.parametrize("smiles", ["CO[P@](O)(=O)OCC", "CO[P@@](O)(=O)OCC", "C[P@](O)(=O)OC"])
+def test_stereo_of_the_smiles_places_the_proton_of_a_phosphate(tmp_path, smiles):
+    """Crystal structure: no hydrogens and equal P-O lengths. The oxygen with the proton follows from the label."""
+    mol = _mol3d(smiles)
+    p = next(a for a in mol.GetAtoms() if a.GetSymbol() == "P")
+    hydroxyl = next(n.GetIdx() for n in p.GetNeighbors() if any(q.GetAtomicNum() == 1 for q in n.GetNeighbors()
+                                                                ) and n.GetAtomicNum() == 8)
+    oxo = next(b.GetOtherAtomIdx(p.GetIdx()) for b in p.GetBonds() if b.GetBondTypeAsDouble() == 2)
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    swapped = [{hydroxyl: oxo, oxo: hydroxyl}.get(i, i) for i in heavy]
+    for k, order in enumerate((heavy, swapped)):
+        given = _residue_of(mol, order, hydrogens=False)
+        free = [given[order.index(n.GetIdx())].name for n in p.GetNeighbors()
+                if n.GetAtomicNum() == 8 and all(q.GetAtomicNum() in (1, 15) for q in n.GetNeighbors())]
+        m, written = _component(tmp_path, _equal_lengths(given, "P1", tuple(free), 1.5), smiles, out=f"a{k}")
+        assert m["status"] == "ready_for_mdflow_prepare" and m["components"][0]["stereo"]
+        assert {n for n, h in _hydrogens_at(written).items() if h and n[0] == "O"} == {
+            given[order.index(hydroxyl)].name}
+
+
+def test_wrong_enantiomer_is_not_read_as_another_place_of_the_hydrogens(tmp_path):
+    """The aldehyde and the alcohol of glyceraldehyde are equivalent by bonds alone, but not by their lengths."""
+    given = _residue_of(_mol3d("OC[C@H](O)C=O"), hydrogens=False)
+    assert _component(tmp_path, given, "OC[C@H](O)C=O", out="a")[0]["status"] == "ready_for_mdflow_prepare"
+    assert _component(tmp_path, given, "OC[C@@H](O)C=O", out="b")[0]["status"] == "stereo_mismatch"
+
+
+@pytest.mark.parametrize("smiles", ["CC(C)=CCOP(=O)([O-])OP(=O)([O-])[O-]", "OP(=O)([O-])OP(=O)([O-])[O-]"])
+def test_diphosphate_with_phosphorus_atoms_close_together(tmp_path, smiles):
+    """In the dictionary geometry of ADP, NAD and CoA the P atoms are 2.58 A apart, and not bonded."""
+    from rdkit.Chem import rdMolTransforms
+
+    mol = _mol3d(smiles)
+    bridge = mol.GetSubstructMatch(Chem.MolFromSmarts("POP"))
+    conf = mol.GetConformer()
+    for i in (0, 2):
+        rdMolTransforms.SetBondLength(conf, bridge[1], bridge[i], 1.61)
+    rdMolTransforms.SetAngleDeg(conf, *bridge, 106.5)
+    x = conf.GetPositions()
+    assert np.linalg.norm(x[bridge[0]] - x[bridge[2]]) == pytest.approx(2.58, abs=0.01)
+    m, written = _component(tmp_path, _residue_of(mol), smiles)
+    assert m["net_charge_ligands"] == Chem.GetFormalCharge(mol)
+    assert _hydrogens_at(written) == _hydrogens_at(_residue_of(mol))
+
+
+@pytest.mark.parametrize("smiles, with_h", [("[H]/N=C(/N)c1ccccc1", True), ("[H]/N=C(\\N)c1ccccc1", True),
+                                            ("[H]/N=C(/C)c1ccccc1", False), ("[H]/N=C(\\C)c1ccccc1", False)])
+def test_hydrogen_written_in_the_smiles_of_an_imine(tmp_path, smiles, with_h):
+    """The SMILES says on which side of C=N the hydrogen is; RDKit's conformer has it there."""
+    mol = _mol3d(smiles)
+    nitrogen = mol.GetSubstructMatch(Chem.MolFromSmarts("[NX2]=C"))[0]
+    hydrogen, = [n.GetIdx() for n in mol.GetAtomWithIdx(nitrogen).GetNeighbors() if n.GetAtomicNum() == 1]
+    want = mol.GetConformer().GetPositions()[hydrogen] + [8.0, 12.0, 0.0]
+    m, written = _component(tmp_path, _residue_of(mol, hydrogens=with_h), smiles, out="a")
+    assert m["status"] == "ready_for_mdflow_prepare" and len(written) == mol.GetNumAtoms()
+    assert min(np.linalg.norm(a.xyz - want) for a in written if a.element == "H") < 0.3     # 1.7 A on the other side
+    if with_h:                                      # the input shows the other isomer
+        other = _component(tmp_path, _residue_of(mol), smiles.replace("[H]/", "[H]\\"), out="b")[0]
+        assert other["status"] == "stereo_mismatch"
+
+
+def test_smarts_on_oxygens_that_the_structure_does_not_tell_apart(tmp_path):
+    """[O-] of an acetate with equal bonds is either oxygen; a restraint must name the one it means."""
+    given = _equal_lengths(_residue_of(_mol3d("CC(=O)[O-]")), "C2", ("O1", "O2"), 1.25)
+    comps = [{"from": {"chain": "X"}, "smiles": "CC(=O)[O-]"}]
+
+    def request(atom, out):
+        build_mdflow_input(_spec(tmp_path, _protein() + given, comps, restraints=[
+            {"atoms": ["A:12@O", atom], "r2": 2.5, "r3": 3.0, "r4": 5.0, "k": 10.0}]), tmp_path / out)
+        return json.loads((tmp_path / out / "restraints.request.json").read_text())[0]["atoms"][1]
+    with pytest.raises(ValueError, match="does not tell O1, O2 apart"):
+        request("X:1@smarts:[O-]", "a")
+    assert request("X:1@O2", "b")["name"] == "O2"
+    assert request("X:1@smarts:[CX3]", "c")["name"] == "C2"
+
+
+def test_restraint_names_a_hydrogen_of_the_input(tmp_path):
+    """The hydrogens get new names in the output; a selector means the name in the complex."""
+    mol = _mol3d("CCC(=O)O")
+    given = _residue_of(mol, [4, 2, 1, 0, 3])
+    for k, a in enumerate(reversed([a for a in given if a.element == "H"]), start=1):
+        a.name = f"H{k}"
+    hydroxyl = next(a for a in given if a.element == "H" and any(
+        np.linalg.norm(a.xyz - o.xyz) < 1.25 for o in given if o.element == "O"))
+    spec = _spec(tmp_path, _protein() + given, [{"from": {"chain": "X"}, "smiles": "CCC(=O)O"}], restraints=[
+        {"atoms": ["A:12@O", f"X:1@{hydroxyl.name}"], "r2": 1.5, "r3": 2.0, "r4": 4.0, "k": 10.0}])
+    build_mdflow_input(spec, tmp_path / "out")
+    atom = json.loads((tmp_path / "out/restraints.request.json").read_text())[0]["atoms"][1]
+    assert np.allclose(atom["xyz"], hydroxyl.xyz, atol=2e-3)
+    named, = [a for a in read_pdb(tmp_path / "out/complex_md.pdb") if a.chain == "X" and a.name == atom["name"]]
+    assert np.allclose(named.xyz, hydroxyl.xyz, atol=2e-3)
+    build_mdflow_input(_spec(tmp_path, _protein() + given, [{"from": {"chain": "X"}, "smiles": "CCC(=O)[O-]"}]),
+                       tmp_path / "ion")
+    spec = _spec(tmp_path, _protein() + given, [{"from": {"chain": "X"}, "smiles": "CCC(=O)[O-]"}], restraints=[
+        {"atoms": ["A:12@O", f"X:1@{hydroxyl.name}"], "r2": 1.5, "r3": 2.0, "r4": 4.0, "k": 10.0}])
+    with pytest.raises(ValueError, match="this hydrogen is not written"):
+        build_mdflow_input(spec, tmp_path / "gone")
+
+
+# ---------------------------------------------------------------- supplied parameter files
+
+
+PREP = """    0    0    2
+
+This is a remark line
+molecule.res
+{res}   INT  0
+CORRECT     OMIT DU   BEG
+  0.0000
+   1  DUMM  DU    M    0  -1  -2     0.000      .0        .0      .00000
+   2  DUMM  DU    M    1   0  -1     1.449      .0        .0      .00000
+   3  DUMM  DU    M    2   1   0     1.523   111.21       .0      .00000
+{rows}
+
+LOOP
+
+IMPROPER
+
+DONE
+STOP
+"""
+
+
+def _prep_text(res, rows):
+    """rows: (name, type, name of the atom it is bonded to)."""
+    index = {name: k for k, (name, _, _) in enumerate(rows, start=4)}
+    return PREP.format(res=res, rows="\n".join(
+        f"{index[n]:4d}  {n:<4s}  {t:<2s}    E {index.get(p, 3):4d}{2:4d}{1:4d}     1.500   109.500   180.000  0.000000"
+        for n, t, p in rows))
+
+
+ETHANOL = [("C2", "c3", None), ("H4", "hc", "C2"), ("H2", "hc", "C2"), ("H6", "hc", "C2"), ("C1", "c3", "C2"),
+           ("H1", "h1", "C1"), ("H3", "h1", "C1"), ("O1", "oh", "C1"), ("H5", "ho", "O1")]
+
+
+@pytest.mark.parametrize("with_h", [True, False])
+def test_supplied_prep_keeps_its_hydrogen_names(tmp_path, with_h):
+    """tleap pairs atoms by name: a hydrogen of the structure must have the name it has in the prep file."""
+    (tmp_path / "LIG.prep").write_text(_prep_text("LIG", ETHANOL))
+    (tmp_path / "frcmod.LIG").write_text("remark\n")
+    given = _residue_of(_mol3d("CCO"), [1, 0, 2], hydrogens=with_h)          # C1 is the carbon next to O
+    m, written = _component(tmp_path, given, "OCC", prep="LIG.prep", frcmod="frcmod.LIG")
+    at = {a.name: a.xyz for a in written}
+    bonded = {n: p for n, _, p in ETHANOL if p}
+    assert set(at) == {n for n, _, _ in ETHANOL}
+    assert all(np.linalg.norm(at[n] - at[p]) < 1.6 for n, p in bonded.items())
+
+
+def test_supplied_prep_of_another_state_stops(tmp_path):
+    (tmp_path / "frcmod.LIG").write_text("remark\n")
+    (tmp_path / "LIG.prep").write_text(_prep_text("LIG", ETHANOL))
+    given = _residue_of(_mol3d("CC[O-]"), [1, 0, 2])
+    with pytest.raises(ValueError, match="number of hydrogens on O1"):
+        _component(tmp_path, given, "CC[O-]", prep="LIG.prep", frcmod="frcmod.LIG", out="a")
+    (tmp_path / "LIG.prep").write_text(_prep_text("LIG", [tuple("O9" if x == "O1" else x for x in r) for r in ETHANOL]))
+    with pytest.raises(ValueError, match="only in the prep file \\['O9'\\]"):
+        _component(tmp_path, _residue_of(_mol3d("CCO"), [1, 0, 2]), "CCO", prep="LIG.prep", frcmod="frcmod.LIG", out="b")
+
+
+def test_parameter_file_whose_hydrogen_names_are_not_read_builds_them_itself(tmp_path):
+    (tmp_path / "LIG.lib").write_text('!!index array str\n "LIG"\n')
+    (tmp_path / "frcmod.LIG").write_text("remark\n")
+    m, written = _component(tmp_path, _residue_of(_mol3d("CCO")), "CCO", prep="LIG.lib", frcmod="frcmod.LIG")
+    assert [a.name for a in written] == ["C1", "C2", "O1"] and "tleap builds them" in m["components"][0]["hydrogens"]
+
+
 # ---------------------------------------------------------------- ions
 
 

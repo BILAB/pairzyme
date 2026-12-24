@@ -14,6 +14,8 @@ coordinating waters) copied from a cited structure. It writes:
 
 Every residue of the complex must be a component or listed under ``omit``;
 disulfides are carried over as SSBOND records.
+Hydrogens of the input decide which of two equivalent atoms of a component has
+the proton; what the input leaves open stops the run.
 
 mdflow numbers residues of its tleap topology sequentially and places ions
 before solvent, so a water's residue number is known only after ``mdflow run
@@ -161,95 +163,288 @@ def _resolve_smarts_selector(sel: str, comp_mols: dict) -> str:
     patt = Chem.MolFromSmarts(smarts)
     if patt is None:
         raise ValueError(f"restraint selector {sel!r}: invalid SMARTS")
-    molh, c_atoms = comp_mols[key]
+    molh, c_atoms, same = comp_mols[key]
     firsts = sorted({m[0] for m in molh.GetSubstructMatches(patt, uniquify=False)})
     if len(firsts) != 1:
         raise ValueError(f"restraint selector {sel!r}: the SMARTS's first atom matches "
                          f"{len(firsts)} atoms (need 1)")
+    if firsts[0] >= len(c_atoms):
+        raise ValueError(f"restraint selector {sel!r}: the hydrogens of this component are not written, because "
+                         "their names in the supplied prep file are not known")
+    # the same atom in the other ways to read the molecule, and the ends of the same neighbour that differ only in
+    # the formal charge or bond order, such as the oxygens of a carboxylate
+    equal = {way.get(firsts[0], firsts[0]) for way in same}
+    for i in list(equal):
+        atom = molh.GetAtomWithIdx(i)
+        if atom.GetDegree() - atom.GetTotalNumHs(includeNeighbors=True) != 1:
+            continue
+        centre = next(n for n in atom.GetNeighbors() if n.GetAtomicNum() > 1)
+        length = {n.GetIdx(): float(np.linalg.norm(c_atoms[n.GetIdx()].xyz - c_atoms[centre.GetIdx()].xyz))
+                  for n in centre.GetNeighbors() if n.GetAtomicNum() == atom.GetAtomicNum()
+                  and n.GetDegree() == atom.GetDegree() and n.GetTotalNumHs(True) == atom.GetTotalNumHs(True)}
+        equal |= {k for k, d in length.items() if abs(d - length[i]) < _LENGTH_DECIDES_A}
+    if len(equal) > 1:
+        raise ValueError(f"restraint selector {sel!r}: the structure does not tell "
+                         f"{', '.join(sorted(c_atoms[i].name for i in equal))} apart; select the atom by its name")
     return f"{key}@{c_atoms[firsts[0]].name}"
 
 
-def _build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, resseq: int):
-    from rdkit import Chem
-    from rdkit.Chem import AllChem
+# Bond lengths decide between two places of a proton (C=O or C-OH) from the first difference on: conformers
+# show 0.10-0.13 A for acids, while refinement leaves up to 0.1 A between equal oxygens. From the second one
+# on they show another molecule (aldehyde or alcohol, 0.2 A), whatever the stereochemistry of the SMILES.
+_LENGTH_DECIDES_A = 0.09
+_OTHER_MOLECULE_A = 0.15
+_MAX_ASSIGNMENTS = 100000
 
+
+def _attached(heavy: list[Atom], hyd: list[Atom], what: str) -> list[list[Atom]]:
+    """The hydrogens on each heavy atom, by distance."""
+    out: list[list[Atom]] = [[] for _ in heavy]
+    for h in hyd:
+        d = [float(np.linalg.norm(a.xyz - h.xyz)) for a in heavy]
+        k = int(np.argmin(d))
+        if d[k] > gemmi.Element(heavy[k].element).covalent_r + gemmi.Element("H").covalent_r + 0.4:
+            raise ValueError(f"{what}: hydrogen {h.name} is {d[k]:.2f} A from the closest heavy atom")
+        out[k].append(h)
+    return out
+
+
+def _assignments(ref, match: list[int], xyz: np.ndarray) -> list[list[int]]:
+    """Every way to put the SMILES atoms on the structure atoms with the same bonds, apart from orders.
+
+    ``match`` is one of them. End atoms of one element on one atom that carry the same number of
+    hydrogens, such as the three oxygens of a phosphate dianion, are one case: the shorter bond gets
+    the higher order.
+    """
+    from rdkit import Chem
+
+    from .pose_select import _plain_template
+
+    plain = _plain_template(ref)
+    for atom in plain.GetAtoms():
+        atom.SetIsotope(atom.GetDegree() + 1)       # only atoms with as many neighbours match
+    alike: list[tuple[int, list[int]]] = []         # neighbour, its end atoms
+    for centre in ref.GetAtoms():
+        if centre.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED:
+            continue
+        ends: dict = {}
+        for n in centre.GetNeighbors():
+            if n.GetDegree() == 1 and centre.GetDegree() > 1:
+                ends.setdefault(n.GetAtomicNum(), {}).setdefault(n.GetTotalNumHs(), []).append(n.GetIdx())
+        for by_h in ends.values():
+            most = max(by_h.values(), key=len)
+            if len(most) > 1:
+                alike.append((centre.GetIdx(), most))
+    left_out = {i for _, most in alike for i in most}
+    inner = [i for i in range(ref.GetNumAtoms()) if i not in left_out]
+    query = Chem.RWMol(plain)
+    for i in sorted(left_out, reverse=True):
+        query.RemoveAtom(i)
+    query = query.GetMol()
+    query.UpdatePropertyCache(strict=False)
+    Chem.FastFindRings(query)
+    found = plain.GetSubstructMatches(query, uniquify=False, maxMatches=_MAX_ASSIGNMENTS)
+    if len(found) == _MAX_ASSIGNMENTS:
+        raise ValueError(f"the SMILES fits the structure in {_MAX_ASSIGNMENTS} ways or more")
+    out = []
+    for m in found:
+        place = dict(zip(inner, m))
+        for centre, most in alike:
+            at = place[centre]
+            free = [n.GetIdx() for n in plain.GetAtomWithIdx(at).GetNeighbors()
+                    if n.GetIdx() not in place.values() and n.GetDegree() == 1
+                    and n.GetAtomicNum() == ref.GetAtomWithIdx(most[0]).GetAtomicNum()]
+            if len(free) != len(most):
+                break
+            free.sort(key=lambda i: float(np.linalg.norm(xyz[match[i]] - xyz[match[at]])))
+            most = sorted(most, key=lambda i: -ref.GetBondBetweenAtoms(centre, i).GetBondTypeAsDouble())
+            place.update(zip(most, free))
+        else:
+            out.append([match[place[i]] for i in range(ref.GetNumAtoms())])
+    return out
+
+
+def _with_positions(ref, xyz: np.ndarray):
+    """Copy of ``ref`` at ``xyz``, with the stereochemistry of these positions."""
+    from rdkit import Chem
+
+    mol = Chem.Mol(ref)
+    Chem.RemoveStereochemistry(mol)
+    mol.RemoveAllConformers()
+    conf = Chem.Conformer(mol.GetNumAtoms())
+    for i, p in enumerate(xyz):
+        conf.SetAtomPosition(i, [float(x) for x in p])
+    mol.AddConformer(conf)
+    Chem.AssignStereochemistryFrom3D(mol)
+    return mol
+
+
+def _place_smiles(ref, heavy: list[Atom], shown: list[int] | None, what: str) -> tuple[list[int], list[list[int]]]:
+    """Which structure atom is which SMILES atom, and the other ways that describe the same molecule.
+
+    Atoms that the bonds alone do not tell apart (the two oxygens of an acid) are told apart by their
+    hydrogens (``shown``: number per heavy atom), then by the stereochemistry of the SMILES (which oxygen of
+    a phosphate has the proton), then by the bond lengths. If the hydrogens could still go to different atoms,
+    nothing in the input decides.
+    """
+    from rdkit import Chem
+
+    from .pose_select import BondAssignError, match_smiles
+
+    xyz = np.array([a.xyz for a in heavy])
+    try:
+        _, match = match_smiles([a.element for a in heavy], xyz, ref)
+    except BondAssignError as exc:
+        raise ValueError(f"{what}: structure does not match the SMILES graph ({exc})") from exc
+    want = [a.GetTotalNumHs() for a in ref.GetAtoms()]
+    bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), b.GetBondTypeAsDouble()) for b in ref.GetBonds()]
+    try:
+        ways = _assignments(ref, match, xyz)
+    except ValueError as exc:
+        raise ValueError(f"{what}: {exc}") from exc
+
+    def hydrogens(way):
+        """Number of hydrogens per structure atom."""
+        return tuple(n for _, n in sorted(zip(way, want)))
+
+    def misplaced(way):
+        return sum(n != m for n, m in zip(hydrogens(way), shown)) if shown else 0
+
+    def length(way):
+        """Small if the bonds of higher order are the short ones."""
+        return sum(order * float(np.linalg.norm(xyz[way[i]] - xyz[way[j]])) for i, j, order in bonds)
+
+    def wrong_stereo(way):
+        mol = _with_positions(ref, xyz[way])
+        return (sum(a.GetChiralTag() not in (Chem.ChiralType.CHI_UNSPECIFIED, b.GetChiralTag())
+                    for a, b in zip(ref.GetAtoms(), mol.GetAtoms()))
+                + sum(a.GetStereo() not in (Chem.BondStereo.STEREONONE, Chem.BondStereo.STEREOANY, b.GetStereo())
+                      for a, b in zip(ref.GetBonds(), mol.GetBonds())))
+
+    fewest = min(map(misplaced, ways))
+    ways = sorted((w for w in ways if misplaced(w) == fewest), key=length)
+    limit = length(ways[0]) + _OTHER_MOLECULE_A
+    possible: dict[tuple, list] = {hydrogens(w): [] for w in ways if length(w) <= limit}
+    for w in ways:                    # the same hydrogens: the same molecule, whatever the formal charges
+        if hydrogens(w) in possible:
+            possible[hydrogens(w)].append(w)
+    best: dict[tuple, tuple] = {}     # per place of the hydrogens: stereo errors, and the way that has them
+    for key, same in possible.items():
+        for w in same:
+            n = wrong_stereo(w)
+            if key not in best or n < best[key][0]:
+                best[key] = (n, w)
+            if n == 0:
+                break
+    fewest = min(n for n, _ in best.values())
+    left = [key for key, (n, _) in best.items() if n == fewest]
+    shortest = min(length(possible[key][0]) for key in left)
+    left = [key for key in left if length(possible[key][0]) <= shortest + _LENGTH_DECIDES_A]
+    if len(left) > 1:
+        differ = [heavy[i].name for i in range(len(heavy)) if len({key[i] for key in left}) > 1]
+        raise ValueError(f"{what}: the structure does not show which of {', '.join(differ)} carry the hydrogens "
+                         "of the SMILES (no hydrogens that tell, and similar bond lengths). Give this residue the "
+                         "hydrogens of the intended state in the complex")
+    chosen = best[left[0]][1]
+    return chosen, [w for w in possible[left[0]] if abs(length(w) - length(chosen)) <= _LENGTH_DECIDES_A]
+
+
+def _build_component(atoms: list[Atom], smiles: str, resname: str, chain: str, resseq: int,
+                     prep_h: dict[str, list[str]] | None = None):
+    """Atoms, bonds, charge, stereo check, molecule and equal ways to read it (see `_place_smiles`).
+
+    ``prep_h``: hydrogens per heavy atom of a supplied prep file, used if the structure has none.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import rdCIPLabeler, rdMolTransforms
+
+    what = f"component {resname}"
     heavy = [a for a in atoms if not a.is_h]
     if not heavy:
-        raise ValueError(f"component {resname}: no heavy atoms selected")
+        raise ValueError(f"{what}: no heavy atoms selected")
     names = [a.name for a in heavy]
     if len(set(names)) != len(names):
-        raise ValueError(f"component {resname}: duplicate heavy-atom names {names}")
+        raise ValueError(f"{what}: duplicate heavy-atom names {names}")
     tmpl = Chem.MolFromSmiles(smiles)
     if tmpl is None:
-        raise ValueError(f"component {resname}: invalid SMILES {smiles!r}")
-    tmpl_heavy = Chem.RemoveHs(tmpl)
-    if tmpl_heavy.GetNumAtoms() != len(heavy):
-        raise ValueError(f"component {resname}: {len(heavy)} heavy atoms in the structure, "
-                         f"{tmpl_heavy.GetNumAtoms()} in the SMILES")
+        raise ValueError(f"{what}: invalid SMILES {smiles!r}")
+    # MolFromSmiles keeps a hydrogen that defines the geometry of a double bond ([H]/N=C)
+    params = Chem.RemoveHsParameters()
+    params.removeDefiningBondStereo = params.removeIsotopes = True
+    ref = Chem.RemoveHs(tmpl, params)
+    if ref.GetNumAtoms() != len(heavy):
+        raise ValueError(f"{what}: {len(heavy)} heavy atoms in the structure, "
+                         f"{ref.GetNumAtoms()} in the SMILES")
+    given = _attached(heavy, [a for a in atoms if a.is_h], what)
+    shown = [len(h) for h in given]
+    if not any(shown):
+        shown = [len(prep_h.get(n, [])) for n in names] if prep_h else None
     if len(heavy) == 1:
-        element = tmpl_heavy.GetAtomWithIdx(0).GetSymbol()
+        element = ref.GetAtomWithIdx(0).GetSymbol()
         if heavy[0].element.upper() != element.upper():
-            raise ValueError(f"component {resname}: structure has {heavy[0].element}, SMILES has {element}")
-        mol = Chem.Mol(tmpl_heavy)
-        conf = Chem.Conformer(1)
-        conf.SetAtomPosition(0, tuple(heavy[0].xyz))
-        mol.AddConformer(conf)
+            raise ValueError(f"{what}: structure has {heavy[0].element}, SMILES has {element}")
+        match, same = [0], [[0]]
     else:
-        block = "".join(pdb_line(i + 1, replace(a, record="HETATM", resname="LIG", chain="X",
-                                                resseq=1, icode=""))
-                        for i, a in enumerate(heavy)) + "END\n"
-        mol = Chem.MolFromPDBBlock(block, removeHs=False, sanitize=False, proximityBonding=True)
-        if mol is None:
-            raise ValueError(f"component {resname}: RDKit could not read the residue")
-        try:
-            mol = AllChem.AssignBondOrdersFromTemplate(tmpl_heavy, mol)
-        except ValueError as exc:
-            raise ValueError(f"component {resname}: structure does not match the SMILES graph ({exc})") from exc
-    Chem.SanitizeMol(mol)  # bond orders, formal charges and H counts come from the template
-    match = mol.GetSubstructMatch(tmpl_heavy)
-    molh = Chem.AddHs(mol, addCoords=True)
-    want_h = sum(a.GetTotalNumHs() for a in tmpl_heavy.GetAtoms())
-    got_h = molh.GetNumAtoms() - mol.GetNumAtoms()
-    if want_h != got_h:
-        raise ValueError(f"component {resname}: {got_h} H added, the SMILES has {want_h}")
+        match, same = _place_smiles(ref, heavy, shown, what)
+    # the molecule of the SMILES, with its atoms in the order and at the positions of the structure
+    mol = Chem.RenumberAtoms(ref, [int(i) for i in np.argsort(match)])
+    molh = Chem.AddHs(_with_positions(mol, np.array([a.xyz for a in heavy])), addCoords=True)
+    conf = molh.GetConformer()
+    source: dict[int, Atom] = {}                    # hydrogen of the molecule -> hydrogen of the input
+    for k, hs in enumerate(given):
+        added = [n.GetIdx() for n in molh.GetAtomWithIdx(k).GetNeighbors() if n.GetIdx() >= len(heavy)]
+        if len(hs) == len(added):
+            for i, h in zip(added, hs):
+                conf.SetAtomPosition(i, [float(x) for x in h.xyz])
+                source[i] = h
+    # full SMILES graph, whose heavy atoms are those of ref in the same order
+    full = Chem.AddHs(tmpl)
+    rows = [a.GetIdx() for a in full.GetAtoms() if a.GetAtomicNum() != 1]
+    where = {row: match[i] for i, row in enumerate(rows)}
+
+    def atom_at(i):
+        """Atom of molh for an atom of ``full``: a heavy atom, or the only hydrogen of one."""
+        if i in where:
+            return where[i]
+        parent = where[full.GetAtomWithIdx(i).GetNeighbors()[0].GetIdx()]
+        return next(n.GetIdx() for n in molh.GetAtomWithIdx(parent).GetNeighbors() if n.GetIdx() >= len(heavy))
+    for bond in full.GetBonds():
+        if bond.GetStereo() in (Chem.BondStereo.STEREONONE, Chem.BondStereo.STEREOANY):
+            continue
+        ends = list(zip(bond.GetStereoAtoms(), (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())))
+        for (i, a), (j, b) in (ends, ends[::-1]):
+            # the hydrogen of C=N-H, which the heavy atoms do not place
+            if i not in where and full.GetAtomWithIdx(a).GetDegree() == 2 and atom_at(i) not in source:
+                cis = bond.GetStereo() in (Chem.BondStereo.STEREOZ, Chem.BondStereo.STEREOCIS)
+                rdMolTransforms.SetDihedralDeg(conf, *map(atom_at, (j, b, a, i)), 0.0 if cis else 180.0)
     # stereo: CIP labels (new labeler) from 3D vs SMILES
-    from rdkit.Chem import rdCIPLabeler
     Chem.AssignStereochemistryFrom3D(molh)
     rdCIPLabeler.AssignCIPLabels(molh)
-    rdCIPLabeler.AssignCIPLabels(tmpl_heavy)
+    rdCIPLabeler.AssignCIPLabels(full)
+
+    def label(obj):
+        return obj.GetProp("_CIPCode") if obj.HasProp("_CIPCode") else None
     stereo = []
-    for t_idx, m_idx in enumerate(match):
-        t_atom = tmpl_heavy.GetAtomWithIdx(t_idx)
-        want = t_atom.GetProp("_CIPCode") if t_atom.HasProp("_CIPCode") else None
-        if want is None:
+    for row, k in where.items():
+        want, got = label(full.GetAtomWithIdx(row)), label(molh.GetAtomWithIdx(k))
+        if want is not None:
+            stereo.append({"atom": names[k], "smiles": want, "structure": got, "ok": want == got})
+    for bond in full.GetBonds():
+        if label(bond) is None:
             continue
-        m_atom = molh.GetAtomWithIdx(m_idx)
-        got = m_atom.GetProp("_CIPCode") if m_atom.HasProp("_CIPCode") else None
-        stereo.append({"atom": names[m_idx], "smiles": want, "structure": got, "ok": want == got})
-    for bond in tmpl_heavy.GetBonds():
-        if not bond.HasProp("_CIPCode"):
-            continue
-        i, j = match[bond.GetBeginAtomIdx()], match[bond.GetEndAtomIdx()]
-        mb = molh.GetBondBetweenAtoms(i, j)
-        got = mb.GetProp("_CIPCode") if mb.HasProp("_CIPCode") else None
-        want = bond.GetProp("_CIPCode")
+        i, j = where[bond.GetBeginAtomIdx()], where[bond.GetEndAtomIdx()]
+        want, got = label(bond), label(molh.GetBondBetweenAtoms(i, j))
         stereo.append({"atom": f"{names[i]}={names[j]}", "smiles": want, "structure": got, "ok": want == got})
     # names: heavy keep the input names, H become H1..Hn
     out: list[Atom] = []
-    conf = molh.GetConformer()
-    n_h = 0
     for atom in molh.GetAtoms():
         i = atom.GetIdx()
-        if i < len(heavy):
-            nm, el = names[i], heavy[i].element
-        else:
-            n_h += 1
-            nm, el = f"H{n_h}", "H"
+        nm, el = (names[i], heavy[i].element) if i < len(heavy) else (f"H{i - len(heavy) + 1}", "H")
         p = conf.GetAtomPosition(i)
         out.append(Atom("HETATM", nm, resname, chain, resseq, "", "", np.array([p.x, p.y, p.z]), el,
                         charge=atom.GetFormalCharge()))
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in molh.GetBonds()]
-    return out, bonds, Chem.GetFormalCharge(molh), stereo, molh
+    return out, bonds, Chem.GetFormalCharge(molh), stereo, molh, [dict(zip(match, w)) for w in same], source
 
 
 def write_component_pdb(path: Path, atoms: list[Atom], bonds) -> None:
@@ -485,6 +680,45 @@ def _fix_prepi_charge(prep: Path, charge: int) -> float:
         lines[i] = line[:pos] + f"{q + residual:.6f}".rjust(len(old)) + "\n"
         prep.write_text("".join(lines))
     return residual
+
+
+def _prep_hydrogens(prep: Path, resname: str, heavy: set[str]) -> dict[str, list[str]] | None:
+    """Hydrogens on each heavy atom of residue ``resname`` in a prep file; None if the file is of another
+    format (mol2, lib) or has no such residue."""
+    rows: dict[int, list[str]] = {}
+    inside = False
+    for line in prep.read_text(errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in ("INT", "XYZ"):
+            if rows:
+                break
+            inside = parts[:2] == [resname, "INT"]
+        elif inside and len(parts) >= 11 and parts[0].isdigit() and parts[4].lstrip("-").isdigit():
+            rows[int(parts[0])] = parts
+    atoms = {n: r for n, r in rows.items() if r[1] != "DUMM"}
+    if not atoms:
+        return None
+    hydrogens = {n for n, r in atoms.items() if r[1] not in heavy and r[2][0] in "hH"}
+    names = {r[1] for n, r in atoms.items() if n not in hydrogens}
+    if names != heavy:
+        raise ValueError(f"{prep.name}: the heavy atoms of residue {resname} differ from those of the structure: "
+                         f"only in the prep file {sorted(names - heavy)}, only in the structure {sorted(heavy - names)}")
+    out: dict[str, list[str]] = {name: [] for name in names}
+    for n in sorted(hydrogens):
+        parent = atoms.get(int(atoms[n][4]), [None, None])[1]
+        if parent not in out:
+            return None
+        out[parent].append(atoms[n][1])
+    return out
+
+
+def _hydrogens_by_parent(atoms: list[Atom], bonds) -> dict[str, list[Atom]]:
+    out: dict[str, list[Atom]] = {a.name: [] for a in atoms if not a.is_h}
+    for i, j in bonds:
+        for a, b in ((atoms[i], atoms[j]), (atoms[j], atoms[i])):
+            if b.is_h:
+                out[a.name].append(b)
+    return out
 
 
 # --------------------------------------------------------------------------- inventory
@@ -777,7 +1011,15 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         chain = str(entry.get("chain") or res_atoms[0].chain)
         resseq = int(entry.get("resseq", res_atoms[0].resseq))
         icode = "" if "resseq" in entry else res_atoms[0].icode
-        c_atoms, bonds, charge, stereo, molh = _build_component(res_atoms, entry["smiles"], resname, chain, resseq)
+        same = by_resname.get(resname)
+        supplied_files = bool(entry.get("prep") and entry.get("frcmod"))
+        prep_h = same["prep_h"] if same else None
+        prep_only = same is not None and same["prep_only"]         # hydrogens under names that are not known
+        if same is None and supplied_files and not parameterize_components and (base / entry["prep"]).is_file():
+            prep_h = _prep_hydrogens(base / entry["prep"], resname, {a.name for a in res_atoms if not a.is_h})
+            prep_only = prep_h is None
+        c_atoms, bonds, charge, stereo, molh, equal, from_input = _build_component(
+            res_atoms, entry["smiles"], resname, chain, resseq, prep_h)
         for a in c_atoms:
             a.icode = icode
         place = f"{chain}:{resseq}{icode}"
@@ -786,16 +1028,38 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             raise ValueError(f"component selection {sel} repeats a residue that is already in use")
         used |= source
         if water:
-            c_atoms, bonds = [a for a in c_atoms if not a.is_h], []
             aliases[f"{place}@{c_atoms[0].name}"] = f"{place}@O"
             c_atoms[0].name = "O"
+        # one residue name has one set of atom names: those of the prep file, or of the first copy
+        by_parent = _hydrogens_by_parent(c_atoms, bonds)
+        names = prep_h if prep_h is not None else same["h_names"] if same else None
+        if names is not None:
+            other = sorted(n for n, hs in by_parent.items() if len(hs) != len(names.get(n, [])))
+            if other and prep_h is not None:
+                raise ValueError(f"component {resname} {place}: the SMILES and the structure put another number of "
+                                 f"hydrogens on {', '.join(other)} than the prep file. Both must describe one state, "
+                                 "with the same atom names")
+            if not other:
+                for n, hs in by_parent.items():
+                    for h, new in zip(hs, names[n]):
+                        h.name = new
+        h_names = {n: [h.name for h in hs] for n, hs in by_parent.items()}
+        if prep_only or water:
+            c_atoms = [a for a in c_atoms if not a.is_h]
+            bonds = [(i, j) for i, j in bonds if max(i, j) < len(c_atoms)]
+            from_input = {}
+        # restraints use the hydrogen names of the input
+        for h in res_atoms:
+            if h.is_h:
+                aliases[f"{place}@{h.name}"] = f"{place}@{h.name} (this hydrogen is not written)"
+        for i, h in from_input.items():
+            aliases[f"{place}@{h.name}"] = f"{place}@{c_atoms[i].name}"
         if place in comp_mols:
             raise ValueError(f"two components are written as {place}; give one another chain or resseq")
-        comp_mols[place] = (molh, c_atoms)
+        comp_mols[place] = (molh, c_atoms, equal)
         if "charge" in entry and int(entry["charge"]) != charge:
             raise ValueError(f"component {resname}: SMILES charge {charge}, spec charge {entry['charge']}")
         # one residue name is one residue template in tleap: copies must be the same molecule
-        same = by_resname.get(resname)
         signature = (charge, sorted((a.name, a.element.upper()) for a in c_atoms),
                      sorted(tuple(sorted((c_atoms[i].name, c_atoms[j].name))) for i, j in bonds))
         if same is not None and same["signature"] != signature:
@@ -805,11 +1069,12 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         comp_pdb = out_dir / "components" / f"{stem}.pdb"
         write_component_pdb(comp_pdb, [replace(a, icode="") for a in c_atoms], bonds)
         rec = {"resname": resname, "chain": chain, "resseq": resseq, "from": sel, "smiles": entry["smiles"],
-               "net_charge": charge, "n_atoms": len(c_atoms), "n_h_added": sum(a.is_h for a in c_atoms),
+               "net_charge": charge, "n_atoms": len(c_atoms),
+               "n_h_added": sum(a.is_h for a in c_atoms) - len(from_input), "n_h_from_input": len(from_input),
                "stereo": stereo, "stereo_ok": all(s["ok"] for s in stereo), "pdb": f"components/{comp_pdb.name}"}
         if same is not None:
             parameters = same["record"].get("parameters", {})
-            if entry.get("prep") and entry.get("frcmod") and not parameterize_components:
+            if supplied_files and not parameterize_components:
                 for kind in ("prep", "frcmod"):
                     source = base / entry[kind]
                     if (kind not in parameters or not source.is_file()
@@ -818,10 +1083,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                                          "Give the same files on the first copy or rename one residue.")
             if parameters:
                 rec["parameters"] = {**parameters, "shared_with": same["record"]["pdb"]}
-        elif len(c_atoms) == 1:
+        elif water or (molh.GetNumAtoms() == 1 and not supplied_files):
             # monatomic ion or water: the residue and its parameters come with the mdflow force field
             rec["parameters"] = {"force_field_water" if water else "force_field_ion": True}
-        elif parameterize_components:
+        elif parameterize_components and molh.GetNumAtoms() > 1:
             method = str(entry.get("charge_method", "abcg2"))
             atom_types.add(_atom_types(method))
             if len(atom_types | ({general} if general.startswith("gaff") else set())) > 1:
@@ -829,14 +1094,17 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
                                  f"{_atom_types(method)}, but the other components or the spec use another one. mdflow "
                                  "loads one of them: use bcc (gaff) or abcg2 (gaff2) for every component")
             rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin, method)
-        elif entry.get("prep") and entry.get("frcmod"):
+        elif supplied_files:
             rec["parameters"] = {
                 **_copy_parameters(entry, base, out_dir / "components", supplied),
                 "supplied": True,
             }
+        if prep_only:
+            rec["hydrogens"] = "not written: tleap builds them from the supplied file"
         if icode:
             rec["icode"] = icode
-        by_resname.setdefault(resname, {"signature": signature, "place": place, "record": rec})
+        by_resname.setdefault(resname, {"signature": signature, "place": place, "record": rec, "h_names": h_names,
+                                        "prep_h": prep_h, "prep_only": prep_only})
         comps.append(rec)
         out_atoms += c_atoms
         blocks.append(c_atoms)
@@ -864,8 +1132,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     by_sel = {f"{_place(a)}@{a.name}": a for a in out_atoms}
     req = []
     for r in restraints:
-        sels = [_resolve_smarts_selector(s_, comp_mols) for s_ in r["atoms"]]
-        sels = [aliases.get(s_, s_) for s_ in sels]
+        sels = [_resolve_smarts_selector(s_, comp_mols) if "@smarts:" in s_ else aliases.get(s_, s_)
+                for s_ in r["atoms"]]
         missing = [s for s in sels if s not in by_sel]
         if missing:
             raise ValueError(f"restraint atoms not in complex_md.pdb: {missing}")

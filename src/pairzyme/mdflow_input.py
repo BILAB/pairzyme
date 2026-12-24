@@ -30,6 +30,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import os
 import re
 import shutil
 import string
@@ -472,8 +473,13 @@ def _kabsch(P: np.ndarray, Q: np.ndarray):
     return (lambda x: R @ (np.asarray(x) - pc) + qc), rmsd
 
 
-def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: list[Atom]) -> tuple[list[Atom], dict]:
-    """Copy atoms from a cited structure by a local backbone fit, then optionally adjust them."""
+def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: list[Atom],
+                ions: list[tuple], aliases: dict[str, str]) -> tuple[list[Atom], dict]:
+    """Copy atoms from a cited structure by a local backbone fit, then optionally adjust them.
+
+    ``ions``: see `ion_units`. ``aliases`` leads from the name of an atom in the input to its name in the
+    output; the atoms that get another name here are added.
+    """
     from scipy.optimize import minimize
 
     src_path = (base / spec["source"]).resolve()
@@ -528,9 +534,15 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
         if (out_chain, resseq) in used:
             raise ValueError(f"placed atom {entry['select']}: chain {out_chain} residue {resseq} already used")
         used.add((out_chain, resseq))
-        element = str(entry.get("element") or a.element)
-        placed.append(Atom("HETATM", str(entry.get("name", a.name)), str(entry.get("resname", a.resname)),
-                           out_chain, resseq, "", "", tf(a.xyz), element))
+        element = str(entry.get("element") or a.element).capitalize()
+        name, resname, charge = str(entry.get("name", a.name)), str(entry.get("resname", a.resname)), 0
+        if resname not in WATER_NAMES:
+            what = f"placed atom {entry['select']}"
+            charge = _charge_of_unit(ions, resname, element, what)
+            resname, atom_name = _ion_unit(ions, resname, element, charge, what)
+            aliases[f"{out_chain}:{resseq}@{name}"] = f"{out_chain}:{resseq}@{atom_name}"
+            name = atom_name
+        placed.append(Atom("HETATM", name, resname, out_chain, resseq, "", "", tf(a.xyz), element, charge=charge))
     # optional adjustment: target distance to listed donors, clearance from every other heavy atom
     by_sel = {f"{_place(a)}@{a.name}": a for a in out_atoms + placed}
     moved = []
@@ -539,7 +551,8 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
         fitted = atom.xyz.copy()
         if adj:
             # `min_other` would push a metal away from a donor that is not listed
-            listed = set(adj["donors"])
+            wanted = [aliases.get(d, d) for d in adj["donors"]]
+            listed = set(wanted)
             forgotten = [f"{b.chain}:{b.resseq}@{b.name} ({np.linalg.norm(b.xyz - fitted):.2f} A)" for b in out_atoms
                          if atom.element.upper() in METALS and b.element.upper() in {"O", "N", "S"}
                          and f"{b.chain}:{b.resseq}@{b.name}" not in listed
@@ -547,8 +560,8 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
             if forgotten:
                 raise ValueError(f"placed atom {entry['select']}: {', '.join(forgotten)} also coordinates the metal "
                                  "in the fitted position; add it to adjust.donors")
-            donors = [by_sel[d].xyz for d in adj["donors"] if d in by_sel]
-            missing = [d for d in adj["donors"] if d not in by_sel]
+            donors = [by_sel[d].xyz for d in wanted if d in by_sel]
+            missing = [d for d in wanted if d not in by_sel]
             if missing:
                 raise ValueError(f"adjust donors not found in the output complex: {missing}")
             target = float(adj.get("target", 2.1))
@@ -571,7 +584,7 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
         near = sorted((float(np.linalg.norm(b.xyz - atom.xyz)), f"{b.chain}:{b.resseq}@{b.name}", b.resname)
                       for b in heavy)[:6]
         report["atoms"].append({
-            "atom": f"{atom.chain}:{atom.resseq}@{atom.name}", "resname": atom.resname,
+            "atom": f"{atom.chain}:{atom.resseq}@{atom.name}", "resname": atom.resname, "charge": atom.charge,
             "moved_from_fit_A": round(float(np.linalg.norm(atom.xyz - fitted)), 3),
             "adjust": adj or None,
             "nearest_heavy_atoms": [{"atom": s, "resname": r, "distance_A": round(d, 2)} for d, s, r in near]})
@@ -719,6 +732,80 @@ def _hydrogens_by_parent(atoms: list[Atom], bonds) -> dict[str, list[Atom]]:
             if b.is_h:
                 out[a.name].append(b)
     return out
+
+
+# --------------------------------------------------------------------------- ions
+
+# Single-atom units of atomic_ions.lib in AmberTools 25 (unit, atom, atomic number, charge), read by every
+# leaprc.water file. Used only if no AmberTools is found.
+_ION_UNITS = """
+AG,AG,47,+1 AL,AL,13,+3 Ag,Ag,47,+2 BA,BA,56,+2 BR,BR,35,-1 Be,Be,4,+2 CA,CA,20,+2 CD,CD,48,+2 CE,CE,58,+3
+CL,CL,17,-1 CO,CO,27,+2 CR,CR,24,+3 CS,CS,55,+1 CU,CU,29,+2 CU1,CU,29,+1 Ce,Ce,58,+4 Cl-,Cl-,17,-1 Cr,Cr,24,+2
+Dy,Dy,66,+3 EU,EU,63,+2 EU3,EU3,63,+3 Er,Er,68,+3 F,F,9,-1 FE,FE,26,+3 FE2,FE2,26,+2 GD3,GD,64,+3 HG,HG,80,+2
+Hf,Hf,72,+4 IN,IN,49,+3 IOD,I,53,-1 K+,K+,19,+1 K,K,19,+1 LA,LA,57,+3 LI,LI,3,+1 LU,LU,71,+3 MG,MG,12,+2
+MN,MN,25,+2 NA,NA,11,+1 NI,NI,28,+2 Na+,Na+,11,+1 Nd,Nd,60,+3 PB,PB,82,+2 PD,PD,46,+2 PR,PR,59,+3 PT,PT,78,+2
+Pu,Pu,94,+4 RB,RB,37,+1 Ra,Ra,88,+2 SM,SM,62,+3 SR,SR,38,+2 Sm,Sm,62,+2 Sn,Sn,50,+2 TB,TB,65,+3 TL,TL,81,+1
+Th,Th,90,+4 Tl,Tl,81,+3 Tm,Tm,69,+3 U4+,U,92,+4 V2+,V2+,23,+2 Y,Y,39,+3 YB2,YB2,70,+2 ZN,ZN,30,+2 Zr,Zr,40,+4
+"""
+
+
+def ion_units(amber_bin: Path | None) -> tuple[list[tuple[str, str, int, int]], str]:
+    """(unit, atom name, atomic number, charge) of the ions that tleap knows, and where they were read.
+
+    The unit gives an ion its charge, and names do not tell it: FE is Fe3+ and FE2 is Fe2+.
+    """
+    tleap = shutil.which("tleap")
+    homes = [Path(amber_bin).parent if amber_bin else None, Path(tleap).resolve().parent.parent if tleap else None,
+             Path(os.environ["AMBERHOME"]) if os.environ.get("AMBERHOME") else None]
+    for home in filter(None, homes):
+        lib = home / "dat" / "leap" / "lib" / "atomic_ions.lib"
+        if lib.is_file():
+            tables = re.findall(r"^!entry\.(\S+)\.unit\.atoms table.*\n((?: .*\n)+)", lib.read_text(), re.M)
+            rows = [(unit, [line.split() for line in table.splitlines()]) for unit, table in tables]
+            return [(unit, r[0][0].strip('"'), int(r[0][6]), round(float(r[0][7]))) for unit, r in rows
+                    if len(r) == 1], str(lib)
+    rows = [entry.split(",") for entry in _ION_UNITS.split()]
+    return [(unit, atom, int(z), int(q)) for unit, atom, z, q in rows], "built-in copy of atomic_ions.lib"
+
+
+def _charge_text(charge: int) -> str:
+    return f"{abs(charge) if abs(charge) > 1 else ''}{'+' if charge > 0 else '-'}" if charge else " (neutral)"
+
+
+def _known_ions(ions: list[tuple], element: str) -> str:
+    z = gemmi.Element(element).atomic_number
+    return ", ".join(f"{unit} ({element}{_charge_text(q)})" for unit, _, number, q in ions if number == z) or "none"
+
+
+def _ion_unit(ions: list[tuple], resname: str, element: str, charge: int, what: str) -> tuple[str, str]:
+    """Residue and atom name of the LEaP unit for an ion of this element and charge."""
+    z = gemmi.Element(element).atomic_number
+    fits = [(unit, atom) for unit, atom, number, q in ions if (number, q) == (z, charge)]
+    if not fits:
+        raise ValueError(f"{what}: the AMBER ion library has no unit for {element}{_charge_text(charge)} "
+                         f"(units of this element: {_known_ions(ions, element)}). Give prep and frcmod files "
+                         "for this ion, or the charge that is meant")
+    # mdflow writes Na+ and Cl- for its salt; otherwise the name of the input stays if it is right
+    return min(fits, key=lambda u: (u[0] != f"{element}{_charge_text(charge)}", u[0] != resname, u[0]))
+
+
+def _charge_of_unit(ions: list[tuple], resname: str, element: str, what: str) -> int:
+    """Charge of the LEaP unit ``resname``, which must be an ion of ``element``."""
+    z = gemmi.Element(element).atomic_number
+    for unit, _, number, q in ions:
+        if (unit, number) == (resname, z):
+            return q
+    raise ValueError(f"{what}: {resname} is not the name of a {element} ion in AMBER, so its charge is not known. "
+                     f"Set resname to one of: {_known_ions(ions, element)}")
+
+
+def _is_salt(atoms: list[Atom]) -> bool:
+    """One alkali or halide ion, which mdflow counts as solvent."""
+    from rdkit import Chem
+
+    a = atoms[0]
+    return (len(atoms) == 1 and abs(a.charge) == 1
+            and Chem.GetPeriodicTable().GetNOuterElecs(a.element) - a.charge in (0, 8))
 
 
 # --------------------------------------------------------------------------- inventory
@@ -970,6 +1057,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     keep_ids = {id(a) for a in protein + nucleic}
     polymer = [a for a in atoms if id(a) in keep_ids]
     used = {(a.chain, a.resseq, a.icode, a.resname) for a in polymer}
+    ions, ion_source = ion_units(amber_bin)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "components").mkdir()
     out_atoms: list[Atom] = list(polymer)
@@ -1030,6 +1118,11 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         if water:
             aliases[f"{place}@{c_atoms[0].name}"] = f"{place}@O"
             c_atoms[0].name = "O"
+        elif len(c_atoms) == 1 and not supplied_files:
+            resname, ion_name = _ion_unit(ions, resname, c_atoms[0].element, charge, f"component {resname} {place}")
+            aliases[f"{place}@{c_atoms[0].name}"] = f"{place}@{ion_name}"
+            c_atoms[0].name, c_atoms[0].resname = ion_name, resname
+            same = by_resname.get(resname)
         # one residue name has one set of atom names: those of the prep file, or of the first copy
         by_parent = _hydrogens_by_parent(c_atoms, bonds)
         names = prep_h if prep_h is not None else same["h_names"] if same else None
@@ -1113,11 +1206,12 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     inventory = _check_inventory(atoms, chains, used, spec)
     placement = None
     if spec.get("placed"):
-        placed, placement = place_atoms(spec["placed"], base, atoms, out_atoms)
+        placed, placement = place_atoms(spec["placed"], base, atoms, out_atoms, ions, aliases)
         for a in placed:
             out_atoms.append(a)
             blocks.append([a])
-    # complex_md.pdb
+    # complex_md.pdb; mdflow expects the residues that it counts as solvent after all others
+    blocks.sort(key=lambda b: 2 if b[0].resname in WATER_NAMES else int(_is_salt(b)))
     lines, serial = [], 0
     for block in blocks:
         for a in block:
@@ -1208,7 +1302,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],
         "altloc_residues_resolved": altlocs, **inventory,
         "components": comps, "placement": placement,
-        "mmpbsa_ligand_mask": ligand_mask or mmpbsa.get("ligand_mask"),
+        "ion_library": ion_source, "mmpbsa_ligand_mask": ligand_mask or mmpbsa.get("ligand_mask"),
         "restraints": len(req), **({"restraint_stages": acting} if req else {}),
         "net_charge_ligands": sum(c["net_charge"] for c in comps),
         "status": "stereo_mismatch" if stereo_bad else "ready_for_mdflow_prepare",

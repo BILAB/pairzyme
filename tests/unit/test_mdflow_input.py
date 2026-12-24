@@ -584,6 +584,75 @@ def _ion(name, resname, element, chain="M", xyz=(30.0, 30.0, 30.0)):
     return Atom("HETATM", name, resname, chain, 1, "", "", np.array(xyz), element)
 
 
+# unit, atom, charge: AmberTools atomic_ions.lib and frcmod.ionslm_126_opc
+@pytest.mark.parametrize("name, resname, smiles, unit, atom", [
+    ("FE", "FE", "[Fe+2]", "FE2", "FE2"), ("FE", "FE2", "[Fe+2]", "FE2", "FE2"), ("FE", "FE2", "[Fe+3]", "FE", "FE"),
+    ("CU", "CU", "[Cu+]", "CU1", "CU"), ("CU", "CU1", "[Cu+2]", "CU", "CU"), ("EU", "EU", "[Eu+3]", "EU3", "EU3"),
+    ("ZN", "ZN", "[Zn+2]", "ZN", "ZN"), ("TL", "TL", "[Tl+3]", "Tl", "Tl"), ("NA", "NA", "[Na+]", "Na+", "Na+")])
+def test_ion_gets_the_unit_of_its_charge(tmp_path, name, resname, smiles, unit, atom):
+    element = Chem.MolFromSmiles(smiles).GetAtomWithIdx(0).GetSymbol()
+    spec = _spec(tmp_path, _protein() + [_ion(name, resname, element)], [{"from": "M:1", "smiles": smiles}],
+                 restraints=[{"atoms": ["A:12@O", f"M:1@{name}"], "r2": 2.0, "r3": 3.0, "r4": 4.0, "k": 1.0}])
+    m = build_mdflow_input(spec, tmp_path / "out")
+    written, = [a for a in read_pdb(tmp_path / "out/complex_md.pdb") if a.chain == "M"]
+    assert (written.resname, written.name) == (unit, atom) == (m["components"][0]["resname"], atom)
+    assert json.loads((tmp_path / "out/restraints.request.json").read_text())[0]["atoms"][1]["name"] == atom
+
+
+@pytest.mark.parametrize("element, smiles, known", [("Mn", "[Mn+3]", "MN \\(Mn2\\+\\)"), ("Co", "[Co+3]", "CO \\(Co2\\+\\)"),
+                                                    ("Zn", "[Zn]", "ZN \\(Zn2\\+\\)")])
+def test_ion_without_a_unit_stops(tmp_path, element, smiles, known):
+    ion = _ion(element.upper(), element.upper(), element)
+    with pytest.raises(ValueError, match=f"no unit for {element}.*{known}"):
+        build_mdflow_input(_spec(tmp_path, _protein() + [ion], [{"from": "M:1", "smiles": smiles}]), tmp_path / "a")
+    for f in ("x.prep", "x.frcmod"):
+        (tmp_path / f).write_text("own parameters\n")
+    m = build_mdflow_input(_spec(tmp_path, _protein() + [ion], [
+        {"from": "M:1", "smiles": smiles, "prep": "x.prep", "frcmod": "x.frcmod"}]), tmp_path / "b")
+    assert m["components"][0]["parameters"]["supplied"] is True
+
+
+def test_ion_units_come_from_the_library_of_ambertools(tmp_path):
+    """A library with another unit for Mn is followed; the names are not fixed in PairZyme."""
+    lib = tmp_path / "amber/dat/leap/lib/atomic_ions.lib"
+    lib.parent.mkdir(parents=True)
+    (tmp_path / "amber/bin").mkdir()
+    lib.write_text('!!index array str\n "MX3"\n!entry.MX3.unit.atoms table  str name  str type  int typex  int resx  '
+                   'int flags  int seq  int elmnt  dbl chg\n "MQ" "Mn3+" 0 1 131072 1 25 3.000000\n'
+                   '!entry.MX3.unit.atomspertinfo table  str pname\n "MQ" "Mn3+" 0 -1 0.0\n')
+    spec = _spec(tmp_path, _protein() + [_ion("MN", "MN", "Mn")], [{"from": "M:1", "smiles": "[Mn+3]"}])
+    m = build_mdflow_input(spec, tmp_path / "out", amber_bin=tmp_path / "amber/bin")
+    written, = [a for a in read_pdb(tmp_path / "out/complex_md.pdb") if a.chain == "M"]
+    assert (written.resname, written.name) == ("MX3", "MQ") and m["ion_library"] == str(lib)
+
+
+def test_placed_ion_needs_a_name_that_gives_its_charge(tmp_path):
+    src = _protein() + [_ion("FE", "FEO", "Fe", chain="", xyz=(9.0, 4.0, 1.0))]
+    for a in src:
+        a.chain = ""
+    _write(tmp_path / "model.pdb", src)
+    atoms = {"select": {"resname": "FEO"}, "chain": "M"}
+    placed = {"source": "model.pdb", "citation": "test", "fit_radius": 30.0, "atoms": [atoms]}
+    with pytest.raises(ValueError, match="FEO is not the name of a Fe ion.*FE \\(Fe3\\+\\), FE2 \\(Fe2\\+\\)"):
+        build_mdflow_input(_spec(tmp_path, _protein(), [], placed=placed), tmp_path / "a")
+    atoms.update(resname="FE2", adjust={"donors": ["A:12@O"], "min_other": 1.5})
+    m = build_mdflow_input(_spec(tmp_path, _protein(), [], placed=placed), tmp_path / "b")
+    written, = [a for a in read_pdb(tmp_path / "b/complex_md.pdb") if a.chain == "M"]
+    assert (written.resname, written.name, m["placement"]["atoms"][0]["charge"]) == ("FE2", "FE2", 2)
+
+
+def test_salt_ions_and_waters_follow_the_ligand(tmp_path):
+    """mdflow restrains residues 1-n by number and does not count alkali and halide ions or water."""
+    ions = [_ion("O", "HOH", "O", "W"), _ion("NA", "NA", "Na", "N", (30, 0, 30)), _ion("K", "K", "K", "K", (0, 30, 30)),
+            _ion("CL", "CL", "Cl", "C", (30, 30, 0)), _ion("CU", "CU1", "Cu", "U", (-30, 0, 0)), _ion("ZN", "ZN", "Zn")]
+    smiles = {"W": "O", "N": "[Na+]", "K": "[K+]", "C": "[Cl-]", "U": "[Cu+]", "M": "[Zn+2]"}
+    comps = [{"from": f"{c}:1", "smiles": s} for c, s in smiles.items()] + [{"from": "X:1", "smiles": "CCO"}]
+    build_mdflow_input(_spec(tmp_path, _protein() + ions + _residue_of(_mol3d("CCO")), comps), tmp_path / "out")
+    order = list(dict.fromkeys(a.chain for a in read_pdb(tmp_path / "out/complex_md.pdb")))
+    assert order[0] == "A" and set(order[1:4]) == {"U", "M", "X"} and set(order[4:7]) == {"N", "K", "C"}
+    assert order[7:] == ["W"]
+
+
 # ---------------------------------------------------------------- system.yaml
 
 

@@ -184,6 +184,42 @@ def test_handoff_matches_elements_and_neighbours_for_each_map(tmp_path):
         assert result["status"] == status
 
 
+@pytest.mark.parametrize("mapped, swap", [
+    ("[CH3:1][C:2](=[O:3])[OH:4]", (3, 4)),                                        # acid: C=O and C-OH
+    ("[CH3:1][C:2](=[NH:3])[NH2:4]", (3, 4)),                                      # amidine
+    ("[CH3:1][O:2][P:3](=[O:4])([OH:5])[O-:6]", (5, 6)),                           # OH and O-, both single bonds
+    ("[CH2:1]=[CH:2][CH:3]([OH:4])[CH2:5][CH3:6]", ((1, 6), (2, 5))),              # vinyl and ethyl arms
+    ("[cH:1]1[cH:2][nH:3][cH:4][n:5]1", None)])
+def test_handoff_compares_bond_orders_and_charges_for_each_map(tmp_path, mapped, swap):
+    mol = Chem.MolFromSmiles(mapped)
+    number = {a.GetIdx(): a.GetAtomMapNum() for a in mol.GetAtoms()}
+    plain = Chem.Mol(mol)
+    for a in plain.GetAtoms():
+        a.SetAtomMapNum(0)
+    mol = Chem.AddHs(plain)
+    assert AllChem.EmbedMolecule(mol, randomSeed=2) == 0
+    text = PROTEIN.replace("20.000", "40.000") + "".join(
+        f"{ln[:46]}{p[2]:8.3f}{ln[54:]}" for ln, p in (
+            (atom(a.GetIdx() + 2, f"{a.GetSymbol()}{a.GetIdx() + 1}", "LIG", "X", 1, p[0], a.GetSymbol(), y=p[1]), p)
+            for a, p in zip(mol.GetAtoms(), mol.GetConformer().GetPositions())))
+    smiles = Chem.MolToSmiles(plain)
+    add_ligand_conect(put(tmp_path, "plain.pdb", text + "END\n"), tmp_path / "c.pdb", [f"LIG:{smiles}"])
+    component = {"residue": "X:1", "resname": "LIG", "part_of_protein": False, "smiles": smiles, "mapped_smiles": mapped}
+    pairs = [] if swap is None else [swap] if isinstance(swap[0], int) else list(swap)
+    exchanged = {x: y for a, b in pairs for x, y in ((a, b), (b, a))}
+    for name, maps, status in (("right", {}, "candidate_for_review"), ("swapped", exchanged, "rejected")):
+        if name == "swapped" and swap is None:
+            continue
+        component["atoms"] = [{"name": f"{a.GetSymbol()}{i + 1}", "map": maps.get(number[i], number[i])}
+                              for i, a in enumerate(plain.GetAtoms())]
+        result = prepare_handoff(tmp_path / "c.pdb", None, tmp_path / name, components=[component])
+        checks = json.loads((tmp_path / name / "validation.json").read_text())["components"][0]
+        assert result["status"] == status, checks["failed"]
+        if name == "swapped":
+            wrong = checks["failed"]["atom_table"]["bond_orders_or_charges"]
+            assert {number[int(n[1:]) - 1] for n in wrong} >= set(exchanged)
+
+
 def test_curate_to_mdflow_preserves_hybrid36_residue_numbers(tmp_path):
     path = put(tmp_path, "seed.pdb", PROTEIN + atom(2, "CA", "HIS", "A", 2, 0, "C", icode="B", het=False)
                + atom(3, "CA", "HIS", "A", -7, 5, "C", het=False) + "END\n")
@@ -277,12 +313,40 @@ def test_metal_donor_clearance_matches_validate(tmp_path):
 
 
 def test_linked_validation_uses_peptide_bond_not_residue_number(tmp_path):
-    flank = atom(6, "N", "GLY", "A", 40, 2.7, "N", y=1.4, het=False)
+    # 1.33 A from C, 2.2 A from O: the angles of a peptide bond
+    flank = atom(6, "N", "GLY", "A", 40, 2.06, "N", y=0.25, het=False)
     pdb = put(tmp_path, "gap.pdb", LINK_GLY + flank + GLY_BONDS + "END\n")
     assert validate_component(pdb, "NCC=O", "A:20", linked=True)["ok"]
-    impostor = atom(6, "O", "GLY", "A", 21, 2.7, "O", y=1.4, het=False)
+    impostor = atom(6, "O", "GLY", "A", 21, 2.06, "O", y=0.25, het=False)
     pdb = put(tmp_path, "number_only.pdb", LINK_GLY + impostor + GLY_BONDS + "END\n")
     assert "clash" in validate_component(pdb, "NCC=O", "A:20", linked=True)["failed"]
+
+
+@pytest.mark.parametrize("name, el, x, y, record, clash", [
+    ("N", "N", 1.6, 1.2, "", True),                       # 0.28 A from C: no peptide bond
+    ("N", "N", 2.06, 0.25, "", False),                    # peptide bond, 1.33 A
+    ("CA", "C", 2.06, 0.25, "", True),                    # not the atom that a peptide bond joins
+    ("SG", "S", 0.0, 3.2, "CONECT    3    6\n", False),   # recorded bond to CA, 1.8 A
+    ("SG", "S", 0.0, 3.2, "", True),                      # the same place without a bond
+    ("SG", "S", 0.0, 1.8, "CONECT    3    6\n", True),    # recorded, but at an impossible distance
+])
+def test_only_the_bond_to_a_neighbouring_residue_is_no_clash(tmp_path, name, el, x, y, record, clash):
+    neighbour = atom(6, name, "CYS" if el == "S" else "GLY", "A", 21, x, el, y=y, het=False)
+    result = validate_component(put(tmp_path, "a.pdb", LINK_GLY + neighbour + GLY_BONDS + record + "END\n"),
+                                "NCC=O", "A:20", linked=True)
+    own = {"N": (0, 0), "CA": (0, 1.4), "C": (1.4, 1.4), "O": (2, 2.4)}
+    closest = min(((x - a) ** 2 + (y - b) ** 2) ** 0.5 for a, b in own.values())
+    assert ("clash" in result["failed"]) == clash and result["ok"] != clash
+    if clash:
+        assert result["failed"]["clash"]["closest_A"] == pytest.approx(closest, abs=0.002)
+
+
+def test_other_atoms_of_a_bonded_residue_can_clash(tmp_path):
+    """The next residue is bonded by N, and its CB lies on the O of the checked residue."""
+    neighbour = (atom(6, "N", "ALA", "A", 21, 2.06, "N", y=0.25, het=False)
+                 + atom(7, "CB", "ALA", "A", 21, 2.9, "C", y=2.9, het=False))
+    result = validate_component(put(tmp_path, "a.pdb", LINK_GLY + neighbour + GLY_BONDS + "END\n"), "NCC=O", "A:20", linked=True)
+    assert result["failed"] == {"clash": {"closest_A": pytest.approx(1.03, abs=0.01)}}
 
 
 def test_predict_collect_counts_failures_and_preserves_scores(tmp_path):

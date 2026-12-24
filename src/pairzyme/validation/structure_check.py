@@ -550,7 +550,8 @@ def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: 
 
     ``linked``: the molecule is a residue of the protein chain, written without
     hydrogens. Its recorded bonds, bond orders and charges are compared with the
-    SMILES, and contacts with the two neighbouring residues are not clashes.
+    SMILES. The two atoms of a peptide bond, or of a recorded bond to another
+    residue, are no clash if their distance is that of a bond; all others are.
     """
     chain, number, icode = parse_residue_id(residue)
     record = {"residue": residue, "smiles": smiles}
@@ -591,20 +592,22 @@ def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: 
             continue
         p = conf.GetAtomPosition(atom.GetIdx())
         key = (info.GetChainId().strip(), info.GetResidueNumber(), info.GetInsertionCode().strip())
-        entry = ((p.x, p.y, p.z), atom.GetSymbol().upper(), info.GetName().strip(), key)
+        entry = ((p.x, p.y, p.z), atom.GetSymbol().upper(), info.GetName().strip(), key, atom.GetIdx())
         if key == (chain, number, icode):
             own.append(entry)
         else:
             others.append(entry)
-    peptide_neighbours = {
-        key for p, _, name, key in others if key[0] == chain and name in {"C", "N"}
-        and any({name, own_name} == {"C", "N"} and math.dist(p, q) < PEPTIDE_BOND_A
-                for q, _, own_name, _ in own)
-    }
-    closest = min((distance for p, element, _, key in others if key not in peptide_neighbours
-                   for q, own_element, _, _ in own
-                   if (distance := math.dist(p, q)) <=
-                   (METAL_CLASH_A if is_metal_donor_pair(element, own_element) else 2.0)), default=None)
+
+    def bonded(other, mine, distance):
+        (_, element, name, key, i), (_, own_element, own_name, _, j) = other, mine
+        shortest, longest = bond_length_range(element, own_element)
+        if key[0] == chain and {name, own_name} == {"C", "N"}:
+            return shortest <= distance < PEPTIDE_BOND_A
+        return whole.GetBondBetweenAtoms(i, j) is not None and shortest <= distance <= longest
+    closest = min((distance for other in others for mine in own
+                   if (distance := math.dist(other[0], mine[0])) <=
+                   (METAL_CLASH_A if is_metal_donor_pair(other[1], mine[1]) else 2.0)
+                   and not bonded(other, mine, distance)), default=None)
     if closest is not None:
         failed["clash"] = {"closest_A": round(closest, 3)}
     return {**record, "ok": not failed, "failed": failed}

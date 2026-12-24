@@ -46,7 +46,7 @@ pairzyme handoff --complex-pdb out/final_candidate_R_complex.pdb \
     --components out/components.json --state R --out candidate_R
 ```
 
-When a component supplies a mapped SMILES, the atom table must match each atom's element and bonded neighbours. Validation requires explicit ligand CONECT bond orders and compares the full heavy-atom graph, charge, hydrogen count, and stereochemistry; missing chemistry is not inferred from proximity. The optional closest-distance probe is informational.
+When a component supplies a mapped SMILES, the atom table must match each atom's element, bonded neighbours, bond orders and charge, so exchanged map numbers of C=O and C–OH are rejected. Validation requires explicit ligand CONECT bond orders and compares the full heavy-atom graph, charge, hydrogen count, and stereochemistry; missing chemistry is not inferred from proximity. For a reacting residue of the protein chain, only the two atoms of a peptide bond or of a recorded bond are exempt from the clash check, and only at the distance of a bond. The optional closest-distance probe is informational.
 
 ## Cofactor state and stereochemistry
 

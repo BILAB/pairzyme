@@ -34,6 +34,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `curate` carries the bond orders of an mmCIF component table into the receptor, so `--verify-smiles` works for mmCIF.
 - `curate`, `add-ligand-conect`, `validate`, `cofactor-state`, `check-stereo` and `select-pose` read and write atom serials
   above 99999 (hybrid-36).
+- `handoff` compares the bond orders and charge of each mapped atom. Exchanged map numbers of C=O and C–OH passed before.
+- The clash check of a reacting protein residue exempts only the atoms bonded to it, at the distance of a bond. An atom of
+  a neighbouring residue at 0.2 Å passed before.
 
 ## [0.1.0] — 2026-12-24
 

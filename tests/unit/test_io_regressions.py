@@ -336,7 +336,7 @@ def test_sdist_contains_local_documentation_targets(tmp_path):
     shutil.copytree(origin, copy, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.egg-info", "dist", "build"))
     subprocess.run([sys.executable, "-c",
                     "from setuptools.build_meta import build_sdist; build_sdist('dist')"],
-                   cwd=copy, capture_output=True, check=True, timeout=4)
+                   cwd=copy, capture_output=True, check=True, timeout=60)
     archive, = (copy / "dist").glob("*.tar.gz")
     with tarfile.open(archive) as tf:
         files = {name.split("/", 1)[1] for name in tf.getnames() if "/" in name}

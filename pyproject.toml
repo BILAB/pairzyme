@@ -28,7 +28,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "pytest-cov", "ruff"]
+dev = ["pytest>=7", "pytest-cov", "ruff", "setuptools>=68", "wheel"]
 mapping = ["rxnmapper>=0.4", "setuptools<70"]
 docking = ["meeko>=0.7"]
 

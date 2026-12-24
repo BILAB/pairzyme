@@ -66,15 +66,25 @@ def test_dropping_a_residue_keeps_the_other_bonds(holo, tmp_path):
 
 def test_dropping_an_absent_residue_is_an_error(holo, tmp_path):
     with pytest.raises(ValueError, match="ZZZ"):
-        curate_receptor(holo, tmp_path / "a", source_mode="apo", drop_resnames=["ZZZ"])
+        curate_receptor(holo, tmp_path / "a", source_mode="apo", pocket_center=(0, 0, 0), drop_resnames=["ZZZ"])
 
 
 def test_removed_residues_are_reported(holo, tmp_path):
-    r = CliRunner().invoke(cli, ["curate", "--pdb", str(holo), "--mode", "apo",
-                                 "--pocket-center", "0,0,0", "--out", str(tmp_path / "a")])
+    """Only residues named by --drop-resname go; all others stay and are named in the output."""
+    args = ["curate", "--pdb", str(holo), "--mode", "apo", "--pocket-center", "0,0,0", "--out"]
+
+    def residues(out):
+        text = (tmp_path / out / "receptor.pdb").read_text()
+        return {ln[17:20].strip() for ln in text.splitlines() if ln.startswith("HETATM")}
+    r = CliRunner().invoke(cli, [*args, str(tmp_path / "a")])
     assert r.exit_code == 0, r.output
     pocket = json.loads((tmp_path / "a" / "pocket.json").read_text())
-    assert pocket["other_residues_removed"] == {"BME": 2}
+    assert pocket["other_residues_removed"] == {} and pocket["static_entities_kept"] == ["BME", "MG", "NAD"]
+    assert residues("a") == {"BME", "MG", "NAD"} and "BME, MG, NAD" in r.output and "--drop-resname" in r.output
+    r = CliRunner().invoke(cli, [*args, str(tmp_path / "b"), "--drop-resname", "BME"])
+    assert r.exit_code == 0, r.output
+    pocket = json.loads((tmp_path / "b" / "pocket.json").read_text())
+    assert pocket["other_residues_removed"] == {"BME": 2} and residues("b") == {"MG", "NAD"}
 
 
 def _with_disulfide(record):
@@ -88,7 +98,7 @@ SSBOND = "SSBOND   1 CYS A    1    CYS A    7"
 def test_disulfide_survives_curation_and_reaches_mdflow(tmp_path):
     src = tmp_path / "ss.pdb"
     src.write_text("\n".join([*_with_disulfide(SSBOND), "CONECT    5   10", "CONECT   10    5", "END"]) + "\n")
-    res = curate_receptor(src, tmp_path / "a", source_mode="apo", chain="A")
+    res = curate_receptor(src, tmp_path / "a", source_mode="apo", pocket_center=(0, 0, 0), chain="A")
     text = res.receptor_pdb.read_text()
     assert text.startswith(SSBOND) and _conects(res.receptor_pdb) == {(5, 10)}
     spec = tmp_path / "spec.yaml"
@@ -115,8 +125,8 @@ def test_modified_amino_acid_is_not_cut_out_of_the_chain(tmp_path):
     kcx = [ln.replace("ATOM  ", "HETATM") for ln in _residue(5, "KCX", "A", 2, (3.8, 0, 0))]
     src.write_text("\n".join([*_residue(1, "GLY", "A", 1, (0, 0, 0)), *kcx, "END"]) + "\n")
     with pytest.raises(ValueError, match="KCX.*modified amino acid"):
-        curate_receptor(src, tmp_path / "a", source_mode="apo")
-    res = curate_receptor(src, tmp_path / "b", source_mode="apo", keep_static=["KCX"])
+        curate_receptor(src, tmp_path / "a", source_mode="apo", pocket_center=(0, 0, 0))
+    res = curate_receptor(src, tmp_path / "b", source_mode="apo", pocket_center=(0, 0, 0), keep_static=["KCX"])
     assert "KCX" in res.receptor_pdb.read_text()
 
 
@@ -126,7 +136,7 @@ def test_one_alternate_location_is_kept(tmp_path):
         *_residue(1, "SER", "A", 1, (0, 0, 0)),
         _atom(5, "OG", "SER", "A", 1, (1, 3, 0), "O", alt="A", occ=0.3),
         _atom(6, "OG", "SER", "A", 1, (1, 0, 3), "O", alt="B", occ=0.7), "END"]) + "\n")
-    res = curate_receptor(src, tmp_path / "a", source_mode="apo")
+    res = curate_receptor(src, tmp_path / "a", source_mode="apo", pocket_center=(0, 0, 0))
     og = [ln for ln in res.receptor_pdb.read_text().splitlines() if ln[12:16].strip() == "OG"]
     assert len(og) == 1 and og[0][16] == " " and float(og[0][46:54]) == 3.0
 
@@ -137,14 +147,52 @@ def test_one_alternate_location_is_kept(tmp_path):
     "OC(=O)CC(O)(CC(=O)O)C(=O)O", "OS(=O)(=O)c1ccccc1", DMAPP, "[Mg+2]",
 ])
 def test_bonds_and_charges_follow_the_smiles_for_any_conformer(smiles):
+    """The conformer is made from the same molecule, so each bond and charge has one right place."""
     for seed in range(1, 11):
         mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
         AllChem.EmbedMolecule(mol, randomSeed=seed)
         xyz = np.round(mol.GetConformer().GetPositions(), 3)
         bonds, charges = smiles_graph([a.GetSymbol() for a in mol.GetAtoms()], xyz, smiles)
-        assert {b[:2] for b in bonds} == {
-            tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))) for b in mol.GetBonds()}
-        assert sum(charges.values()) == Chem.GetFormalCharge(mol)
+        back, ref = _molecule_of(mol, bonds, charges), Chem.MolFromSmiles(smiles)
+        assert Chem.MolToSmiles(back, isomericSmiles=False) == Chem.MolToSmiles(ref, isomericSmiles=False)
+        assert back.HasSubstructMatch(ref, useChirality=True)
+        order = {b[:2]: b[2] for b in bonds}
+        for b in mol.GetBonds():
+            pair = tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())))
+            assert order.pop(pair) == b.GetBondTypeAsDouble() or (b.GetIsAromatic() and pair not in order)
+        assert not order
+        assert charges == {a.GetIdx(): a.GetFormalCharge() for a in mol.GetAtoms() if a.GetFormalCharge()}
+
+
+def _molecule_of(mol, bonds, charges):
+    """The elements and positions of ``mol`` with the given bonds and charges, without hydrogens."""
+    back = Chem.RWMol()
+    for a in mol.GetAtoms():
+        new = Chem.Atom(a.GetAtomicNum())
+        new.SetFormalCharge(charges.get(a.GetIdx(), 0))
+        new.SetNoImplicit(True)
+        back.AddAtom(new)
+    for i, j, order in bonds:
+        back.AddBond(i, j, Chem.BondType.values[order])
+    back = back.GetMol()
+    back.AddConformer(Chem.Conformer(mol.GetConformer()))
+    Chem.SanitizeMol(back)
+    Chem.AssignStereochemistryFrom3D(back)
+    return Chem.RemoveHs(back)
+
+
+@pytest.mark.parametrize("smiles", [
+    "OP(=O)(O)OC1C(OP(=O)(O)O)C(OP(=O)(O)O)C(OP(=O)(O)O)C(OP(=O)(O)O)C1OP(=O)(O)O",       # 559872 matches
+    "OP(=O)(O)OCC(COP(=O)(O)O)(COP(=O)(O)O)COP(=O)(O)O",      # 31104 matches
+])
+def test_molecule_with_many_equal_atoms_is_matched_in_any_atom_order(smiles):
+    for seed in range(1, 6):
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        AllChem.EmbedMolecule(mol, randomSeed=seed)
+        mol = Chem.RenumberAtoms(mol, np.random.default_rng(seed).permutation(mol.GetNumAtoms()).tolist())
+        bonds, charges = smiles_graph([a.GetSymbol() for a in mol.GetAtoms()], mol.GetConformer().GetPositions(), smiles)
+        assert set(bonds) == {(*sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())), int(b.GetBondTypeAsDouble()))
+                              for b in mol.GetBonds()} and not charges
 
 
 def _pdb_of(smiles, resname, chain, resseq, first, shift):
@@ -279,9 +327,10 @@ def test_cofactor_with_amino_acid_atom_names_is_not_part_of_the_chain(tmp_path):
     spec.write_text(yaml.safe_dump({"complex": "complex.pdb", "protein": {"chains": ["A"]}, "components": [
         {"from": {"chain": "A", "resseq": 301}, "smiles": smiles}]}))
     assert build_mdflow_input(spec, tmp_path / "a")["components"][0]["resname"] == "SAM"
-    res = curate_receptor(path, tmp_path / "b", source_mode="apo", keep_static=["MG"])
+    res = curate_receptor(path, tmp_path / "b", source_mode="apo", pocket_center=(0, 0, 0), keep_static=["MG"])
     pocket = json.loads((tmp_path / "b" / "pocket.json").read_text())
-    assert pocket["other_residues_removed"] == {"SAM": len(atoms)} and "SAM" not in res.receptor_pdb.read_text()
+    assert pocket["static_entities_kept"] == ["SAM"] and pocket["other_residues_removed"] == {}
+    assert [ln for ln in res.receptor_pdb.read_text().splitlines() if ln[17:20] == "SAM"] == atoms
 
 
 def test_water_of_the_reaction_uses_the_water_model(tmp_path):

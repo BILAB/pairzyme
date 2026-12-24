@@ -8,14 +8,7 @@ DEFAULT_GNINA_CNN_SCORING = "none"
 DEFAULT_POSE_TOP_K = 10
 DEFAULT_BEAM_SIZE = 30
 
-# Common 3-letter resnames for metals & cofactors retained from AF3 / QM/MM
-# inputs. We accept Amber/CHARMM variants like `MG2` (divalent magnesium) and
-# numbered metal labels (`ZN1`, `ZN2`, `MN1`). Cofactor list is extensible.
-DEFAULT_KEEP_STATIC_ENTITIES = [
-    "MG", "MG2", "ZN", "ZN1", "ZN2", "MN", "MN1", "MN2",
-    "FE", "FE2", "FE3", "CA", "CO", "CU", "NI", "K", "NA",
-    "FAD", "FMN", "NAD", "NDP", "SAM", "SAH", "PLP",
-]
+# Residue names of metal ions, with the Amber/CHARMM variants such as `MG2` and numbered labels (`ZN1`).
 KNOWN_METAL_RESNAMES = frozenset({
     "MG", "MG2", "ZN", "ZN1", "ZN2", "MN", "MN1", "MN2",
     "FE", "FE2", "FE3", "CA", "CO", "CU", "NI", "K", "NA",
@@ -77,6 +70,11 @@ DEFAULT_ASSEMBLY_NAC_TARGET_A = 3.0
 
 DEFAULT_ASSEMBLY_NAC_SCORE_WEIGHT = 1.0
 """kcal/mol per Angstrom away from the target distance (as multipass)."""
+
+DEFAULT_IN_LINE_ANGLE_MIN_DEG = 150.0
+"""Smallest attack angle that `select-pose` accepts for a displacement at C or P: a published in-line
+criterion, O-P-O of at least 150 degrees (Lee et al. 2008, doi:10.1021/ja076529e). Methyl transfer is closer to
+linear: S-C-O > 165 degrees for COMT (Lau and Bruice 1998), 180 +- 15 degrees for PRMT1 (Price 2021)."""
 
 DEFAULT_ASSEMBLY_CONFORMERS = 30
 """Starting conformers per molecule of the other state."""

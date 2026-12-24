@@ -249,7 +249,7 @@ def run_control(tmp_path, monkeypatch, *, mode="valid", multi=False):
     if multi:
         mapped = "[CH3:1][OH:2].[NH3:3]>>[CH2:1]=[O:2].[NH3:3]"
     monkeypatch.setattr(mapper, "map_reaction_mcs", lambda _: SimpleNamespace(
-        mapped_rxn=mapped, confidence=1.0, alternatives=[], n_unmapped=0))
+        mapped_rxn=mapped, confidence=1.0, alternatives=[], n_unmapped=0, n_unmapped_h=0))
     cfg, out = tmp_path / "build.yaml", tmp_path / "run"
     cfg.write_text(yaml.safe_dump({"states": {"R": "r.sdf", "P": "p.sdf"}}))
     (out / "build").mkdir(parents=True)
@@ -259,6 +259,10 @@ def run_control(tmp_path, monkeypatch, *, mode="valid", multi=False):
         paths = {s: str(Path(out_dir) / f"current_{s}.pdb") for s in ("R", "P")}
         final = {"complex_pdb_by_state": paths, "components_by_state": {
             s: [{"residue": "X:1", "smiles": smiles, "part_of_protein": False}] for s, smiles in (("R", "CO"), ("P", "C=O"))}}
+        if mode.startswith("missing_"):
+            del paths[mode[-1].upper()]
+        if mode.startswith("empty_"):
+            final["components_by_state"][mode[-1].upper()] = []
         return {"final_candidate": None if mode == "no_candidate" else final, "summary_json": "summary.json"}
     def validate(path, smiles, residue, *, linked):
         calls.append((str(path), smiles, residue))
@@ -270,14 +274,18 @@ def run_control(tmp_path, monkeypatch, *, mode="valid", multi=False):
     return result, calls, out
 
 
-@pytest.mark.parametrize("mode", ["valid", "no_candidate", "bad_p"])
+@pytest.mark.parametrize("mode", ["valid", "no_candidate", "bad_p", "missing_p", "missing_r", "empty_p"])
 def test_run_uses_current_manifest_and_validates_both_states(tmp_path, monkeypatch, mode):
     result, calls, out = run_control(tmp_path, monkeypatch, mode=mode)
     assert all("final_candidate_R" not in path for path, *_ in calls)
     assert (result.exit_code == 0) == (mode == "valid"), result.output
+    absent = mode[-1].upper() if mode.startswith(("missing_", "empty_")) else None
     if mode != "no_candidate":
-        assert [c[1:] for c in calls] == [("CO", "X:1"), ("C=O", "X:1")]
+        assert [c[1:] for c in calls] == [(smiles, "X:1") for s, smiles in (("R", "CO"), ("P", "C=O")) if s != absent]
     report = json.loads((out / "validate/validation.json").read_text())
+    if absent:
+        assert set(report["endpoints"]) == {"R", "P"} and report["endpoints"][absent]["status"] == "missing"
+        assert f"state {absent}" in result.output and f"- {absent}: missing" in (out / "REPORT.md").read_text()
     assert report["overall_ok"] == (mode == "valid")
     assert ("Problem:" in (out / "REPORT.md").read_text()) == (mode != "valid")
 

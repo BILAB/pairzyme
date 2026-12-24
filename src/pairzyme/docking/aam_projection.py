@@ -661,23 +661,32 @@ def resolve_map_to_pdb(
     *,
     symmetry_strategy: str = "auto",
 ) -> dict[int, _PdbAtom]:
-    """Resolve mapped SMILES atoms to PDB atoms through their SDF graphs."""
+    """Resolve mapped SMILES atoms to PDB atoms through their SDF graphs.
+
+    An atom is left out, with a warning, if the PDB file does not tell it from another one
+    (see `_sdf_to_pdb_rows`).
+    """
     from ..aam.mapping import atom_map_to_idx, bridge_smiles_to_sdf
 
-    pdb_atoms, _ = _parse_pdb(ref_pdb)
+    pdb_atoms, raw = _parse_pdb(ref_pdb)
     frags = pair_mapped_fragments(side_mapped_smiles, list(residue_sdf.values()), require_all=False)
     out = {}
     for (selector, sdf_mol), frag in zip(residue_sdf.items(), frags):
-        heavy = [a for a in _residue_rows(pdb_atoms, selector) if a.elem not in {"H", "D", "T"}]
+        rows = _residue_rows(pdb_atoms, selector)
+        heavy = [a for a in rows if a.elem not in {"H", "D", "T"}]
         if len({a.residue_key for a in heavy}) > 1:
             raise ValueError(f"residue {selector} occurs more than once; use CHAIN:RESSEQ with the insertion code")
         if not heavy:
             continue
         smi_to_sdf = bridge_smiles_to_sdf(frag, sdf_mol, symmetry_strategy=symmetry_strategy)
-        sdf_to_pdb = _sdf_to_pdb_rows(sdf_mol, heavy)
-        if sdf_to_pdb is None:
+        found = _sdf_to_pdb_rows(sdf_mol, rows, raw)
+        if found is None:
             log.warning("resolve_map_to_pdb: %s SDF does not match the PDB atoms", selector)
             continue
+        sdf_to_pdb, undecided = found
+        if undecided:
+            log.warning("%s: %s", selector, _UNDECIDED.format(", ".join(sorted(sdf_to_pdb[i].name for i in undecided))))
+        sdf_to_pdb = {i: a for i, a in sdf_to_pdb.items() if i not in undecided}
         for map_id, idx in atom_map_to_idx(frag).items():
             pa = sdf_to_pdb.get(smi_to_sdf.get(idx))
             if pa is not None:
@@ -685,49 +694,52 @@ def resolve_map_to_pdb(
     return out
 
 
-def _sdf_to_pdb_rows(sdf_mol, pdb_heavy: list[_PdbAtom]):
-    """Map SDF heavy-row index -> _PdbAtom via element-only graph match."""
+_UNDECIDED = ("neither bond orders, hydrogens nor bond lengths of the PDB file tell the atoms {} apart, which differ in the "
+              "molecule. Write its bond orders with add-ligand-conect, or keep its hydrogens")
+
+
+def _recorded_orders(rows: list[_PdbAtom], raw: list[str]) -> dict[tuple[int, int], int]:
+    """Bond orders between ``rows`` from the CONECT records: {(row, row): order}."""
+    index = {raw[a.line_idx][6:11]: i for i, a in enumerate(rows)}
+    counts: dict[tuple[int, int], int] = {}
+    for line in raw:
+        if line.startswith("CONECT") and line[6:11] in index:
+            for k in range(11, len(line.rstrip()), 5):
+                if line[k:k + 5] in index:
+                    pair = index[line[6:11]], index[line[k:k + 5]]
+                    counts[pair] = counts.get(pair, 0) + 1
+    # a bond may be recorded from one end or from both
+    return {(i, j): max(counts.get((i, j), 0), counts.get((j, i), 0)) for i, j in
+            {(min(p), max(p)) for p in counts}}
+
+
+def _sdf_to_pdb_rows(sdf_mol, rows: list[_PdbAtom], raw: list[str]) -> tuple[dict[int, _PdbAtom], set[int]] | None:
+    """Atoms of the SDF, by row, and their PDB atoms; and the rows that the PDB file leaves open.
+
+    Atoms with the same connectivity but another role, such as the O of C=O and C-OH, are told
+    apart by the recorded bond orders, the hydrogens or the bond lengths. None if the molecule
+    does not fit the atoms.
+    """
     from rdkit import Chem
 
     from ..aam.mapping import _heavy_view_with_orig_idx
+    from ..pose_select import BondAssignError, assign_atoms
 
-    block = "\n".join(
-        f"HETATM{i + 1:>5} {a.name:<4} LIG X   1    "
-        f"{a.xyz[0]:8.3f}{a.xyz[1]:8.3f}{a.xyz[2]:8.3f}  1.00  0.00          "
-        f"{a.elem:>2}"
-        for i, a in enumerate(pdb_heavy)
-    ) + "\nEND"
-    dock_mol = Chem.MolFromPDBBlock(
-        block, removeHs=False, sanitize=False, proximityBonding=True
-    )
-    if dock_mol is None:
-        return None
-    tagged = _heavy_view_with_orig_idx(sdf_mol)
     removal = Chem.RemoveHsParameters()
     removal.removeIsotopes = True
-    sdf_heavy = Chem.RemoveHs(tagged, removal)
-    sc = Chem.RWMol(sdf_heavy)
-    for b in sc.GetBonds():
-        b.SetBondType(Chem.BondType.SINGLE)
-    dc = Chem.RWMol(dock_mol)
-    for b in dc.GetBonds():
-        b.SetBondType(Chem.BondType.SINGLE)
-    sdf_q, dock_h = sc.GetMol(), dc.GetMol()
-    # Try sdf-as-query first; fall back to dock-as-query (proximity-bonding ring
-    # perception under sanitize=False can make one direction's subgraph search
-    # fail while the reverse succeeds).
-    rows = [a.GetIntProp("orig_idx") for a in sdf_heavy.GetAtoms()]
-    if len(rows) != len(pdb_heavy):
+    molecule = Chem.RemoveHs(_heavy_view_with_orig_idx(sdf_mol), removal)
+    kekule = Chem.Mol(molecule)
+    Chem.Kekulize(kekule, clearAromaticFlags=True)
+    elements = ["H" if a.elem in {"H", "D", "T"} else a.elem for a in rows]
+    orders = {pair: n for pair, n in _recorded_orders(rows, raw).items() if "H" not in {elements[i] for i in pair}}
+    if sorted(orders.values()) != sorted(int(b.GetBondTypeAsDouble()) for b in kekule.GetBonds()):
+        orders = None       # CONECT records of deposited files have no bond orders
+    try:
+        found = assign_atoms(elements, np.array([a.xyz for a in rows]), molecule, orders=orders, skip_stray_h=True)
+    except BondAssignError:
         return None
-    matches = dock_h.GetSubstructMatches(sdf_q, uniquify=False)
-    if matches:
-        m = matches[0]  # m[sdf_row] = pdb_heavy index
-        return {rows[i]: pdb_heavy[j] for i, j in enumerate(m)}
-    rev = sdf_q.GetSubstructMatches(dock_h, uniquify=False)
-    if rev:
-        m = rev[0]  # m[pdb_heavy index] = sdf_row
-        return {rows[i]: pdb_heavy[j] for j, i in enumerate(m)}
-    return None
+    row = [a.GetIntProp("orig_idx") for a in molecule.GetAtoms()]
+    return {row[i]: rows[k] for i, k in enumerate(found.match)}, {row[i] for i in found.undecided}
 
 
 # ---------------------------------------------------------------------------
@@ -1035,6 +1047,9 @@ def reconcile_moves_with_oracle(
     A mapper minimizes the number of changed bonds and can shift similar groups inside
     a molecule instead of moving the right one. Reference bonds that no move
     reproduces are listed in ``uncovered_oracle_bonds``.
+
+    A residue of the complex is the one of the reference with the same name, or, if the
+    reference holds several of this name, the one with the same chain, number and insertion code.
     """
     from ..validation.qmmm_oracle import (
         infer_reaction_center,
@@ -1048,49 +1063,64 @@ def reconcile_moves_with_oracle(
     block = select_reactive_block(oa)
     bonds = infer_reaction_center(oa, ob, indices=block)
 
-    def okey(atom) -> tuple[str, str]:
-        return (atom.resname, _canon_name(atom.name))
+    copies: dict[str, set] = {}         # residues of the reference by name
+    for atom in oa.atoms:
+        copies.setdefault(atom.resname, set()).add(atom.residue_key)
+    used: dict[str, set] = {}           # residues of the complex by name
+    for atom in map_to_pdb.values():
+        used.setdefault(atom.resname, set()).add(atom.residue_key)
 
-    oracle_forming: set[frozenset] = set()
-    for bc in bonds:
-        if bc.kind == "forming":
-            oracle_forming.add(
-                frozenset((okey(oa.atoms[bc.atom_i]), okey(oa.atoms[bc.atom_j])))
-            )
+    def reference_residue(atom) -> tuple | None:
+        found = copies.get(atom.resname, set())
+        if atom.residue_key in found:
+            return atom.residue_key
+        return next(iter(found)) if len(found) == len(used[atom.resname]) == 1 else None
+
+    def label(key) -> tuple[str, str]:
+        resname, (chain, number, icode), name = key
+        return (resname if len(copies.get(resname, ())) < 2 else f"{resname} {chain}:{number}{icode}"), name
+
+    def bond_text(bond) -> tuple[str, ...]:
+        return tuple(sorted("/".join(label(key)) for key in bond))
+
+    oracle_forming = {frozenset((a.resname, a.residue_key, _canon_name(a.name))
+                                for a in (oa.atoms[bc.atom_i], oa.atoms[bc.atom_j]))
+                      for bc in bonds if bc.kind == "forming"}
 
     kept: list[AtomMove] = []
     dropped: list[dict] = []
     covered: set[frozenset] = set()
     for mv in moves:
-        a = map_to_pdb.get(mv.moved_map)
-        b = map_to_pdb.get(mv.center_map)
-        if a is None or b is None:
+        ends = [map_to_pdb.get(mv.moved_map), map_to_pdb.get(mv.center_map)]
+        if None in ends:
             dropped.append({"moved_map": mv.moved_map, "center_map": mv.center_map,
                             "reason": "move atoms unresolved to PDB"})
             continue
-        pair = frozenset((okey(a), okey(b)))
+        residues = [reference_residue(a) for a in ends]
+        if None in residues:
+            a = ends[residues.index(None)]
+            dropped.append({
+                "moved_map": mv.moved_map, "center_map": mv.center_map,
+                "reason": f"{a.resname} {a.chain.strip()}:{a.resseq}{a.icode} is none of the {len(copies.get(a.resname, ()))} "
+                          f"residues {a.resname} of the reference; give it the chain and number that it has there",
+            })
+            continue
+        pair = frozenset((a.resname, residue, _canon_name(a.name)) for a, residue in zip(ends, residues))
         if pair in oracle_forming:
             kept.append(mv)
             covered.add(pair)
         else:
             dropped.append({
                 "moved_map": mv.moved_map, "center_map": mv.center_map,
-                "forming": sorted(tuple(x) for x in pair),
+                "forming": sorted(map(label, pair)),
                 "reason": "this bond does not form between the reference structures",
             })
 
-    uncovered = [
-        tuple(sorted(f"{r}/{n}" for r, n in fb))
-        for fb in oracle_forming
-        if fb not in covered
-    ]
     return OracleReconciliation(
         kept=kept,
         dropped=dropped,
-        uncovered_oracle_bonds=uncovered,
-        oracle_forming=sorted(
-            tuple(sorted(f"{r}/{n}" for r, n in fb)) for fb in oracle_forming
-        ),
+        uncovered_oracle_bonds=sorted(bond_text(b) for b in oracle_forming - covered),
+        oracle_forming=sorted(map(bond_text, oracle_forming)),
     )
 
 
@@ -1132,20 +1162,25 @@ def canonicalize_ligand_names(
         raise ValueError(
             f"canonicalize: no heavy atoms with resname {src_resname!r} in {complex_pdb}"
         )
-    sdf_to_cpx = _sdf_to_pdb_rows(sdf_mol, src_heavy)
-    if sdf_to_cpx is None:
+    docked = _sdf_to_pdb_rows(sdf_mol, src_heavy + src_h, raw)
+    if docked is None:
         raise ValueError("canonicalize: SDF<->docked-ligand graph match failed")
+    sdf_to_cpx, undecided = docked
 
     name_by_line: dict[int, str] = {}
     if ref_pdb is not None:
-        ref_atoms, _ = _parse_pdb(ref_pdb)
+        ref_atoms, ref_raw = _parse_pdb(ref_pdb)
         rr = ref_resname or target_resname
-        ref_heavy = [a for a in ref_atoms if a.resname == rr and a.elem != "H"]
-        sdf_to_ref = _sdf_to_pdb_rows(sdf_mol, ref_heavy) if ref_heavy else None
-        if not sdf_to_ref:
+        named = _sdf_to_pdb_rows(sdf_mol, [a for a in ref_atoms if a.resname == rr], ref_raw)
+        if not named:
             raise ValueError(
                 f"canonicalize: SDF<->reference graph match failed (ref_resname={rr!r})"
             )
+        sdf_to_ref, open_names = named
+        for where, atoms_of, open_rows in ((complex_pdb, sdf_to_cpx, undecided), (ref_pdb, sdf_to_ref, open_names)):
+            if open_rows:
+                raise ValueError(f"canonicalize: {Path(where).name}: "
+                                 + _UNDECIDED.format(", ".join(sorted(atoms_of[i].name for i in open_rows))))
         name_source = "reference"
         for row, cpx_atom in sdf_to_cpx.items():
             ref_atom = sdf_to_ref.get(row)

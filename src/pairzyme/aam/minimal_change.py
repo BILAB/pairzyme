@@ -37,6 +37,7 @@ class MinimalChangeResult:
     n_unmapped: int         # heavy atoms without a partner (unbalanced reaction)
     confidence: float       # 1 / n_equivalent for a balanced reaction and a finished search, else 0
     alternatives: list[str]  # other mappings with as few changes, best first
+    n_unmapped_h: int = 0   # atoms such as H+ that are not found as an atom of their own on the other side
 
 
 def _side(smiles: str):
@@ -310,7 +311,10 @@ def map_minimal_change(reaction_smiles: str, *, timeout: int = 60) -> MinimalCha
             a.GetAtomWithIdx(i).SetAtomMapNum(number)
             b.GetAtomWithIdx(j).SetAtomMapNum(number)
         return f"{Chem.MolToSmiles(a)}>>{Chem.MolToSmiles(b)}"
-    unmapped = r.GetNumAtoms() + p.GetNumAtoms() - 2 * len(ranked[0][2])
+    paired = ranked[0][2]
+    alone = ([a.GetAtomicNum() for a in r.GetAtoms() if a.GetIdx() not in paired]
+             + [a.GetAtomicNum() for a in p.GetAtoms() if a.GetIdx() not in set(paired.values())])
+    unmapped = sum(n != 1 for n in alone)
     return MinimalChangeResult(written(ranked[0][2]), n_changed, len(ranked), unmapped,
                                0.0 if unmapped or not exact else 1.0 / len(ranked),
-                               [written(x[2]) for x in ranked[1:10]])
+                               [written(x[2]) for x in ranked[1:10]], n_unmapped_h=alone.count(1))

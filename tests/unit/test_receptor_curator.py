@@ -125,11 +125,15 @@ def test_curation_rejects_dangling_bonds(holo, tmp_path):
     assert not (tmp_path / 'out/receptor.pdb').exists()
 
 
-def test_apo_mode_falls_back_to_protein_bbox(apo: Path, tmp_path: Path) -> None:
-    curate_receptor(apo, tmp_path / "out", source_mode="apo")
-    pocket = json.loads((tmp_path / "out" / "pocket.json").read_text())
-    # Protein atoms at x=0, x=2; MG at x=10 → centroid x ~= 4.0
-    assert pocket["pocket_center"][0] == pytest.approx(4.0, abs=1.0)
+def test_apo_mode_without_a_centre_stops(apo: Path, tmp_path: Path) -> None:
+    """It did, with a 20 A box at the centre of mass. Without a centre there is no pocket, so curation stops."""
+    from click.testing import CliRunner
+
+    from pairzyme.cli import cli
+
+    result = CliRunner().invoke(cli, ["curate", "--pdb", str(apo), "--mode", "apo", "--out", str(tmp_path / "out")])
+    assert result.exit_code != 0 and "--pocket-center" in result.output
+    assert not (tmp_path / "out" / "pocket.json").exists()
 
 
 def test_analogue_mode_drops_named_analogue(holo: Path, tmp_path: Path) -> None:
@@ -169,6 +173,6 @@ def test_product_mode_keeps_ligand_emits_stripped_copy(holo: Path, tmp_path: Pat
 def test_apo_mode_with_named_ligand_resname_raises_nothing(apo: Path, tmp_path: Path) -> None:
     # apo mode allows ligand_resnames=[] / None
     res = curate_receptor(
-        apo, tmp_path / "out", source_mode="apo", ligand_resnames=[]
+        apo, tmp_path / "out", source_mode="apo", ligand_resnames=[], pocket_center=(1.0, 2.0, 3.0)
     )
-    assert res.source_mode == "apo"
+    assert res.source_mode == "apo" and res.pocket_center == (1.0, 2.0, 3.0)

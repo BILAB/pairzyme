@@ -166,3 +166,106 @@ def test_scan_poses_substrate_side_angle(tmp_path):
     assert rows[0]["distance"] == pytest.approx(3.0)
     with pytest.raises(ValueError, match="outside"):
         scan_poses([str(pdbqt)], rec, "ASP:OD2", "[CX4]Cl", angle_ligand_index=2)
+
+
+def _write_poses(folder, smiles, poses):
+    """Models as gnina writes them: `poses` holds (affinity, coordinates of the heavy atoms in SMILES order)."""
+    symbols = [a.GetSymbol() for a in Chem.MolFromSmiles(smiles).GetAtoms()]
+    rows = " ".join(f"{i} {i}" for i in range(1, len(symbols) + 1))
+    text = []
+    for k, (affinity, xyz) in enumerate(poses, start=1):
+        text += [f"MODEL {k}", f"REMARK minimizedAffinity {affinity}", f"REMARK SMILES {smiles}",
+                 f"REMARK SMILES IDX {rows}"]
+        text += [f"HETATM{i:5d} {el:>2}{i:<2} UNL X   1    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00     0.000 {el}"
+                 for i, (el, (x, y, z)) in enumerate(zip(symbols, xyz), start=1)]
+        text.append("ENDMDL")
+    (folder / "_multipass").mkdir(parents=True)
+    path = folder / "_multipass" / "multipass_seed1.pdbqt"
+    path.write_text("\n".join(text) + "\n")
+    return path
+
+
+def _measure(points, i, j, k=None):
+    """Distance i-j, or the angle i-j-k, from RDKit."""
+    from rdkit.Chem import rdMolTransforms
+    from rdkit.Geometry import Point3D
+
+    conf = Chem.Conformer(len(points))
+    for n, p in enumerate(points):
+        conf.SetAtomPosition(n, Point3D(*map(float, p)))
+    return (rdMolTransforms.GetBondLength(conf, i, j) if k is None else rdMolTransforms.GetAngleDeg(conf, i, j, k))
+
+
+def _select(tmp_path, receptor, *args):
+    import json
+
+    (tmp_path / "rec.pdb").write_text(receptor)
+    out = tmp_path / "sel"
+    result = CliRunner().invoke(cli, ["select-pose", "--docked", str(tmp_path), "--receptor", str(tmp_path / "rec.pdb"),
+                                      "--out", str(out), *args])
+    return result, json.loads((out / "poses.json").read_text()), json.loads((out / "selection.json").read_text())
+
+
+ASP = ("ATOM      1  CG  ASP A 124      -0.620   1.080   0.000  1.00  0.00           C\n"
+       "ATOM      2  OD2 ASP A 124       0.000   0.000   0.000  1.00  0.00           O\nEND\n")
+SN2 = ("--receptor-atom", "ASP:OD2", "--ligand-smarts", "[CX4]Cl", "--angle-ligand-index", "1")
+
+
+def test_distance_and_angle_belong_to_the_atom_that_can_react(tmp_path):
+    """1,2-Dichloroethane: C2 (3.40 A) is attacked in line, C3 is closer (3.36 A) but attacked from the side."""
+    in_line = [(5.172, 0.186, 0.0), (3.4, 0.0, 0.0), (3.025, -1.468, -0.05), (1.254, -1.655, -0.05)]
+    side = [(4.891, 1.543, 0.0), (4.0, 0.0, 0.0), (4.92, -1.139, -0.394), (4.03, -2.682, -0.394)]
+    points = [(0, 0, 0), *in_line]
+    expected = {1: (_measure(points, 0, 2), _measure(points, 0, 2, 1)), 2: (_measure(points, 0, 3), _measure(points, 0, 3, 4))}
+    assert expected[2][0] < expected[1][0] and expected[1][1] > 170 and expected[2][1] < 40
+    _write_poses(tmp_path, "ClCCCl", [(-3.0, side), (-5.2, in_line)])
+    result, rows, chosen = _select(tmp_path, ASP, *SN2)
+    assert result.exit_code == 0, result.output
+    assert chosen["chosen"]["mode"] == 2 and chosen["n_kept"] == 1
+    assert (rows[1]["distance"], rows[1]["angle"]) == pytest.approx(expected[1], abs=0.05)
+    assert {a["smiles_atom"]: (a["distance"], a["angle"]) for a in rows[1]["acceptors"]} == {
+        i: pytest.approx(v, abs=0.05) for i, v in expected.items()}
+
+
+def test_equivalent_acceptors_with_the_angle_at_the_receptor(tmp_path):
+    """Methyl transfer from SAM to a carboxylate: the O closer to CE is not the one in line with SD-CE."""
+    sam = ("HETATM    1  SD  SAM A 300      -1.800   0.000   0.000  1.00  0.00           S\n"
+           "HETATM    2  CE  SAM A 300       0.000   0.000   0.000  1.00  0.00           C\nEND\n")
+    acetate = [(3.9, 2.9, 0.3), (2.85, 1.9, 0.1), (1.72, 2.4, -0.1), (3.05, 0.6, 0.1)]     # CH3, C, O, O-
+    points = [(-1.8, 0, 0), (0, 0, 0), *acetate]
+    near, far = ((_measure(points, 1, k), _measure(points, 0, 1, k)) for k in (4, 5))
+    assert near[0] < far[0] < 5 and near[1] < 130 and far[1] > 165
+    _write_poses(tmp_path, "CC(=O)[O-]", [(-5.0, acetate)])
+    result, rows, _ = _select(tmp_path, sam, "--receptor-atom", "SAM:CE", "--angle-atom", "SAM:SD",
+                              "--ligand-smarts", "[OX1,OX1-]~C~[OX1,OX1-]")
+    assert result.exit_code == 0, result.output
+    assert (rows[0]["distance"], rows[0]["angle"]) == pytest.approx(far, abs=0.05)
+
+
+def _dichloromethane(distance, angle):
+    """C at ``distance`` on x from OD2, with Cl2 at ``angle`` (OD2...C-Cl)."""
+    t = np.radians(180 - angle)
+    c = np.array([distance, 0.0, 0.0])
+    leaving = np.array([np.cos(t), np.sin(t), 0])
+    other = np.cos(1.95) * leaving + np.sin(1.95) * np.array([0, 0, 1])      # Cl-C-Cl 112 degrees
+    return [tuple(c + 1.77 * leaving), tuple(c), tuple(c + 1.77 * other)]
+
+
+def test_the_angle_filters_and_the_score_ranks(tmp_path):
+    poses = [(-0.4, _dichloromethane(4.95, 174)), (-7.5, _dichloromethane(3.2, 168)),
+             (-9.0, _dichloromethane(3.1, 148)), (-7.4, _dichloromethane(4.6, 170)), (-7.9, _dichloromethane(2.3, 172))]
+    _write_poses(tmp_path, "ClCCl", poses)
+    result, rows, chosen = _select(tmp_path, ASP, *SN2)
+    assert result.exit_code == 0, result.output
+    # affinity + |d - 3.0|: 1.55, -7.3, (148 deg), -5.8, -7.2
+    assert [r["score"] for r in rows] == pytest.approx([1.55, -7.3, -8.9, -5.8, -7.2], abs=0.01)
+    assert chosen["chosen"]["mode"] == 2 and chosen["n_kept"] == 4 and chosen["min_angle"] == 150
+
+
+def test_no_pose_in_line_stops_and_names_the_largest_angle(tmp_path):
+    _write_poses(tmp_path, "ClCCl", [(-7.5, _dichloromethane(3.2, 110)), (-7.0, _dichloromethane(3.2, 140))])
+    result, _, chosen = _select(tmp_path, ASP, *SN2)
+    assert result.exit_code == 1 and chosen["chosen"] is None and "140.0 deg" in result.output
+    assert not (tmp_path / "sel" / "complex.pdb").exists()
+    result, _, chosen = _select(tmp_path, ASP, *SN2, "--min-angle", "100")
+    assert result.exit_code == 0 and chosen["chosen"]["mode"] == 1

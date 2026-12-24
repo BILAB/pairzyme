@@ -5,15 +5,18 @@
 | Mode | Input | Ligand action | Pocket source |
 |---|---|---|---|
 | `af3` | AF3 / Boltz / Chai output complex | drop | ligand centroid |
-| `apo` | apo crystal / homology model | none | `--pocket-center` (or protein bbox) |
+| `apo` | apo crystal / homology model | none | `--pocket-center` (required), with a 20 Å box |
 | `analogue` | crystal with substrate analogue | drop analogue | analogue centroid |
 | `homologue` | superposed homologue with bound ligand | drop ligand | ligand centroid |
-| `product` | product-only crystal | **keep** ligand | ligand centroid + stripped sibling |
+| `product` | product-only crystal | **keep** ligand | ligand centroid |
 
-Curation keeps the protein, the residues on the keep list and, with `--keep-waters`, the waters:
+`receptor.pdb` holds the ligand only in `product` mode. `stripped.pdb` is the same structure without the ligand, so it is the receptor to dock into; metals and cofactors stay in both.
 
-- Common metal ions and cofactors are on the keep list; add others with `--keep-resname`, and remove residues with `--drop-resname`. Every other residue that was removed is reported and listed in `pocket.json`.
-- Disulfides, and the bonds inside kept residues, are carried over. Coordination bonds to metals are accepted. Any other bond between residues stops the curation, because the receptor would lose it.
+Curation keeps everything but the ligand and the waters (`--keep-waters` keeps these, too):
+
+- Name the ligand with `--ligand`. Without it, the structure must hold one molecule besides protein, water and ions; if there are several, curation stops and lists them, because the name of a molecule does not tell a substrate from a cofactor or an additive. A single molecule is also not taken if it is bonded to the protein or is a common additive or cofactor. `--keep-resname` names a molecule as part of the enzyme, which leaves the others as candidates.
+- Metals, cofactors and additives stay and are listed. Remove what is not part of the enzyme with `--drop-resname`, such as glycerol in the pocket; `pocket.json` lists what was removed and the bonds that this cut.
+- Disulfides, and the bonds inside kept residues, are carried over, for mmCIF also the bond orders of its component table. Aromatic, delocalized and pi bonds become single and double bonds, for which the table should name the hydrogens and charges; if no arrangement fits, a warning says that the bonds are left out. Coordination bonds to metals are accepted. Any other bond between residues stops the curation, because the receptor would lose it.
 - Of the alternate locations of a residue, the most complete one is kept, and of equally complete ones the one with the highest occupancy.
 - A file with several models is refused; write the model to use to its own file.
 - A modified amino acid stops the curation unless you keep or drop it by name, because removing it would cut the chain.

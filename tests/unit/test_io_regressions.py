@@ -13,6 +13,7 @@ import gemmi
 import pytest
 import yaml
 from rdkit import Chem
+from rdkit.Chem import AllChem
 
 from pairzyme.backends.boltz import BoltzBackend
 from pairzyme.cli import cli
@@ -183,6 +184,42 @@ def test_handoff_matches_elements_and_neighbours_for_each_map(tmp_path):
         assert result["status"] == status
 
 
+@pytest.mark.parametrize("mapped, swap", [
+    ("[CH3:1][C:2](=[O:3])[OH:4]", (3, 4)),                                        # acid: C=O and C-OH
+    ("[CH3:1][C:2](=[NH:3])[NH2:4]", (3, 4)),                                      # amidine
+    ("[CH3:1][O:2][P:3](=[O:4])([OH:5])[O-:6]", (5, 6)),                           # OH and O-, both single bonds
+    ("[CH2:1]=[CH:2][CH:3]([OH:4])[CH2:5][CH3:6]", ((1, 6), (2, 5))),              # vinyl and ethyl arms
+    ("[cH:1]1[cH:2][nH:3][cH:4][n:5]1", None)])
+def test_handoff_compares_bond_orders_and_charges_for_each_map(tmp_path, mapped, swap):
+    mol = Chem.MolFromSmiles(mapped)
+    number = {a.GetIdx(): a.GetAtomMapNum() for a in mol.GetAtoms()}
+    plain = Chem.Mol(mol)
+    for a in plain.GetAtoms():
+        a.SetAtomMapNum(0)
+    mol = Chem.AddHs(plain)
+    assert AllChem.EmbedMolecule(mol, randomSeed=2) == 0
+    text = PROTEIN.replace("20.000", "40.000") + "".join(
+        f"{ln[:46]}{p[2]:8.3f}{ln[54:]}" for ln, p in (
+            (atom(a.GetIdx() + 2, f"{a.GetSymbol()}{a.GetIdx() + 1}", "LIG", "X", 1, p[0], a.GetSymbol(), y=p[1]), p)
+            for a, p in zip(mol.GetAtoms(), mol.GetConformer().GetPositions())))
+    smiles = Chem.MolToSmiles(plain)
+    add_ligand_conect(put(tmp_path, "plain.pdb", text + "END\n"), tmp_path / "c.pdb", [f"LIG:{smiles}"])
+    component = {"residue": "X:1", "resname": "LIG", "part_of_protein": False, "smiles": smiles, "mapped_smiles": mapped}
+    pairs = [] if swap is None else [swap] if isinstance(swap[0], int) else list(swap)
+    exchanged = {x: y for a, b in pairs for x, y in ((a, b), (b, a))}
+    for name, maps, status in (("right", {}, "candidate_for_review"), ("swapped", exchanged, "rejected")):
+        if name == "swapped" and swap is None:
+            continue
+        component["atoms"] = [{"name": f"{a.GetSymbol()}{i + 1}", "map": maps.get(number[i], number[i])}
+                              for i, a in enumerate(plain.GetAtoms())]
+        result = prepare_handoff(tmp_path / "c.pdb", None, tmp_path / name, components=[component])
+        checks = json.loads((tmp_path / name / "validation.json").read_text())["components"][0]
+        assert result["status"] == status, checks["failed"]
+        if name == "swapped":
+            wrong = checks["failed"]["atom_table"]["bond_orders_or_charges"]
+            assert {number[int(n[1:]) - 1] for n in wrong} >= set(exchanged)
+
+
 def test_curate_to_mdflow_preserves_hybrid36_residue_numbers(tmp_path):
     path = put(tmp_path, "seed.pdb", PROTEIN + atom(2, "CA", "HIS", "A", 2, 0, "C", icode="B", het=False)
                + atom(3, "CA", "HIS", "A", -7, 5, "C", het=False) + "END\n")
@@ -193,7 +230,7 @@ def test_curate_to_mdflow_preserves_hybrid36_residue_numbers(tmp_path):
             residue.seqid = gemmi.SeqId(9999 + residue.seqid.num, residue.seqid.icode)
     cif = tmp_path / "large.cif"
     structure.make_mmcif_document().write_file(str(cif))
-    curated = curate_receptor(cif, tmp_path / "curated", source_mode="apo")
+    curated = curate_receptor(cif, tmp_path / "curated", source_mode="apo", pocket_center=(0, 0, 0))
     out = tmp_path / "md"
     build_mdflow_input(spec(tmp_path, curated.receptor_pdb), out)
     written = gemmi.read_structure(str(out / "complex_md.pdb"))
@@ -232,7 +269,7 @@ def test_curation_uses_link_atom_elements_in_pdb_and_cif(tmp_path):
     pdb = put(tmp_path, "heme.pdb", link + asp + heme + "END\n")
     cif = cif_from(pdb, tmp_path / "heme.cif")
     for source in (pdb, cif):
-        out = curate_receptor(source, tmp_path / source.suffix[1:], source_mode="apo", keep_static=["HEM"])
+        out = curate_receptor(source, tmp_path / source.suffix[1:], source_mode="apo", pocket_center=(0, 0, 0), keep_static=["HEM"])
         assert sum(ln.startswith("LINK") for ln in out.receptor_pdb.read_text().splitlines()) == 1
 
 
@@ -276,12 +313,40 @@ def test_metal_donor_clearance_matches_validate(tmp_path):
 
 
 def test_linked_validation_uses_peptide_bond_not_residue_number(tmp_path):
-    flank = atom(6, "N", "GLY", "A", 40, 2.7, "N", y=1.4, het=False)
+    # 1.33 A from C, 2.2 A from O: the angles of a peptide bond
+    flank = atom(6, "N", "GLY", "A", 40, 2.06, "N", y=0.25, het=False)
     pdb = put(tmp_path, "gap.pdb", LINK_GLY + flank + GLY_BONDS + "END\n")
     assert validate_component(pdb, "NCC=O", "A:20", linked=True)["ok"]
-    impostor = atom(6, "O", "GLY", "A", 21, 2.7, "O", y=1.4, het=False)
+    impostor = atom(6, "O", "GLY", "A", 21, 2.06, "O", y=0.25, het=False)
     pdb = put(tmp_path, "number_only.pdb", LINK_GLY + impostor + GLY_BONDS + "END\n")
     assert "clash" in validate_component(pdb, "NCC=O", "A:20", linked=True)["failed"]
+
+
+@pytest.mark.parametrize("name, el, x, y, record, clash", [
+    ("N", "N", 1.6, 1.2, "", True),                       # 0.28 A from C: no peptide bond
+    ("N", "N", 2.06, 0.25, "", False),                    # peptide bond, 1.33 A
+    ("CA", "C", 2.06, 0.25, "", True),                    # not the atom that a peptide bond joins
+    ("SG", "S", 0.0, 3.2, "CONECT    3    6\n", False),   # recorded bond to CA, 1.8 A
+    ("SG", "S", 0.0, 3.2, "", True),                      # the same place without a bond
+    ("SG", "S", 0.0, 1.8, "CONECT    3    6\n", True),    # recorded, but at an impossible distance
+])
+def test_only_the_bond_to_a_neighbouring_residue_is_no_clash(tmp_path, name, el, x, y, record, clash):
+    neighbour = atom(6, name, "CYS" if el == "S" else "GLY", "A", 21, x, el, y=y, het=False)
+    result = validate_component(put(tmp_path, "a.pdb", LINK_GLY + neighbour + GLY_BONDS + record + "END\n"),
+                                "NCC=O", "A:20", linked=True)
+    own = {"N": (0, 0), "CA": (0, 1.4), "C": (1.4, 1.4), "O": (2, 2.4)}
+    closest = min(((x - a) ** 2 + (y - b) ** 2) ** 0.5 for a, b in own.values())
+    assert ("clash" in result["failed"]) == clash and result["ok"] != clash
+    if clash:
+        assert result["failed"]["clash"]["closest_A"] == pytest.approx(closest, abs=0.002)
+
+
+def test_other_atoms_of_a_bonded_residue_can_clash(tmp_path):
+    """The next residue is bonded by N, and its CB lies on the O of the checked residue."""
+    neighbour = (atom(6, "N", "ALA", "A", 21, 2.06, "N", y=0.25, het=False)
+                 + atom(7, "CB", "ALA", "A", 21, 2.9, "C", y=2.9, het=False))
+    result = validate_component(put(tmp_path, "a.pdb", LINK_GLY + neighbour + GLY_BONDS + "END\n"), "NCC=O", "A:20", linked=True)
+    assert result["failed"] == {"clash": {"closest_A": pytest.approx(1.03, abs=0.01)}}
 
 
 def test_predict_collect_counts_failures_and_preserves_scores(tmp_path):
@@ -379,3 +444,174 @@ def test_validate_cofactor_accepts_chain_number_and_insertion_code(tmp_path):
         check = next(c for c in json.loads(result.stdout)["checks"] if c["name"] == "nac_distance")
         assert check["details"]["closest_3_aa"] == [distance]
     assert invoke(*args, "--cofactor-resseq", "7").exit_code == 1
+
+
+def _hybrid(number):
+    """The five-column serial that gemmi writes for this number."""
+    structure = gemmi.read_pdb_string(PROTEIN + "END\n")
+    structure[0][0][0][0].serial = number
+    options = gemmi.PdbWriteOptions()
+    options.preserve_serial = True
+    return next(ln[6:11] for ln in structure.make_pdb_string(options).splitlines() if ln.startswith("ATOM"))
+
+
+def test_hybrid36_atom_serials_in_every_command_that_writes_bonds(tmp_path):
+    serial = {i: _hybrid(99998 + i) for i in range(1, 11)}
+    assert serial[1] == "99999" and serial[2] == "A0000"
+    mol = Chem.AddHs(Chem.MolFromSmiles("CC=O"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=1) == 0
+    lines = [atom(1, f"{a.GetSymbol()}{a.GetIdx() + 1}", "LIG", "X", 1, p[0], a.GetSymbol(), y=p[1])
+             for a, p in zip(mol.GetAtoms(), mol.GetConformer().GetPositions())]
+    lines = [f"{ln[:6]}{serial[i]}{ln[11:46]}{p[2]:8.3f}{ln[54:]}" for i, (ln, p) in enumerate(
+        zip(lines, mol.GetConformer().GetPositions()), start=1)]
+    source = put(tmp_path, "in.pdb", PROTEIN + "".join(lines) + "END\n")
+
+    def bonds(path):
+        """Bonds of the CONECT records by atom name, with the serials decoded by gemmi."""
+        atoms = {a.atom.serial: a.atom.name for a in gemmi.read_structure(str(path))[0].all()}
+        decode = {_hybrid(n): n for n in atoms}
+        out = {}
+        for ln in path.read_text().splitlines():
+            if ln.startswith("CONECT"):
+                a, *others = (atoms[decode[ln[i:i + 5]]] for i in range(6, len(ln.rstrip()), 5))
+                for b in others:
+                    out[frozenset((a, b))] = out.get(frozenset((a, b)), 0) + 1
+        return out
+    expected = {frozenset(f"{a.GetSymbol()}{a.GetIdx() + 1}" for a in (b.GetBeginAtom(), b.GetEndAtom())):
+                int(b.GetBondTypeAsDouble()) for b in mol.GetBonds()}
+    linked = tmp_path / "bonds.pdb"
+    result = invoke("add-ligand-conect", "--pdb-in", source, "--pdb-out", linked, "--residue", "LIG:CC=O")
+    assert result.exit_code == 0 and bonds(linked) == expected, result.output
+    assert invoke("validate", "--complex-pdb", linked, "--smiles", "CC=O").exit_code == 0
+    result = invoke("curate", "--pdb", linked, "--mode", "product", "--verify-smiles", "CC=O", "--out", tmp_path / "cur")
+    assert result.exit_code == 0 and bonds(tmp_path / "cur/receptor.pdb") == expected, result.output
+    result = invoke("cofactor-state", "--pdb", linked, "--resseq", "X:1", "--resname", "LIG", "--smiles", "CCO",
+                    "--out-resname", "EOH", "--out", tmp_path / "state.pdb")
+    assert result.exit_code == 0, result.output
+    assert sorted(bonds(tmp_path / "state.pdb").values()) == [1] * 8      # the bonds of ethanol
+
+
+def test_select_pose_continues_hybrid36_serials(tmp_path):
+    receptor = put(tmp_path, "rec.pdb", PROTEIN.replace("    1", _hybrid(99999), 1) + "END\n")
+    pdbqt(tmp_path, "multipass_seed1.pdbqt", 23)
+    result = invoke("select-pose", "--docked", tmp_path, "--receptor", receptor, "--receptor-atom", "A:1:CA",
+                    "--ligand-smarts", "C", "--out", tmp_path / "out")
+    assert result.exit_code == 0, result.output
+    written = [a.atom.serial for a in gemmi.read_structure(str(tmp_path / "out/complex.pdb"))[0].all()]
+    assert written == list(range(99999, 99999 + len(written))) and len(written) == 6
+
+
+@pytest.mark.parametrize("smiles, aromatic", [
+    ("CC(=O)O", False), ("Cc1ncc(COP(=O)(O)O)c(C=O)c1O", False), ("Cc1ncc(COP(=O)(O)O)c(C=O)c1O", True),
+    ("NC(=O)c1ccc[n+](C)c1", True)])
+@pytest.mark.parametrize("selection", [(), ("--chain", "X")])
+def test_curation_keeps_the_bond_table_of_mmcif(tmp_path, smiles, aromatic, selection):
+    """The table names the bonds of the component; the coordinates alone have no bond orders."""
+    mol = Chem.RemoveHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    orders = Chem.Mol(mol)
+    if not aromatic:
+        Chem.Kekulize(orders, clearAromaticFlags=True)
+    names = [f"{a.GetSymbol()}{a.GetIdx() + 1}" for a in mol.GetAtoms()]
+    text = "".join(atom(i + 2, names[i], "LIG", "X", 1, p[0], a.GetSymbol(), y=p[1],
+                        charge=f"{a.GetFormalCharge()}+" if a.GetFormalCharge() else "")
+                   for i, (a, p) in enumerate(zip(mol.GetAtoms(), mol.GetConformer().GetPositions())))
+    document = gemmi.read_structure(str(put(tmp_path, "a.pdb", PROTEIN + text + "END\n"))).make_mmcif_document()
+    table = document.sole_block().init_loop("_chem_comp_bond.", ["comp_id", "atom_id_1", "atom_id_2", "value_order"])
+    word = {1.0: "SING", 2.0: "DOUB", 1.5: "AROM"}
+    for b in orders.GetBonds():
+        table.add_row(["LIG", names[b.GetBeginAtomIdx()], names[b.GetEndAtomIdx()], word[b.GetBondTypeAsDouble()]])
+    document.write_file(str(tmp_path / "a.cif"))
+    result = invoke("curate", "--pdb", tmp_path / "a.cif", "--mode", "product", "--verify-smiles", smiles,
+                    "--out", tmp_path / "out", *selection)
+    assert result.exit_code == 0, result.output
+    kept = Chem.MolFromPDBFile(str(tmp_path / "out/receptor.pdb"), proximityBonding=False)
+    ligand = max(Chem.GetMolFrags(kept, asMols=True), key=lambda m: m.GetNumAtoms())
+    assert Chem.MolToSmiles(ligand) == Chem.MolToSmiles(mol)
+
+
+def _mmcif(root, smiles, word, *, table_hydrogens=True, table_charges=True, name="LIG"):
+    """A complex with the component table of ``smiles``, whose bonds are named by ``word(bond)``."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(mol, randomSeed=1) == 0
+    names = [f"{a.GetSymbol()}{a.GetIdx() + 1}" for a in mol.GetAtoms()]
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    text = "".join(f"{ln[:46]}{p[2]:8.3f}{ln[54:]}" for ln, p in (
+        (atom(i + 2, names[i], name, "X", 1, p[0], mol.GetAtomWithIdx(i).GetSymbol(), y=p[1]), p)
+        for i, p in enumerate(mol.GetConformer().GetPositions()) if i in heavy))
+    document = gemmi.read_structure(str(put(root, "a.pdb", PROTEIN + text + "END\n"))).make_mmcif_document()
+    atoms = document.sole_block().init_loop("_chem_comp_atom.", ["comp_id", "atom_id", "type_symbol", "charge"])
+    for a in mol.GetAtoms():
+        if table_hydrogens or a.GetIdx() in heavy:
+            atoms.add_row([name, names[a.GetIdx()], a.GetSymbol(), str(a.GetFormalCharge()) if table_charges else "?"])
+    bonds = document.sole_block().init_loop("_chem_comp_bond.", ["comp_id", "atom_id_1", "atom_id_2", "value_order"])
+    for b in mol.GetBonds():
+        i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        if table_hydrogens or {i, j} <= set(heavy):
+            bonds.add_row([name, names[i], names[j], word(b)])
+    document.write_file(str(root / "a.cif"))
+    return root / "a.cif"
+
+
+def _delocalized(value, terminal=True):
+    """Aromatic bonds and those of carboxylates, phosphates, nitro and guanidinium groups are ``value``."""
+    def word(b):
+        ends = (b.GetBeginAtom(), b.GetEndAtom())
+        plain = {1.0: "SING", 2.0: "DOUB", 3.0: "TRIP"}
+        if b.GetIsAromatic():
+            return value
+        if terminal and "H" not in {a.GetSymbol() for a in ends}:
+            for centre, end in (ends, ends[::-1]):
+                heavy = [n for n in centre.GetNeighbors() if n.GetAtomicNum() > 1 and n.GetSymbol() == end.GetSymbol()
+                         and n.GetDegree() - n.GetTotalNumHs(includeNeighbors=True) == 1]
+                order = {b.GetOwningMol().GetBondBetweenAtoms(centre.GetIdx(), n.GetIdx()).GetBondTypeAsDouble() for n in heavy}
+                if end.GetIdx() in {n.GetIdx() for n in heavy} and len(heavy) > 1 and 2.0 in order:
+                    return value
+        return plain[b.GetBondTypeAsDouble()]
+    return word
+
+
+@pytest.mark.parametrize("value", ["DELO", "AROM", "PI", "delo"])
+@pytest.mark.parametrize("smiles", [
+    "c1ccccc1", "Oc1ccccc1", "CC(=O)[O-]", "O=C([O-])c1ccc[nH]1", "Cc1c[nH]cn1", "O=[N+]([O-])c1ccccc1",
+    "NC(=[NH2+])NC", "COP(=O)([O-])[O-]", "CS(=O)(=O)[O-]", "NC(=O)c1ccc[n+](C)c1", "Cc1ncc(C)s1", "Nc1ncnc2c1ncn2C",
+    "COP(=O)(O)[O-]", "O=S([O-])CCN"])
+def test_curation_writes_delocalized_bonds_of_mmcif_as_a_valid_molecule(tmp_path, smiles, value):
+    path = _mmcif(tmp_path, smiles, _delocalized(value))
+    assert value in path.read_text()
+    result = invoke("curate", "--pdb", path, "--mode", "product", "--verify-smiles", smiles, "--out", tmp_path / "out")
+    assert result.exit_code == 0, result.output
+    kept = Chem.MolFromPDBFile(str(tmp_path / "out/receptor.pdb"), proximityBonding=False)
+    ligand = max(Chem.GetMolFrags(kept, asMols=True), key=lambda m: m.GetNumAtoms())
+    assert Chem.MolToSmiles(ligand, isomericSmiles=False) == Chem.CanonSmiles(smiles)
+
+
+@pytest.mark.parametrize("smiles", ["c1ccccc1", "Oc1ccccc1", "c1ccncc1", "c1cc[nH]c1", "c1ccoc1", "Cc1ccc2ccccc2c1"])
+@pytest.mark.parametrize("value", ["DELO", "AROM"])
+def test_delocalized_rings_without_hydrogens_or_charges(tmp_path, smiles, value):
+    path = _mmcif(tmp_path, smiles, _delocalized(value), table_hydrogens=False, table_charges=False)
+    result = invoke("curate", "--pdb", path, "--mode", "product", "--verify-smiles", smiles, "--out", tmp_path / "out")
+    assert result.exit_code == 0, result.output
+
+
+def test_other_values_of_the_mmcif_bond_order(tmp_path):
+    """The dictionary has sing, doub, trip, quad, arom, poly, delo and pi; `.` stands for the default, sing."""
+    def orders(root, smiles, word):
+        root.mkdir()
+        invoke("curate", "--pdb", _mmcif(root, smiles, word), "--mode", "product", "--ligand", "LIG", "--out", root / "out")
+        counts = {}
+        for ln in (root / "out/receptor.pdb").read_text().splitlines():
+            if ln.startswith("CONECT"):
+                a, *others = ln[6:].split()
+                counts.update({(a, b): others.count(b) for b in others})
+        return sorted(counts.values())
+    assert orders(tmp_path / "a", "CC#N", _delocalized("DELO")) == [1, 3]
+    assert orders(tmp_path / "b", "CCO", lambda b: ".") == [1, 1]
+    assert orders(tmp_path / "c", "CCO", lambda b: "POLY") == [1, 1]
+    assert orders(tmp_path / "d", "CC", lambda b: "QUAD" if b.GetBeginAtom().GetSymbol() == b.GetEndAtom().GetSymbol() else "SING") == [4]
+    # an unknown order, or a nitro group without charges, is not guessed
+    assert orders(tmp_path / "e", "CCO", lambda b: "?") == []
+    (tmp_path / "f").mkdir()
+    path = _mmcif(tmp_path / "f", "C[N+](=O)[O-]", _delocalized("DELO"), table_charges=False)
+    result = invoke("curate", "--pdb", path, "--mode", "product", "--verify-smiles", "C[N+](=O)[O-]", "--out", tmp_path / "f/out")
+    assert result.exit_code == 1

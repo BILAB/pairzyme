@@ -25,9 +25,9 @@ def _ligand_mol_from_pdb(
     from rdkit import Chem
 
     from ..validation.qmmm_oracle import parse_residue_id, residue_id
-    from ..validation.structure_io import detect_format, read_with_chain_names
+    from ..validation.structure_io import read_with_component_bonds, with_decimal_serials
 
-    text, shortened = read_with_chain_names(pdb_path)
+    text, shortened = read_with_component_bonds(pdb_path)
     selected = None
     if ":" in ligand_resname:
         chain, number, icode = parse_residue_id(ligand_resname)
@@ -52,47 +52,14 @@ def _ligand_mol_from_pdb(
                      if line[i:i + 5] in serials]
         if neighbors:
             keep_lines.append(line[:11] + "".join(neighbors))
-    cif_bonds = {}
-    if detect_format(pdb_path) == "cif":
-        import gemmi
-
-        component = keep_lines[0][17:20].strip()
-        block = gemmi.cif.read(str(pdb_path)).sole_block()
-        rows = block.find("_chem_comp_bond.", ["comp_id", "atom_id_1", "atom_id_2", "value_order"])
-        for row in rows:
-            name, a, b, order = map(gemmi.cif.as_string, row)
-            if name == component:
-                cif_bonds[a, b] = order.upper()
-    has_bonds = bool(cif_bonds) or any(line.startswith("CONECT") for line in keep_lines)
+    has_bonds = any(line.startswith("CONECT") for line in keep_lines)
     keep_lines.append("END")
-    block = "\n".join(keep_lines) + "\n"
-    mol = Chem.MolFromPDBBlock(block, sanitize=not cif_bonds, removeHs=False, proximityBonding=not has_bonds)
+    block = "\n".join(with_decimal_serials(keep_lines)) + "\n"
+    mol = Chem.MolFromPDBBlock(block, removeHs=False, proximityBonding=not has_bonds)
     if mol is None:
         raise ValueError(
             f"RDKit failed to parse ligand {ligand_resname!r}"
         )
-    if cif_bonds:
-        from rdkit.Chem import rdchem
-
-        bond_types = {"SING": rdchem.BondType.SINGLE, "DOUB": rdchem.BondType.DOUBLE,
-                      "TRIP": rdchem.BondType.TRIPLE, "AROM": rdchem.BondType.AROMATIC,
-                      "QUAD": rdchem.BondType.QUADRUPLE}
-        indexed = {a.GetPDBResidueInfo().GetName().strip(): a.GetIdx() for a in mol.GetAtoms()}
-        editable = Chem.RWMol(mol)
-        for (a, b), order in cif_bonds.items():
-            if a not in indexed or b not in indexed:
-                continue
-            i, j = indexed[a], indexed[b]
-            if order not in bond_types:
-                raise ValueError(f"ligand {ligand_resname!r}: unsupported mmCIF bond order {order!r}")
-            bond = editable.GetBondBetweenAtoms(i, j)
-            if bond is None:
-                editable.AddBond(i, j, bond_types[order])
-            else:
-                bond.SetBondType(bond_types[order])
-        mol = editable.GetMol()
-        Chem.SanitizeMol(mol)
-        Chem.AssignStereochemistryFrom3D(mol)
     return mol
 
 

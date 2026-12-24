@@ -29,7 +29,7 @@ import click
 from . import __version__
 from .defaults import (
     DEFAULT_HEAVY_ATOM_RMSD_THRESH_A,
-    DEFAULT_KEEP_STATIC_ENTITIES,
+    DEFAULT_IN_LINE_ANGLE_MIN_DEG,
     DEFAULT_RXN_CENTER_RMSD_THRESH_A,
 )
 
@@ -127,11 +127,21 @@ def mdflow_restraints_cli(input_dir: Path, prepared: Path, config: Path | None) 
     click.echo(json.dumps(result, indent=2))
 
 
-def _given_map(mapped: str) -> str:
-    """Check the map numbers that the user wrote: unique on each side, and the same element on both."""
+def _mapped_side(smiles: str):
+    """One side of a reaction SMILES; hydrogens with a map number stay atoms."""
     from rdkit import Chem
 
-    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>")]
+    from .aam.bond_changes import _read_mapped_smiles
+
+    mol = _read_mapped_smiles(smiles, ignore_h=False)
+    keep = Chem.RemoveHsParameters()
+    keep.removeMapped = False
+    return mol if mol is None else Chem.RemoveHs(mol, keep)
+
+
+def _given_map(mapped: str) -> str:
+    """Check the map numbers that the user wrote: unique on each side, and the same element on both."""
+    sides = [_mapped_side(s) for s in mapped.split(">>")]
     if len(sides) != 2 or None in sides:
         raise click.ClickException("--mapper given needs a valid reaction SMILES with map numbers")
     elements = []
@@ -158,7 +168,7 @@ def _number_all_atoms(mapped: str) -> str:
     """
     from rdkit import Chem
 
-    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>", 1)]
+    sides = [_mapped_side(s) for s in mapped.split(">>", 1)]
     if None in sides or all(a.GetAtomMapNum() for m in sides for a in m.GetAtoms()):
         return mapped
     number = max(a.GetAtomMapNum() for m in sides for a in m.GetAtoms())
@@ -204,6 +214,10 @@ def _map_payload(reaction_smiles: str, mapper: str) -> dict:
         if result.n_unmapped:
             click.echo(f"map: {result.n_unmapped} heavy atoms have no partner; add the missing molecules "
                        "(leaving group, water) to the reaction SMILES", err=True)
+        if result.n_unmapped_h:
+            click.echo(f"map: {result.n_unmapped_h} hydrogen(s) written as an atom of their own, such as [H+], are part of "
+                       "a molecule on the other side; the mapping does not say where they go. To follow a proton, write "
+                       "it with a map number on both sides and use --mapper given", err=True)
         if result.alternatives:
             click.echo(f"map: {len(result.alternatives)} other mappings change as few bonds; the structures alone do "
                        "not decide between them. Compare `bond_changes` with the known mechanism and take the "
@@ -435,7 +449,7 @@ def _predict_collect(out_dir: Path, inputs: tuple[Path, ...],
 )
 @click.option(
     "--ligand-resname", default=None,
-    help="ligand 3-letter resname for collect step; auto-detected if omitted",
+    help="ligand 3-letter resname for collect step; needed if a model holds several molecules",
 )
 def predict(
     extra_inputs: tuple[Path, ...],
@@ -610,12 +624,12 @@ def _build(config_path: Path, out_dir: Path, *, reactive_dock: str | None = None
     "--ligand",
     "ligand_resname",
     default=None,
-    help="ligand 3-letter resname; auto-detected when omitted",
+    help="ligand 3-letter resname; needed if the structure holds several molecules",
 )
 @click.option(
     "--pocket-center",
     default=None,
-    help="apo-mode pocket centre 'x,y,z' (Å); ignored for other modes",
+    help="pocket centre 'x,y,z' (Å); required for apo mode, ignored for other modes",
 )
 @click.option(
     "--verify-smiles",
@@ -627,7 +641,7 @@ def _build(config_path: Path, out_dir: Path, *, reactive_dock: str | None = None
 @click.option("--ligand-residue", default=None, metavar="CHAIN:RESSEQ",
               help="the copy of the ligand that marks the pocket, if there are several (default: the first)")
 @click.option("--keep-resname", "keep_resnames", multiple=True,
-              help="also keep this cofactor/ion residue (added to the default list, e.g. NAP)")
+              help="part of the enzyme: a cofactor that is not the ligand (e.g. NAP), or a modified amino acid")
 @click.option("--drop-resname", "drop_resnames", multiple=True,
               help="remove this residue first, with its LINK records (e.g. BME, a second-site ion)")
 @click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path))
@@ -670,8 +684,7 @@ def curate(
             chain=chain,
             ligand_residue=ligand_residue,
             drop_resnames=list(drop_resnames),
-            keep_static=(None if not keep_resnames else
-                         [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
+            keep_static=[r.upper() for r in keep_resnames],
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -688,10 +701,9 @@ def curate(
     for key in ("other_residues_removed", "altloc_residues_resolved", "selenomethionine_to_methionine",
                 "bonds_to_removed_residues", "other_copies_of_ligand"):
         payload[key] = pocket[key]
-    if pocket["other_residues_removed"]:
-        click.echo("curate: removed residues not on the keep list: "
-                   + ", ".join(f"{k} ({v} atoms)" for k, v in pocket["other_residues_removed"].items())
-                   + "; pass --keep-resname to keep one", err=True)
+    if res.static_entities_kept:
+        click.echo("curate: kept with the protein: " + ", ".join(res.static_entities_kept)
+                   + "; remove what is not part of the enzyme with --drop-resname", err=True)
     if verify_smiles:
         from .aam.atom_order import verify_ligand_atom_order
 
@@ -990,7 +1002,9 @@ def run(
         if final is not None:
             validation = _validate_endpoints(final, payload["mapped_smiles"])
             if not validation["overall_ok"]:
-                problem = "a complex failed the validation"
+                missing = [s for s, e in validation["endpoints"].items() if e["status"] == "missing"]
+                problem = (f"the build result has no complex of state {', '.join(missing)}" if missing
+                           else "a complex failed the validation")
             result["complex_pdb_by_state"] = final["complex_pdb_by_state"]
             report += [f"- Complex {s}: {p}" for s, p in final["complex_pdb_by_state"].items()]
         validation_json = out_dir / "validate" / "validation.json"
@@ -1010,14 +1024,20 @@ def run(
 
 
 def _validate_endpoints(final: dict, mapped_smiles: dict[str, str]) -> dict:
-    """Check every molecule that the build placed, and that it placed all molecules of the reaction."""
+    """Check every molecule that the build placed, and that it placed all molecules of both states."""
     from rdkit import Chem
 
     from .validation.structure_check import validate_component
 
     endpoints = {}
-    for state, path in final["complex_pdb_by_state"].items():
-        built = final["components_by_state"][state]
+    paths, components = final["complex_pdb_by_state"], final["components_by_state"]
+    for state in dict.fromkeys([*mapped_smiles, *paths]):
+        path, built = paths.get(state), components.get(state)
+        if not path or not built:
+            endpoints[state] = {"complex_pdb": path and str(path), "reference_smiles": mapped_smiles.get(state),
+                                "components": [], "status": "missing",
+                                "reason": f"the build result has no {'molecules' if path else 'complex'} for state {state}"}
+            continue
         checks = [validate_component(Path(path), c["smiles"], c["residue"], linked=c["part_of_protein"]) for c in built]
         entry = {"complex_pdb": str(path), "reference_smiles": mapped_smiles.get(state), "components": checks,
                  "status": "passed" if all(c["ok"] for c in checks) else "failed"}
@@ -1757,10 +1777,11 @@ def cofactor_state_cli(pdb_in: Path, chain: str | None, resseq: str, resname: st
     """Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM).
 
     Matched atoms keep their crystal coordinates and names; only the missing
-    atoms are placed (constrained embedding, SMILES stereo enforced). Prints a
-    JSON report (mapping, added atoms with the closest protein heavy atom,
-    stereo check). Added atoms are not moved; review their contacts.
-    Exit status 1 if the stereo check of the written residue fails.
+    atoms are placed (constrained embedding, SMILES stereo enforced), where they
+    have the most room among all other heavy atoms. Prints a JSON report
+    (mapping, added atoms with the closest heavy atom of the protein and of
+    metals, ligands and waters, clashes, stereo check). Exit status 1 if the
+    stereo check of the written residue fails or an added atom clashes.
     """
     from .receptor.cofactor_state import build_cofactor_state
 
@@ -1772,7 +1793,7 @@ def cofactor_state_cli(pdb_in: Path, chain: str | None, resseq: str, resname: st
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(rep, indent=2))
-    raise SystemExit(0 if rep["stereo"]["ok"] else 1)
+    raise SystemExit(0 if rep["stereo"]["ok"] and not rep["clashes"] else 1)
 
 
 @cli.command("check-stereo")
@@ -1810,7 +1831,8 @@ def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
 @click.option("--receptor-atom", required=True,
               help='reactive receptor/cofactor atom, "RES:ATOM" or "CHAIN:RESSEQ:ATOM" (e.g. SAM:CE)')
 @click.option("--ligand-smarts", required=True,
-              help="SMARTS whose first atom is the reactive ligand atom (several equivalent atoms: the closest counts)")
+              help="SMARTS whose first atom is the reactive ligand atom (several equivalent atoms: distance and "
+                   "angle are measured for each, and the closest one that meets both limits counts)")
 @click.option("--angle-atom", default=None,
               help='atom bonded to --receptor-atom for the attack angle '
                    '(angle-atom - receptor-atom ... ligand-atom, e.g. SAM:SD)')
@@ -1820,22 +1842,26 @@ def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
                    "substrate, e.g. --ligand-smarts '[CX4]Cl' --angle-ligand-index 1 for OD2...C-Cl)")
 @click.option("--max-distance", type=float, default=5.0, show_default=True,
               help="keep poses with reactive distance <= this (A)")
+@click.option("--min-angle", type=float, default=None,
+              help="keep poses with an attack angle >= this (degrees), if an angle is measured "
+                   f"[default: {DEFAULT_IN_LINE_ANGLE_MIN_DEG:g}, for an in-line displacement]")
 @click.option("--min-clearance", type=float, default=2.0, show_default=True,
               help="minimum clearance (A) for heavy atoms. Metal-donor pairs use validate's cutoff.")
 @click.option("--max-affinity", type=float, default=0.0, show_default=True,
               help="keep poses whose gnina affinity (kcal/mol) is <= this")
-@click.option("--rank", type=click.Choice(["angle", "distance", "affinity"]),
-              default=None, help="order among kept poses (default: angle if --angle-atom, else distance)")
+@click.option("--rank", type=click.Choice(["score", "angle", "distance", "affinity"]),
+              default="score", show_default=True,
+              help="order among kept poses; score: affinity + 1 kcal/mol per A between the distance and 3.0 A")
 @click.option("--pose", "pose_key", default=None,
               help='write a pose by "FILE:SEED:MODE", or "SEED:MODE" if unique')
 @click.option("--resname", default="LIG", show_default=True, help="ligand residue name in the output")
 @click.option("--chain", default="X", show_default=True, help="ligand chain ID in the output")
 @click.option("--out", type=click.Path(path_type=Path), required=True, help="output dir")
 def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, angle_ligand_index,
-                    max_distance, min_clearance, max_affinity, rank, pose_key, resname, chain, out):
+                    max_distance, min_angle, min_clearance, max_affinity, rank, pose_key, resname, chain, out):
     """Measure every multiseed pose and write one as a receptor complex.
 
-    Writes ``poses.json`` (seed, mode, affinity, distance, angle, clearance
+    Writes ``poses.json`` (seed, mode, affinity, distance, angle, score, clearance
     for every pose), ``complex.pdb`` (receptor + pose with hydrogens and
     CONECT records whose bond orders come from the SMILES, ready for
     ``validate`` / ``handoff``) and ``selection.json``. Exit code 1 if no
@@ -1855,15 +1881,18 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
         raise click.ClickException(f"no _multipass/multipass_seed*.pdbqt under {docked}")
     if angle_atom and angle_ligand_index is not None:
         raise click.ClickException("give --angle-atom or --angle-ligand-index, not both")
+    has_angle = bool(angle_atom) or angle_ligand_index is not None
+    if not has_angle and (min_angle is not None or rank == "angle"):
+        raise click.UsageError("--min-angle and --rank angle need --angle-atom or --angle-ligand-index")
+    if has_angle and min_angle is None:
+        min_angle = DEFAULT_IN_LINE_ANGLE_MIN_DEG
     try:
         rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom,
-                                  angle_ligand_index)
+                                  angle_ligand_index, max_distance, min_angle)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     out.mkdir(parents=True, exist_ok=True)
     (out / "poses.json").write_text(json.dumps(rows, indent=1))
-    if rank is None:
-        rank = "angle" if (angle_atom or angle_ligand_index is not None) else "distance"
     if pose_key:
         parts = pose_key.rsplit(":", 2)
         try:
@@ -1878,11 +1907,12 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
                                      param_hint="--pose")
         pick = hits[0]
     else:
-        pick = choose(rows, max_distance, min_clearance, rank, max_affinity)
-    n_ok = sum(1 for r in rows if keep(r, max_distance, min_clearance, max_affinity))
+        pick = choose(rows, max_distance, min_clearance, rank, max_affinity, min_angle)
+    n_ok = sum(1 for r in rows if keep(r, max_distance, min_clearance, max_affinity, min_angle))
+    limit = f", angle >= {min_angle:g} deg" if has_angle else ""
     click.echo(f"select-pose: {len(rows)} poses from {len(files)} files; {n_ok} within "
-               f"{max_distance} A, non-coordination clearance > {min_clearance} A, affinity <= {max_affinity}")
-    sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance,
+               f"{max_distance} A{limit}, non-coordination clearance > {min_clearance} A, affinity <= {max_affinity}")
+    sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance, "min_angle": min_angle,
            "min_clearance": min_clearance, "max_affinity": max_affinity,
            "receptor_atom": receptor_atom,
            "angle_atom": angle_atom, "angle_ligand_index": angle_ligand_index,
@@ -1890,6 +1920,11 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
     if pick is None:
         (out / "selection.json").write_text(json.dumps(sel, indent=1))
         click.echo("  no pose passes the filters", err=True)
+        others = [r for r in rows if keep(r, max_distance, min_clearance, max_affinity)] if has_angle else []
+        if others:
+            click.echo(f"  {len(others)} pass without the angle; the largest angle is "
+                       f"{max(r['angle'] for r in others):.1f} deg. For an attack that is not in line, set "
+                       "--min-angle to the angle of the mechanism", err=True)
         sys.exit(1)
     info = write_complex(by_key[(pick["file"], pick["seed"], pick["mode"])], receptor, out / "complex.pdb",
                          resname=resname, chain=chain)

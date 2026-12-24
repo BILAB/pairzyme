@@ -11,12 +11,18 @@ from .validation.structure_check import validate_complex, validate_component
 
 
 def _check_atom_table(complex_pdb: Path, components: list[dict], checks: list[dict]) -> None:
-    """Compare the atom table with the residue and the mapped SMILES graph."""
+    """Compare the atom table with the residue and the mapped SMILES: elements, neighbours, bond orders, charges."""
     from collections import Counter
 
     from rdkit import Chem
 
-    from .validation.structure_check import _load_mol_from_pdb
+    from .validation.structure_check import _filter_by_chain, _load_mol_from_pdb
+
+    def roles(mol, number):
+        """{map number: (charge, bond orders to the heavy neighbours by map number)}; aromatic bonds are 1.5."""
+        return {number[a.GetIdx()]: (a.GetFormalCharge(), {
+            number[b.GetOtherAtomIdx(a.GetIdx())]: b.GetBondTypeAsDouble() for b in a.GetBonds()
+            if b.GetOtherAtomIdx(a.GetIdx()) in number}) for a in mol.GetAtoms() if a.GetIdx() in number}
 
     mol = _load_mol_from_pdb(complex_pdb, proximityBonding=False)
     present: dict[str, dict] = {}
@@ -57,6 +63,20 @@ def _check_atom_table(complex_pdb: Path, components: list[dict], checks: list[di
                 mismatched.append(name)
         if mismatched:
             problem["element_or_neighbours"] = sorted(mismatched)
+        elif any(ref_numbers) and not problem:
+            chain, number, icode = parse_residue_id(c["residue"])
+            residue = _filter_by_chain(mol, chain, f"{number}{icode}")
+            try:
+                Chem.SanitizeMol(residue)
+            except ValueError:
+                pass            # reported by the checks of the residue
+            else:
+                written = roles(residue, {a.GetIdx(): names[a.GetPDBResidueInfo().GetName().strip()]
+                                          for a in residue.GetAtoms() if a.GetAtomicNum() > 1})
+                wanted = roles(ref, {a.GetIdx(): a.GetAtomMapNum() for a in ref.GetAtoms() if a.GetAtomicNum() > 1})
+                wrong = sorted(name for name, m in names.items() if written[m] != wanted[m])
+                if wrong:
+                    problem["bond_orders_or_charges"] = wrong
         check["mapped_graph_checked"] = any(ref_numbers)
         if problem:
             check["ok"] = False

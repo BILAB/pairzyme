@@ -58,25 +58,40 @@ def _sequence_aligner():
     return align
 
 
-def frame_shift(pdb_a: Path, pdb_b: Path) -> float | None:
-    """Median CA distance between two structures as they are, without superposing them.
+_SAME_CHAIN = 0.5       # identical residues, of the shorter chain, in two structures of one protein
 
-    Chains are compared by sequence, not by name, and the closest pair of chains
-    counts, so a symmetric oligomer whose chains are named in another order is in
-    the same frame. None if the structures have no protein residues to compare.
+
+def frame_shift(pdb_a: Path, pdb_b: Path) -> float | None:
+    """Largest median CA distance between corresponding chains of two structures as they are,
+    without superposing them.
+
+    Chains correspond by sequence, not by name, each to one other. Of equal chains the closest
+    ones are paired, so a symmetric oligomer whose chains are named in another order is in the same
+    frame, and one with a displaced subunit is not. A chain without a counterpart is not compared.
+    None if the structures have no protein residues to compare.
     """
     import numpy as np
+    from scipy.optimize import linear_sum_assignment
 
     align = _sequence_aligner()
-    found = []
-    for seq_a, xyz_a in _chains(Path(pdb_a)).values():
-        for seq_b, xyz_b in _chains(Path(pdb_b)).values():
+    first, second = list(_chains(Path(pdb_a)).values()), list(_chains(Path(pdb_b)).values())
+    if not first or not second:
+        return None
+    identity, shift = np.zeros((len(first), len(second))), np.zeros((len(first), len(second)))
+    for i, (seq_a, xyz_a) in enumerate(first):
+        for j, (seq_b, xyz_b) in enumerate(second):
             pairs = align(seq_a, seq_b)
             if pairs:
-                p, q = np.array([xyz_a[i] for i, _ in pairs]), np.array([xyz_b[j] for _, j in pairs])
-                found.append((len(pairs), float(np.median(np.linalg.norm(p - q, axis=1)))))
-    longest = max((n for n, _ in found), default=0)
-    return min((shift for n, shift in found if 2 * n >= longest), default=None)
+                p, q = np.array([xyz_a[k] for k, _ in pairs]), np.array([xyz_b[k] for _, k in pairs])
+                identity[i, j] = sum(seq_a[k] == seq_b[m] for k, m in pairs) / min(len(seq_a), len(seq_b))
+                shift[i, j] = np.median(np.linalg.norm(p - q, axis=1))
+    if not identity.any():
+        return None
+    # a paralogous subunit is less similar than the counterpart; a homologue may be the only counterpart
+    counterpart = 0.9 * np.maximum(identity.max(axis=1, keepdims=True), identity.max(axis=0, keepdims=True))
+    same = identity >= np.maximum(counterpart, min(_SAME_CHAIN, 0.9 * identity.max()))
+    rows, columns = linear_sum_assignment(np.where(same, shift, 1e6))
+    return float(max(shift[i, j] for i, j in zip(rows, columns) if same[i, j]))
 
 
 def align_protein_backbone(mobile_pdb: Path, anchor_pdb: Path, *, near=None):

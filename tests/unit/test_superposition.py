@@ -87,3 +87,59 @@ def test_reactive_distance_does_not_assume_the_smiles_order(tmp_path):
         "bond_changes": [{"map_i": 1, "map_j": 5, "kind": "forming"}]}))
     d = compute_reactive_distance(tmp_path / "c.pdb", tmp_path / "m.json", "R")
     assert d["mean"] == pytest.approx(np.linalg.norm(p[0] - p[4]), abs=2e-3)
+
+
+def _protein(length, seed):
+    """A random chain: residue names and CA positions."""
+    rng = np.random.default_rng(seed)
+    letters = ["ALA", "ARG", "ASN", "ASP", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET", "PHE", "SER", "THR", "TRP", "TYR", "VAL"]
+    steps = rng.normal(size=(length, 3))
+    return [letters[i] for i in rng.integers(0, len(letters), length)], np.cumsum(
+        3.8 * steps / np.linalg.norm(steps, axis=1, keepdims=True), axis=0)
+
+
+def _complex(path, chains):
+    """``chains``: (chain name, residue names, CA positions)."""
+    lines = []
+    for chain, names, xyz in chains:
+        for n, (name, p) in enumerate(zip(names, xyz), start=1):
+            lines.append(f"ATOM  {len(lines) + 1:5d}  CA  {name} {chain}{n:4d}    {p[0]:8.3f}{p[1]:8.3f}{p[2]:8.3f}"
+                         "  1.00  0.00           C")
+    path.write_text("\n".join([*lines, "END"]) + "\n")
+    return path
+
+
+@pytest.mark.parametrize("names", ["AB", "BA"])
+@pytest.mark.parametrize("moved", [0.0, 1.0, 9.0])
+def test_every_subunit_has_to_be_in_the_frame(tmp_path, names, moved):
+    """Homodimer: one subunit is displaced by a known distance in the second file, whatever the chain names."""
+    from pairzyme.docking.assembly import require_same_frame
+    from pairzyme.docking.receptor_align import frame_shift
+
+    seq, xyz = _protein(60, 1)
+    partner = -xyz + [40.0, 0, 0]
+    a = _complex(tmp_path / "a.pdb", [("A", seq, xyz), ("B", seq, partner)])
+    b = _complex(tmp_path / "b.pdb", [(names[0], seq, xyz), (names[1], seq[:55], partner[:55] + [0, moved, 0])])
+    assert frame_shift(a, b) == pytest.approx(moved, abs=0.01) and frame_shift(b, a) == pytest.approx(moved, abs=0.01)
+    if moved > 2:
+        with pytest.raises(ValueError, match="not superposed"):
+            require_same_frame(a, b)
+    else:
+        require_same_frame(a, b)
+
+
+def test_corresponding_chains_of_a_heteromer_are_compared(tmp_path):
+    """Two different subunits, a peptide of one file only and a missing copy."""
+    from pairzyme.docking.receptor_align import frame_shift
+
+    (alpha, x), (beta, y), (peptide, z) = _protein(80, 1), _protein(70, 2), _protein(9, 3)
+    y, z = y + [50.0, 0, 0], z + [0, 60.0, 0]
+    a = _complex(tmp_path / "a.pdb", [("A", alpha, x), ("B", beta, y), ("P", peptide, z)])
+    assert frame_shift(a, _complex(tmp_path / "b.pdb", [("H", beta, y), ("L", alpha, x)])) < 0.01
+    assert frame_shift(a, _complex(tmp_path / "c.pdb", [("H", beta, y + [6.0, 0, 0]), ("L", alpha, x)])) == pytest.approx(6, abs=0.01)
+    dimer = _complex(tmp_path / "d.pdb", [("A", alpha, x), ("B", alpha, x + [70.0, 0, 0])])
+    assert frame_shift(dimer, _complex(tmp_path / "e.pdb", [("A", alpha, x + [70.0, 0, 0])])) < 0.01
+    # a mutated homologue is still compared
+    changed = ["GLY" if i % 3 else name for i, name in enumerate(alpha)]
+    assert frame_shift(_complex(tmp_path / "f.pdb", [("A", alpha, x)]),
+                       _complex(tmp_path / "g.pdb", [("A", changed, x + [0, 0, 7.0])])) == pytest.approx(7, abs=0.01)

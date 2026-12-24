@@ -1,8 +1,8 @@
 """Structure validation for docked / built complexes.
 
 Checks (per pose / per ligand chain):
-    1. bond_length    — every heavy-heavy bond within [0.9, 2.0] Å, every
-                        heavy-H bond within [0.7, 1.3] Å
+    1. bond_length    — every bond within 0.75-1.15 times the sum of the
+                        covalent radii of its two elements
     2. valence        — exact heavy-atom graph, charges, hydrogen counts
                         and 3D stereochemistry match the input SMILES
     3. ring_closure   — every SMILES ring is closed in the complex PDB
@@ -31,7 +31,7 @@ from typing import Optional
 
 from .. import __version__
 from .qmmm_oracle import PEPTIDE_BOND_A, parse_residue_id, residue_id
-from .structure_io import decode_pdb_number, read_as_pdb_text
+from .structure_io import atom_serial, decode_pdb_number, read_as_pdb_text, with_decimal_serials
 
 
 # Metal elements exposed for assembly.
@@ -46,6 +46,24 @@ def is_metal_donor_pair(first: str, second: str) -> bool:
 
     return ((first in DONOR_ELEMENTS and gemmi.Element(second).is_metal)
             or (second in DONOR_ELEMENTS and gemmi.Element(first).is_metal))
+
+
+@cache
+def covalent_radius(element: str) -> float:
+    """Single-bond covalent radius (A, Cordero 2008) of an element symbol in any case."""
+    from rdkit import Chem
+
+    return Chem.GetPeriodicTable().GetRcovalent(element.capitalize())
+
+
+def bond_length_range(first: str, second: str) -> tuple[float, float]:
+    """Shortest and longest length (A) accepted for a bond between two elements.
+
+    0.75 leaves room for triple bonds (N2 is at 0.77 of the sum of the radii); bonds of
+    cofactors in crystal structures reach 1.10.
+    """
+    total = covalent_radius(first) + covalent_radius(second)
+    return round(0.75 * total, 3), round(1.15 * total, 3)
 
 
 @dataclass
@@ -91,19 +109,22 @@ def _load_mol_from_pdb(pdb: Path, *, proximityBonding: bool = True):
 
     text = _resolve_altlocs(read_as_pdb_text(pdb))[0]
     lines = text.splitlines()
-    extended = {}
+    # RDKit reads decimal numbers only; the atoms get those of the file afterwards
+    numbers = [(atom_serial(ln), decode_pdb_number(ln[22:26])) for ln in lines if ln.startswith(("ATOM  ", "HETATM"))]
+    hybrid = False
     for i, line in enumerate(lines):
-        if line.startswith(("ATOM  ", "HETATM")) and line[22:23].isalpha():
-            extended[int(line[6:11])] = decode_pdb_number(line[22:26])
-            lines[i] = line[:22] + "   0" + line[26:]
-    mol = Chem.MolFromPDBBlock("\n".join(lines) + "\n", removeHs=False, sanitize=False,
+        if line.startswith(("ATOM  ", "HETATM")) and (line[6:7].isalpha() or line[22:23].isalpha()):
+            hybrid = True
+            if line[22:23].isalpha():
+                lines[i] = line[:22] + "   0" + line[26:]
+    mol = Chem.MolFromPDBBlock("\n".join(with_decimal_serials(lines)) + "\n", removeHs=False, sanitize=False,
                               proximityBonding=proximityBonding)
-    if mol is None:
+    if mol is None or (hybrid and mol.GetNumAtoms() != len(numbers)):
         raise ValueError(f"could not parse {pdb.name}")
-    for atom in mol.GetAtoms():
-        info = atom.GetPDBResidueInfo()
-        if info and info.GetSerialNumber() in extended:
-            info.SetResidueNumber(extended[info.GetSerialNumber()])
+    if hybrid:
+        for atom, (serial, number) in zip(mol.GetAtoms(), numbers):
+            atom.GetPDBResidueInfo().SetSerialNumber(serial)
+            atom.GetPDBResidueInfo().SetResidueNumber(number)
     return mol
 
 
@@ -167,18 +188,18 @@ def _match_reference(mol_pose, smiles: str):
     )
     if heavy_bonds != ref.GetNumBonds():
         return ref, None
-    match = mol_pose.GetSubstructMatch(ref, useChirality=True)
-    if match and any(
-        ref.GetAtomWithIdx(i).GetTotalNumHs(includeNeighbors=True)
-        != mol_pose.GetAtomWithIdx(j).GetTotalNumHs(includeNeighbors=True)
-        for i, j in enumerate(match)
-    ):
-        return ref, None
-    return ref, (match or None)
+    # the N and NH of an imidazole match either way without their hydrogens, so these are compared in every match
+    hydrogens = [[a.GetTotalNumHs(includeNeighbors=True) for a in m.GetAtoms()] for m in (ref, mol_pose)]
+    params = Chem.SubstructMatchParameters()
+    params.useChirality = True
+    params.maxMatches = 1
+    params.setExtraFinalCheck(lambda _, match: all(hydrogens[0][i] == hydrogens[1][j] for i, j in enumerate(match)))
+    matches = mol_pose.GetSubstructMatches(ref, params)
+    return ref, (matches[0] if matches else None)
 
 
-def _check_bond_length(mol, *, hh_lo=0.9, hh_hi=2.0, hH_lo=0.7, hH_hi=1.3) -> CheckResult:
-    """Heavy-heavy 0.9-2.0 Å, heavy-H 0.7-1.3 Å."""
+def _check_bond_length(mol) -> CheckResult:
+    """Every bond within the range of its two elements."""
     conf = mol.GetConformer()
     defects = []
     for bond in mol.GetBonds():
@@ -188,8 +209,7 @@ def _check_bond_length(mol, *, hh_lo=0.9, hh_hi=2.0, hH_lo=0.7, hH_hi=1.3) -> Ch
         pi = conf.GetAtomPosition(i)
         pj = conf.GetAtomPosition(j)
         d = math.sqrt((pi.x - pj.x) ** 2 + (pi.y - pj.y) ** 2 + (pi.z - pj.z) ** 2)
-        is_h = a_i.GetSymbol() == "H" or a_j.GetSymbol() == "H"
-        lo, hi = (hH_lo, hH_hi) if is_h else (hh_lo, hh_hi)
+        lo, hi = bond_length_range(a_i.GetSymbol(), a_j.GetSymbol())
         if not (lo <= d <= hi):
             defects.append({
                 "i": i, "j": j,
@@ -530,7 +550,8 @@ def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: 
 
     ``linked``: the molecule is a residue of the protein chain, written without
     hydrogens. Its recorded bonds, bond orders and charges are compared with the
-    SMILES, and contacts with the two neighbouring residues are not clashes.
+    SMILES. The two atoms of a peptide bond, or of a recorded bond to another
+    residue, are no clash if their distance is that of a bond; all others are.
     """
     chain, number, icode = parse_residue_id(residue)
     record = {"residue": residue, "smiles": smiles}
@@ -571,20 +592,22 @@ def validate_component(complex_pdb: Path, smiles: str, residue: str, *, linked: 
             continue
         p = conf.GetAtomPosition(atom.GetIdx())
         key = (info.GetChainId().strip(), info.GetResidueNumber(), info.GetInsertionCode().strip())
-        entry = ((p.x, p.y, p.z), atom.GetSymbol().upper(), info.GetName().strip(), key)
+        entry = ((p.x, p.y, p.z), atom.GetSymbol().upper(), info.GetName().strip(), key, atom.GetIdx())
         if key == (chain, number, icode):
             own.append(entry)
         else:
             others.append(entry)
-    peptide_neighbours = {
-        key for p, _, name, key in others if key[0] == chain and name in {"C", "N"}
-        and any({name, own_name} == {"C", "N"} and math.dist(p, q) < PEPTIDE_BOND_A
-                for q, _, own_name, _ in own)
-    }
-    closest = min((distance for p, element, _, key in others if key not in peptide_neighbours
-                   for q, own_element, _, _ in own
-                   if (distance := math.dist(p, q)) <=
-                   (METAL_CLASH_A if is_metal_donor_pair(element, own_element) else 2.0)), default=None)
+
+    def bonded(other, mine, distance):
+        (_, element, name, key, i), (_, own_element, own_name, _, j) = other, mine
+        shortest, longest = bond_length_range(element, own_element)
+        if key[0] == chain and {name, own_name} == {"C", "N"}:
+            return shortest <= distance < PEPTIDE_BOND_A
+        return whole.GetBondBetweenAtoms(i, j) is not None and shortest <= distance <= longest
+    closest = min((distance for other in others for mine in own
+                   if (distance := math.dist(other[0], mine[0])) <=
+                   (METAL_CLASH_A if is_metal_donor_pair(other[1], mine[1]) else 2.0)
+                   and not bonded(other, mine, distance)), default=None)
     if closest is not None:
         failed["clash"] = {"closest_A": round(closest, 3)}
     return {**record, "ok": not failed, "failed": failed}

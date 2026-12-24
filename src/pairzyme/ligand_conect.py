@@ -5,11 +5,11 @@ import re
 from pathlib import Path
 
 import numpy as np
-from rdkit import Chem
 
-from .pose_select import COV_R, BondAssignError, conect_lines, smiles_graph
+from .pose_select import BondAssignError, conect_lines, smiles_graph
 from .validation.qmmm_oracle import parse_residue_id, residue_id
-from .validation.structure_io import pdb_element, read_as_pdb_text, require_single_model
+from .validation.structure_check import covalent_radius
+from .validation.structure_io import atom_serial, conect_line, pdb_element, read_as_pdb_text, require_single_model
 
 
 def _residues(lines: list[str]) -> dict[str, dict[str, list[dict]]]:
@@ -20,7 +20,7 @@ def _residues(lines: list[str]) -> dict[str, dict[str, list[dict]]]:
             continue
         name = line[12:16].strip()
         out.setdefault(line[17:20].strip(), {}).setdefault(line[17:27], []).append({
-            "line": k, "serial": int(line[6:11]), "name": name,
+            "line": k, "serial": atom_serial(line), "name": name,
             "elem": pdb_element(line), "residue": residue_id(line),
             "xyz": np.array([float(line[i:i + 8]) for i in (30, 38, 46)]),
         })
@@ -29,9 +29,7 @@ def _residues(lines: list[str]) -> dict[str, dict[str, list[dict]]]:
 
 def _by_distance(atoms: list[dict], multiplier: float) -> list[tuple[int, int, int]]:
     bonds = []
-    periodic = Chem.GetPeriodicTable()
-    radii = [COV_R[a["elem"]] if a["elem"] in COV_R else periodic.GetRcovalent(a["elem"].capitalize())
-             for a in atoms]
+    radii = [covalent_radius(a["elem"]) for a in atoms]
     for i, a in enumerate(atoms):
         for j in range(i + 1, len(atoms)):
             b = atoms[j]
@@ -77,7 +75,7 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
     Every residue of the name is matched on its own. CONECT records that are
     not inside a named residue are kept.
     """
-    from .receptor.curator import _resolve_altlocs
+    from .receptor.curator import _conect_serials, _resolve_altlocs
 
     text = read_as_pdb_text(pdb_in)
     require_single_model(text, Path(pdb_in).name)
@@ -120,7 +118,7 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
             raise ValueError(f"--cross-bond must be two atoms, RES:ATOM or CHAIN:RESSEQ:ATOM, joined by '-', "
                              f"got {spec!r}")
         a, b = _find_atom(found, ends.group(1)), _find_atom(found, ends.group(2))
-        new_lines.append(f"CONECT{a['serial']:5d}{b['serial']:5d}")
+        new_lines.append(conect_line((a["serial"], b["serial"])))
         n_bonds += 1
         messages.append(f"{spec}: bond between residues")
     present = {a["serial"] for group in found.values() for atoms in group.values() for a in atoms}
@@ -128,13 +126,13 @@ def add_ligand_conect(pdb_in: Path, pdb_out: Path, residues, cross_bonds=(), *,
     for line in lines:
         if not line.startswith("CONECT"):
             continue
-        serials = [int(line[i:i + 5]) for i in range(6, len(line.rstrip()), 5) if line[i:i + 5].strip()]
+        serials = _conect_serials(line)
         # bonds inside the named residues are replaced and references to absent
         # atoms are dropped; everything else stays
         partners = [s for s in serials[1:]
                     if s in present and not (serials[0] in named and named[serials[0]] == named.get(s))]
         if partners and serials[0] in present:
-            kept.append("CONECT" + "".join(f"{s:5d}" for s in (serials[0], *partners)))
+            kept.append(conect_line((serials[0], *partners)))
     body = [ln for ln in lines if not ln.startswith("CONECT")]
     end = next((i for i, ln in enumerate(body) if ln.strip() == "END"), len(body))
     out = body[:end] + kept + new_lines + (body[end:] or ["END"])

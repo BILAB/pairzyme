@@ -101,9 +101,9 @@ The supported runner is AF3 v3.0.1; its official parser accepts this
 version 1 subset. Chain IDs in this builder use successive uppercase
 letters. State compositions from the YAML supply shared CCD entities,
 each emitted as `{"ligand": {"id": "C", "ccdCodes": ["MG"]}}`
-with a unique ID. There is no `ion` entity type in this dialect. Inspect the
-curator-side keep-list via
-`python -c "import pairzyme.defaults as d; print(d.DEFAULT_KEEP_STATIC_ENTITIES)"`.
+with a unique ID. There is no `ion` entity type in this dialect. `collect` keeps
+every component but the ligand. If a model holds several molecules, such as a
+substrate and SAM, name the ligand with `--ligand-resname`.
 
 ## `collect` step — accepts directories *or* multiple structure files
 
@@ -156,7 +156,7 @@ write_launcher("run_af3.sh", cfg)
 | `predict --steps run` raises "missing required field" | YAML run-config lacks `af3_dir` / `db_dir` / `hmmer_bindir` |
 | AF3 immediately fails with "module not found" | `preflight` block missing the right `module load` / `conda activate`; check `bash -c "<preflight>; which python"` from a shell |
 | `predict --steps collect` exits with code 1 after collecting zero models | input file had nothing in the protein / static-entity bucket — verify the AF3 sub-directory contains at least one `.pdb` or `.cif` |
-| Curated `pocket_center` is far from expected pocket | ligand resname auto-detection picked a wrong residue; pass `--ligand-resname` explicitly |
+| `several molecules can be the ligand` | the model holds a cofactor as well; pass `--ligand-resname` |
 
 Run `pairzyme preflight --mode af3 --run-config af3.yaml` before inference. The check runs the configured environment commands before checking Python.
 The Python runner resumes only a matching successful run.json with a final

@@ -35,7 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `mdflow-input` accepts ACE and NME caps in HETATM records.
 - `mdflow-input` takes the charge of an ion from its SMILES. The residue name decided before, so `[Fe+2]` could become Fe³⁺.
 - `mdflow-input` keeps the protonation states that the hydrogens of the protein show, sets His and Cys on a metal, and lists
-  the states.
+  the states. If hydrogens are missing, the usual state is taken and listed as not shown. The limit of a metal bond
+  follows the covalent radii of the elements.
 - `mdflow-input` writes salt ions and water after the ligand; mdflow stopped after the minimisation otherwise.
 - Lists under `mdflow:` are added to the generated ones, and `mdflow-restraints` keeps restraints that are already there.
 - `mdflow-restraints` finds the right copy of a residue if several have the same names, and stops if the prepared PDB has

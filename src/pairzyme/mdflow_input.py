@@ -971,7 +971,11 @@ _SIDE_CHAIN_H = {
     "ARG": (("NE", "NH1", "NH2"), {(1, 2, 2): "ARG"}),
     "TYR": (("OH",), {(1,): "TYR"}),
 }
-_FREE_A = 3.2     # beyond this distance a donor does not bind the metal; below it a hydrogen has no room there
+# Two atoms are bonded up to the sum of their covalent radii (Cordero 2008) plus a tolerance. The CCDC recommends
+# 0.40 A; Baber & Hodgkin and Hendlich et al. (BALI) use 0.45 A (compared in daylight.com/meetings/mug01/Sayle).
+# Between the two a bond is open. In 27 PDB entries the bonds of Cys to a metal end at 0.21 A, and the next
+# sulfur follows at 2 A.
+_BOND_TOLERANCE_A, _NO_BOND_A = 0.40, 0.45
 
 
 def _residues(atoms: list[Atom]) -> list[list[Atom]]:
@@ -985,14 +989,47 @@ def _residues(atoms: list[Atom]) -> list[list[Atom]]:
     return out
 
 
+def _beyond_bond(position: np.ndarray, element: str, metals: list[Atom]) -> tuple[float, str]:
+    """Distance to the closest metal minus the sum of the covalent radii, and which metal at what distance."""
+    from .validation.structure_check import covalent_radius
+
+    found = [(float(np.linalg.norm(position - m.xyz)), m) for m in metals]
+    return min(((d - covalent_radius(element) - covalent_radius(m.element), f"{d:.2f} A from {_sel_text(m)}")
+                for d, m in found), default=(float("inf"), ""))
+
+
+def _leaves_out_hydroxyls(residues: list[list[Atom]], hydrogens: dict[str, list[Atom]]) -> bool:
+    """Whether a Ser, Thr or Tyr has hydrogens on its side chain, but none on its oxygen.
+
+    They are always protonated, so such a model does not show where O-H and S-H hydrogens are missing.
+    """
+    for res in residues:
+        oxygen, hs = {"SER": "OG", "THR": "OG1", "TYR": "OH"}.get(res[0].resname), hydrogens.get(_place(res[0]))
+        if hs and {oxygen, "CB"} <= {a.name for a in res}:
+            on = {a.name: len(h) for a, h in zip(res, _attached(res, hs, _sel_text(res[0])))}
+            if on["CB"] and not on[oxygen]:
+                return True
+    return False
+
+
+def _added_hydrogen(res: list[Atom], nitrogen: Atom) -> np.ndarray | None:
+    """Where tleap puts the hydrogen of a ring nitrogen of His: 1.01 A away from the ring, in its plane."""
+    ring = [a.xyz for a in res if a.name in ("CG", "CD2", "CE1") and np.linalg.norm(a.xyz - nitrogen.xyz) < 1.6]
+    if not ring:
+        return None
+    outward = nitrogen.xyz - np.mean(ring, axis=0)
+    return nitrogen.xyz + 1.01 * outward / np.linalg.norm(outward)
+
+
 def protonation_states(protein: list[Atom], atoms: list[Atom], others: list[Atom], explicit: dict,
                        disulfides: list[tuple[Atom, Atom]], aliases: dict[str, str]) -> list[dict]:
     """Set the residue names of the states that the input shows, and list them.
 
     A state comes from ``explicit`` (`protein.protonation`, already applied), from the hydrogens of the
-    input (``atoms``), or from a metal (in ``others``) on the side chain. Only heavy atoms are written, so
-    what is not in the residue name is lost: a state that cannot be read or has no AMBER residue stops the
-    run. ASH and GLH have their proton on the second oxygen; ``aliases`` gets the oxygens that change places.
+    input (``atoms``), or from a metal (in ``others``) on the side chain. Hydrogens can be missing in a model:
+    if they fit several states, the usual one is taken and listed as not shown. Hydrogens that no state has,
+    or that contradict the residue name or a metal, stop the run. ASH and GLH have their proton on the second
+    oxygen; ``aliases`` gets the oxygens that change places.
     """
     from .validation.structure_check import is_metal_donor_pair
 
@@ -1000,38 +1037,45 @@ def protonation_states(protein: list[Atom], atoms: list[Atom], others: list[Atom
     for a in atoms:
         if a.is_h:
             hydrogens.setdefault(_place(a), []).append(a)
+    residues = _residues(protein)
+    metals = [m for m in others if is_metal_donor_pair("N", m.element.upper())]
     given = {f"{c}:{n}{i}" for c, n, i in map(parse_residue_id, explicit)}
     bridged = {_place(a) for pair in disulfides for a in pair}
+    thiols_shown = not _leaves_out_hydroxyls(residues, hydrogens)
     out, unclear = [], []
-    for res in _residues(protein):
+    for res in residues:
         place, name = _place(res[0]), res[0].resname
         family = next((f for f in _SIDE_CHAIN_H if name in PROTONATION_STATES.get(f, {f})), None)
         if family is None or place in bridged:
             continue
         donors, states = _SIDE_CHAIN_H[family]
+        at = {a.name: a for a in res}
         hs = hydrogens.get(place, [])
-        shown = None
-        if hs and {a.name for a in res} >= set(donors):
+        shown, count, counted = None, (), ""
+        if hs and set(donors) <= set(at):
             on = {a.name: len(h) for a, h in zip(res, _attached(res, hs, _sel_text(res[0])))}
-            count = tuple(on.get(d, 0) for d in donors)
+            count = tuple(on[d] for d in donors)
+            counted = ", ".join(f"{n} H on {d}" for d, n in zip(donors, count))
             shown = states.get(count)
-            bare = not any(n for atom, n in on.items() if atom not in ("N", "CA", "C", "O", "OXT"))
-            if place not in given and (shown is None or bare and shown != family):
-                unclear.append(f"{_sel_text(res[0])} ({', '.join(f'{n} H on {d}' for d, n in zip(donors, count))})")
+            if shown != family and not any(count) and not (shown and on.get("CB") and thiols_shown):
+                shown = None            # no hydrogen is a state only if the model shows the others (CYM)
+            wanted = [c for c, s in states.items() if name == family or s == name]
+            if place not in given and not any(all(n <= m for n, m in zip(count, c)) for c in wanted):
+                unclear.append(f"{_sel_text(res[0])} ({f'its hydrogens show {shown}' if shown else counted})")
                 continue
-            if place not in given and name not in (family, shown):
-                unclear.append(f"{_sel_text(res[0])} (its hydrogens show {shown})")
-                continue
-        near = {a.name: min(((float(np.linalg.norm(a.xyz - m.xyz)), _sel_text(m)) for m in others
-                             if is_metal_donor_pair(a.element.upper(), m.element.upper())), default=(99.0, ""))
-                for a in res if a.name in donors}
-        bound = {d for d, (r, _) in near.items() if r <= COORDINATION_A}
-        close = {d for d, (r, _) in near.items() if r <= _FREE_A}
-        metal = ", ".join(f"{d} is {near[d][0]:.2f} A from {near[d][1]}" for d in donors if d in close)
-        state, reason = name, "protein.protonation" if place in given else "residue name"
+        near = {d: _beyond_bond(at[d].xyz, at[d].element, metals) for d in donors if d in at}
+        bound = {d for d, (beyond, _) in near.items() if beyond <= _BOND_TOLERANCE_A}
+        close = {d for d, (beyond, _) in near.items() if beyond <= _NO_BOND_A}
+        if family == "HIS":             # nor may its hydrogen come to bonding distance of the metal
+            for d in near:
+                h = _added_hydrogen(res, at[d])
+                if h is not None and _beyond_bond(h, "H", metals)[0] <= _NO_BOND_A:
+                    close.add(d)
+        metal = ", ".join(f"{d} is {near[d][1]}" for d in donors if d in close)
+        state, reason, open_ = name, "protein.protonation" if place in given else "residue name", False
         if place not in given and name == family:
             if shown:
-                state, reason = shown, "hydrogens of the input"
+                state, reason = shown, f"hydrogens of the input ({counted})"
             elif metal and family in ("HIS", "CYS"):
                 # His: the hydrogen is on the other nitrogen. Cys: a thiolate, if the bond is one
                 state = states.get(tuple(int(d not in close) for d in donors))
@@ -1039,11 +1083,14 @@ def protonation_states(protein: list[Atom], atoms: list[Atom], others: list[Atom
                     unclear.append(f"{_sel_text(res[0])} ({metal})")
                     continue
                 reason = metal
-            elif family == "HIS":
-                state, reason = "HIS", "not shown by the input; tleap builds HIE"
-        blocked = bound & {"HID": {"ND1"}, "HIE": {"NE2"}, "HIP": {"ND1", "NE2"}, "HIS": {"NE2"},
-                           "LYS": {"NZ"}}.get(state, set())
-        if blocked:
+            elif family == "HIS" or counted:
+                open_ = True
+                reason = (f"not shown by the input{f' ({counted})' if counted else ''}; "
+                          f"tleap builds {'HIE' if family == 'HIS' else family}")
+        on_metal = {"HID": {"ND1"}, "HIE": {"NE2"}, "HIP": {"ND1", "NE2"}, "HIS": {"NE2"}, "LYS": {"NZ"},
+                    "CYS": {"SG"} if any(count) else set()}
+        blocked = bound & on_metal.get(state, set())
+        if blocked and not (state == "CYS" and place in given):
             unclear.append(f"{_sel_text(res[0])} ({state} has a hydrogen on {'/'.join(sorted(blocked))}, but {metal})")
             continue
         if state in ("ASH", "GLH") and shown == state and count[0]:
@@ -1053,13 +1100,13 @@ def protonation_states(protein: list[Atom], atoms: list[Atom], others: list[Atom
                 a.name = {first: second, second: first}.get(a.name, a.name)
         for a in res:
             a.resname = state
-        if state != family or family == "HIS":
+        if state != family or family == "HIS" or open_:
             out.append({"residue": place, "from": family, "to": state, "reason": reason})
     if unclear:
-        raise ValueError(f"the protonation state of these residues is not clear or has no AMBER residue: "
+        raise ValueError(f"the protonation state of these residues is contradictory or open: "
                          f"{'; '.join(unclear)}. Name the state under protein.protonation (e.g. {{\"A:94\": HID}}), "
-                         "or remove the hydrogens of a residue to get its usual state. A state that AMBER lacks, "
-                         "such as a tyrosinate, needs protein.modified with its own prep and frcmod")
+                         "or correct the hydrogens of the residue. A state that AMBER lacks needs protein.modified "
+                         "with its own prep and frcmod")
     return out
 
 

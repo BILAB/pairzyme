@@ -97,11 +97,18 @@ What the command reads from the structure, and where it stops:
 - **Protein protonation.** The hydrogens of the complex give the state of His,
   Asp, Glu, Lys and Cys (HID, HIE, HIP, ASH, GLH, LYN, CYM). An acid keeps its
   proton on the same oxygen; AMBER calls that oxygen OD2 or OE2, and restraints
-  follow it. Without hydrogens, a His on a metal gets its hydrogen on the other
-  nitrogen, and a Cys on a metal becomes CYM. `protein.protonation`, e.g.
-  `{"A:345B": "LYN"}`, overrides both. A state that is unclear or that AMBER
-  lacks (a tyrosinate, a His between two metals) stops the command. All states
-  are listed under `protonation_states` in the output, also each His that tleap
+  follow it. If hydrogens are missing and the others fit several states, the
+  usual state is taken and listed as not shown. This holds for a Tyr without
+  its hydrogen too: for a tyrosinate, give `protein.modified`. A Cys becomes CYM
+  if its other hydrogens are there and the model does not leave out those of
+  Ser, Thr or Tyr. Hydrogens that contradict the residue name or that no state
+  has stop the command.
+  Without hydrogens, a His on a metal gets its hydrogen on the other
+  nitrogen, and a Cys on a metal becomes CYM. A metal bond is at most 0.40 Å
+  longer than the sum of the covalent radii (Zn–S 2.67 Å, Cd–S 2.89 Å); a Cys
+  between 0.40 and 0.45 Å, and a His between two metals, stop the command.
+  `protein.protonation`, e.g. `{"A:345B": "LYN"}`, overrides all of this. The
+  output lists the states under `protonation_states`, also each His that tleap
   will build as HIE. Ser and Thr always get their hydrogen, and chain ends are
   always charged; cap them with ACE and NME if they should not be.
 - **Chain breaks.** Neighbours whose C and N are more than 3 Å apart get a TER,

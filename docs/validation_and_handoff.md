@@ -74,11 +74,12 @@ The command takes these points from the structure and stops if they are open:
 | Point | Source, in this order | Stops if |
 |---|---|---|
 | Hydrogens and charges of a component | hydrogens of the complex (or of the supplied prep file), stereochemistry of the SMILES, bond lengths | the proton could be on two atoms, such as the oxygens of an acid with equal bond lengths |
-| Protonation of His, Asp, Glu, Lys, Cys | `protein.protonation`, hydrogens of the complex, a metal on the side chain | the state is unclear or AMBER has no residue for it |
+| Protonation of His, Asp, Glu, Lys, Cys | `protein.protonation`, hydrogens of the complex, a metal on the side chain | hydrogens contradict the residue name or a metal, or no state has them; a Cys is 0.40–0.45 Å farther from a metal than the sum of the covalent radii |
 | Chain breaks (written as TER) | distance from C to N | the distance is between 2.5 and 3 Å |
 | Ion parameters | element and charge of the SMILES, looked up in the ion library of AmberTools | the library has no such ion |
 
-The output lists the result under `protonation_states`, `chain_breaks` and `ion_library`. Chain ends are always
+The output lists the result under `protonation_states`, `chain_breaks` and `ion_library`. Hydrogens that are missing in
+the model do not stop the command: the usual state is taken and listed as not shown. Chain ends are always
 charged unless they are capped with ACE or NME.
 
 `charge_method: bcc` is combined with GAFF, and `abcg2` (the default) with GAFF2. `mmpbsa.ligand_mask` is written if

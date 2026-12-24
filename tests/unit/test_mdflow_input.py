@@ -388,6 +388,22 @@ def test_two_charge_methods_of_different_force_fields_stop(tmp_path):
                            amber_bin=_fake_ambertools(tmp_path / "bin"))
 
 
+@pytest.mark.parametrize("change, message", [
+    ({"restraint": []}, "restraint in the spec; did you mean restraints"),
+    ({"protein": {"chains": ["A"], "protonations": {}}}, "protein.protonations in the spec; did you mean protonation"),
+    ({"components": [{"from": "X:1", "smiles": "CCO", "charges": 0}]}, "components\\[0\\].charges .* charge"),
+    ({"components": [{"from": {"chain": "X", "resnum": 1}, "smiles": "CCO"}]}, "components\\[0\\].from.resnum"),
+    ({"omit": [{"resi": "SO4"}]}, "omit\\[0\\].resi"),
+    ({"placed": {"source": "x", "citation": "y", "atoms": [{"select": {}, "adjust": {"donor": []}}]}},
+     "placed.atoms\\[0\\].adjust.donor in the spec; did you mean donors"),
+    ({"restrained-production": False}, "restrained-production in the spec; did you mean restrained_production")])
+def test_unknown_key_of_the_spec_stops(tmp_path, change, message):
+    spec = _spec(tmp_path, _protein() + _ligand_atoms("CCO", "LIG", "X", 1), [{"from": "X:1", "smiles": "CCO"}])
+    spec.write_text(yaml.safe_dump({**yaml.safe_load(spec.read_text()), **change}))
+    with pytest.raises(ValueError, match=f"unknown key {message}"):
+        build_mdflow_input(spec, tmp_path / "out")
+
+
 def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp_path):
     """Two identical chains: the names match twice, the coordinates once."""
     a = _protein()

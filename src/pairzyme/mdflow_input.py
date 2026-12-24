@@ -25,6 +25,7 @@ state; those remain review items (see the md-ligand-parameters guidance).
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -642,12 +643,46 @@ def apply_protonation(protein: list[Atom], states: dict) -> list[dict]:
     return out
 
 
+# keys of the spec; a list holds entries of the same form, and None is any value
+_SELECTOR = dict.fromkeys(("chain", "resname", "resseq", "icode", "name"))
+_SPEC = {
+    "complex": None,
+    "protein": {"chains": None, "protonation": None, "modified": [dict.fromkeys(("residue", "prep", "frcmod"))]},
+    "components": [{"from": _SELECTOR, **dict.fromkeys(("smiles", "resname", "chain", "resseq", "charge", "prep",
+                                                        "frcmod", "charge_method"))}],
+    "omit": [_SELECTOR],
+    "placed": {"source": None, "citation": None, "resseq_offset": None, "chain_map": None, "fit_radius": None,
+               "atoms": [{"select": {**_SELECTOR, "near": _SELECTOR, "within": None},
+                          "adjust": dict.fromkeys(("donors", "target", "min_other")),
+                          **dict.fromkeys(("chain", "resseq", "name", "resname", "element"))}]},
+    "restraints": None,        # passed to mdflow, which checks the keys
+    "restrained_production": None,
+    "mdflow": None,            # merged into system.yaml; mdflow checks the keys
+}
+
+
+def _check_keys(value, known, where: str = "") -> None:
+    """Stop at a key that nothing reads: a misspelled option would be ignored."""
+    if isinstance(known, list):
+        for i, item in enumerate(value or []):
+            _check_keys(item, known[0], f"{where}[{i}]")
+    elif isinstance(known, dict) and isinstance(value, dict):
+        for key, item in value.items():
+            here = f"{where}.{key}" if where else str(key)
+            if key not in known:
+                near = difflib.get_close_matches(str(key), known, n=1)
+                raise ValueError(f"unknown key {here} in the spec"
+                                 + (f"; did you mean {near[0]}?" if near else f"; known keys: {', '.join(known)}"))
+            _check_keys(item, known[key], here)
+
+
 def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_components: bool = False,
                        amber_bin: Path | None = None) -> dict:
     spec_path = Path(spec_path)
     if out_dir.exists() and any(out_dir.iterdir()):
         raise ValueError(f"refusing populated output directory: {out_dir}")
     spec = yaml.safe_load(spec_path.read_text())
+    _check_keys(spec, _SPEC)
     held = spec.get("restrained_production", True)
     if not isinstance(held, bool):
         raise ValueError(f"restrained_production must be true or false, not {held!r}: whether the stages rest_pr and "

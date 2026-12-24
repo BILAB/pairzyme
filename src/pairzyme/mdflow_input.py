@@ -648,6 +648,10 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     if out_dir.exists() and any(out_dir.iterdir()):
         raise ValueError(f"refusing populated output directory: {out_dir}")
     spec = yaml.safe_load(spec_path.read_text())
+    held = spec.get("restrained_production", True)
+    if not isinstance(held, bool):
+        raise ValueError(f"restrained_production must be true or false, not {held!r}: whether the stages rest_pr and "
+                         "pre_pr run before the production run, which is not restrained")
     base = spec_path.parent
     complex_path = (base / spec["complex"]).resolve()
     from .receptor.curator import _resolve_altlocs
@@ -837,19 +841,18 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         cfg["forcefield"] = {"custom_prep": preps, "custom_frcmod": frcmods}
     if atom_types == {"gaff"}:
         cfg["forcefield"]["general"] = "gaff"       # mdflow's default is gaff2
-    held = spec.get("restrained_production", True)
-    if not isinstance(held, bool):
-        raise ValueError(f"restrained_production must be true or false, not {held!r}")
     if req and not held:
         # Without these two stages the restraints end with the equilibration, and production starts
         # from a pose that was never released stepwise.
         cfg["md"] = {"rest_pr": {"enabled": False}, "pre_pr": {"enabled": False}}
     cfg = _merge(cfg, spec.get("mdflow") or {})
+    stages = {"rest_pr": "rest_pr (50 ns by default)", "pre_pr": "pre_pr (stepwise release, about 10 ns)"}
+    on = [text for key, text in stages.items() if ((cfg.get("md") or {}).get(key) or {}).get("enabled", True)]
+    acting = (f"Restraints act in {', '.join(['equilibrate', *on])}{'' if on else ' only'}. "
+              "The production run is not restrained.")
     header = ("# mdflow config written by `pairzyme mdflow-input`.\n"
               + ("# Restraints are added by `pairzyme mdflow-restraints` after `mdflow run --to prepare`.\n"
-                 if req else "")
-              + ("# mdflow holds them through rest_pr (50 ns by default) and releases them in pre_pr (about 10 ns)\n"
-                 "# before the unrestrained production.\n" if req and held else ""))
+                 f"# {acting}\n" if req else ""))
     (out_dir / "system.yaml").write_text(header + yaml.safe_dump(cfg, sort_keys=False))
     missing_params = sorted({c["resname"] for c in comps if not c.get("parameters")})
     steps = []
@@ -873,7 +876,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         "disulfides": [[_sel_text(a), _sel_text(b)] for a, b in disulfides],
         "altloc_residues_resolved": altlocs, **inventory,
         "components": comps, "placement": placement,
-        "restraints": len(req), "net_charge_ligands": sum(c["net_charge"] for c in comps),
+        "restraints": len(req), **({"restraint_stages": acting} if req else {}),
+        "net_charge_ligands": sum(c["net_charge"] for c in comps),
         "status": "stereo_mismatch" if stereo_bad else "ready_for_mdflow_prepare",
         "review": ["chemical state of each component", "placed atoms against their citation",
                    "ligand parameters (not validated here)"],

@@ -409,3 +409,11 @@ def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp
         resolve_restraints(tmp_path / "half", prepared(b))
 
 
+@pytest.mark.parametrize("held", [True, False])
+def test_output_says_which_stages_the_restraints_act_in(tmp_path, held):
+    spec = _spec(tmp_path, _protein() + _ligand_atoms("CCO", "LIG", "X", 1), [{"from": "X:1", "smiles": "CCO"}],
+                 restraints=[{"atoms": ["A:12@O", "X:1@O1"], "r2": 2.5, "r3": 3.0, "r4": 5.0, "k": 10.0}],
+                 restrained_production=held)
+    m = build_mdflow_input(spec, tmp_path / "out")
+    for text in (m["restraint_stages"], (tmp_path / "out/system.yaml").read_text()):
+        assert "The production run is not restrained" in text and ("equilibrate only" in text) is not held

@@ -350,6 +350,44 @@ def test_replicas_are_left_to_mdflow(tmp_path):
     assert yaml.safe_load((tmp_path / "b/system.yaml").read_text())["replicas"] == 5
 
 
+def _fake_ambertools(root: Path) -> Path:
+    """antechamber and parmchk2 that record their arguments and write files of the right form."""
+    root.mkdir()
+    (root / "antechamber").write_text(
+        '#!/bin/sh\necho "$@" >> args.txt\n'
+        'awk \'BEGIN{print "x"} /^HETATM/{n++; printf "%4d  %s  c3  M  3  2  1  1.5  109.5  180.0  %s\\n", '
+        'n+3, substr($0,13,4), (n==1)?Q:"0.0"}\' Q=0.0 "$2" > "$6"\n')
+    (root / "parmchk2").write_text('#!/bin/sh\necho "$@" >> args.txt\necho remark > "$6"\n')
+    for f in root.iterdir():
+        f.chmod(0o755)
+    return root
+
+
+@pytest.mark.parametrize("method, field", [("bcc", "gaff"), ("abcg2", "gaff2"), (None, "gaff2")])
+def test_charge_method_and_force_field_belong_together(tmp_path, method, field):
+    amber = _fake_ambertools(tmp_path / "bin")
+    comp = {"from": "X:1", "smiles": "CCO", **({"charge_method": method} if method else {})}
+    lig = _ligand_atoms("CCO", "LIG", "X", 1)
+    build_mdflow_input(_spec(tmp_path, _protein() + lig, [comp]), tmp_path / "out", parameterize_components=True,
+                       amber_bin=amber)
+    ante, chk = (tmp_path / "out/components/args.txt").read_text().splitlines()
+    assert ante.split()[ante.split().index("-at") + 1] == field and chk.split()[chk.split().index("-s") + 1] == field
+    ff = yaml.safe_load((tmp_path / "out/system.yaml").read_text())["forcefield"]
+    assert ff.get("general", "gaff2") == field                   # mdflow's default is gaff2
+    other = {"gaff": "gaff2", "gaff2": "gaff"}[field]
+    with pytest.raises(ValueError, match=f"needs mdflow.forcefield.general: {field}"):
+        build_mdflow_input(_spec(tmp_path, _protein() + lig, [comp], mdflow={"forcefield": {"general": other}}),
+                           tmp_path / "clash", parameterize_components=True, amber_bin=amber)
+
+
+def test_two_charge_methods_of_different_force_fields_stop(tmp_path):
+    ligands = _ligand_atoms("CCO", "LIG", "X", 1) + _ligand_atoms("CCN", "AMN", "Y", 1, shift=(8.0, 30.0, 0.0))
+    comps = [{"from": "X:1", "smiles": "CCO", "charge_method": "bcc"}, {"from": "Y:1", "smiles": "CCN"}]
+    with pytest.raises(ValueError, match="AMN.*use bcc .gaff. or abcg2 .gaff2. for every component"):
+        build_mdflow_input(_spec(tmp_path, _protein() + ligands, comps), tmp_path / "out", parameterize_components=True,
+                           amber_bin=_fake_ambertools(tmp_path / "bin"))
+
+
 def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp_path):
     """Two identical chains: the names match twice, the coordinates once."""
     a = _protein()

@@ -7,7 +7,7 @@ coordinating waters) copied from a cited structure. It writes:
 
   complex_md.pdb          protein heavy atoms + components with H + placed atoms
   components/RES.pdb      each component with H and unique atom names
-  components/RES.prep, frcmod.RES   only with ``parameterize`` (GAFF2, antechamber)
+  components/RES.prep, frcmod.RES   only with ``parameterize`` (antechamber; GAFF2, or GAFF with ``bcc``)
   system.yaml             mdflow config skeleton (input, custom parameters, overrides)
   restraints.request.json restraint atoms with their coordinates in complex_md.pdb
   mdflow_input.json       charges, stereo check, placement report, hashes, next steps
@@ -387,7 +387,7 @@ def place_atoms(spec: dict, base: Path, complex_atoms: list[Atom], out_atoms: li
 
 def parameterize(comp_pdb: Path, resname: str, charge: int, amber_bin: Path | None,
                  charge_method: str = "abcg2") -> dict:
-    """antechamber (GAFF2, given charge method) + parmchk2 next to comp_pdb; integer net charge."""
+    """antechamber (given charge method) + parmchk2 next to comp_pdb; integer net charge."""
     def tool(name: str) -> str:
         if amber_bin is not None:
             return str(Path(amber_bin) / name)
@@ -398,8 +398,9 @@ def parameterize(comp_pdb: Path, resname: str, charge: int, amber_bin: Path | No
     work = comp_pdb.parent
     prep = work / f"{resname}.prep"
     frcmod = work / f"frcmod.{resname}"
+    types = _atom_types(charge_method)
     cmd = [tool("antechamber"), "-i", comp_pdb.name, "-fi", "pdb", "-o", prep.name, "-fo", "prepi",
-           "-c", charge_method, "-nc", str(charge), "-at", "gaff2", "-rn", resname, "-pf", "y"]
+           "-c", charge_method, "-nc", str(charge), "-at", types, "-rn", resname, "-pf", "y"]
     r = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
     (work / f"antechamber_{resname}.log").write_text(r.stdout + r.stderr)
     if r.returncode != 0 or not prep.is_file():
@@ -413,16 +414,21 @@ def parameterize(comp_pdb: Path, resname: str, charge: int, amber_bin: Path | No
         raise ValueError(f"antechamber failed for {resname} (exit {r.returncode}); see antechamber_{resname}.log")
     _restore_names(prep, comp_pdb)
     residual = _fix_prepi_charge(prep, charge)
-    r2 = subprocess.run([tool("parmchk2"), "-i", prep.name, "-f", "prepi", "-o", frcmod.name, "-s", "gaff2"],
+    r2 = subprocess.run([tool("parmchk2"), "-i", prep.name, "-f", "prepi", "-o", frcmod.name, "-s", types],
                         cwd=work, capture_output=True, text=True)
     if r2.returncode != 0 or not frcmod.is_file():
         raise ValueError(f"parmchk2 failed for {resname} (exit {r2.returncode})")
     text = frcmod.read_text()
     penalties = [float(x) for x in re.findall(r"penalty score=\s*([0-9.]+)", text)]
-    return {"prep": prep.name, "frcmod": frcmod.name, "charge_method": charge_method, "atom_types": "gaff2",
+    return {"prep": prep.name, "frcmod": frcmod.name, "charge_method": charge_method, "atom_types": types,
             "rounding_moved_e": round(residual, 4), "frcmod_attn": text.upper().count("ATTN"),
             "max_penalty": max(penalties) if penalties else 0.0,
             "validated": False}
+
+
+def _atom_types(charge_method: str) -> str:
+    """The force field that a charge method belongs to: AM1-BCC was fitted with GAFF, ABCG2 with GAFF2."""
+    return "gaff" if charge_method == "bcc" else "gaff2"
 
 
 def _restore_names(prep: Path, comp_pdb: Path) -> None:
@@ -689,6 +695,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     by_resname: dict[str, dict] = {}
     supplied: dict[tuple[str, str], str] = {}
     aliases: dict[str, str] = {}        # atoms renamed for the force field: selector -> selector
+    atom_types: set[str] = set()        # gaff or gaff2, from the charge methods
     for entry in spec.get("components") or []:
         sel = entry["from"]
         if isinstance(sel, str):
@@ -764,8 +771,13 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
             # monatomic ion or water: the residue and its parameters come with the mdflow force field
             rec["parameters"] = {"force_field_water" if water else "force_field_ion": True}
         elif parameterize_components:
-            rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin,
-                                             str(entry.get("charge_method", "abcg2")))
+            method = str(entry.get("charge_method", "abcg2"))
+            atom_types.add(_atom_types(method))
+            if len(atom_types | ({general} if general.startswith("gaff") else set())) > 1:
+                raise ValueError(f"component {resname}: charge_method {method} needs mdflow.forcefield.general: "
+                                 f"{_atom_types(method)}, but the other components or the spec use another one. mdflow "
+                                 "loads one of them: use bcc (gaff) or abcg2 (gaff2) for every component")
+            rec["parameters"] = parameterize(comp_pdb, resname, charge, amber_bin, method)
         elif entry.get("prep") and entry.get("frcmod"):
             rec["parameters"] = {
                 **_copy_parameters(entry, base, out_dir / "components", supplied),
@@ -823,6 +835,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
     frcmods = list(dict.fromkeys(f"components/{p['frcmod']}" for p in own))
     if preps:
         cfg["forcefield"] = {"custom_prep": preps, "custom_frcmod": frcmods}
+    if atom_types == {"gaff"}:
+        cfg["forcefield"]["general"] = "gaff"       # mdflow's default is gaff2
     held = spec.get("restrained_production", True)
     if not isinstance(held, bool):
         raise ValueError(f"restrained_production must be true or false, not {held!r}")

@@ -31,7 +31,7 @@ from typing import Optional
 
 from .. import __version__
 from .qmmm_oracle import PEPTIDE_BOND_A, parse_residue_id, residue_id
-from .structure_io import decode_pdb_number, read_as_pdb_text
+from .structure_io import atom_serial, decode_pdb_number, read_as_pdb_text, with_decimal_serials
 
 
 # Metal elements exposed for assembly.
@@ -109,19 +109,22 @@ def _load_mol_from_pdb(pdb: Path, *, proximityBonding: bool = True):
 
     text = _resolve_altlocs(read_as_pdb_text(pdb))[0]
     lines = text.splitlines()
-    extended = {}
+    # RDKit reads decimal numbers only; the atoms get those of the file afterwards
+    numbers = [(atom_serial(ln), decode_pdb_number(ln[22:26])) for ln in lines if ln.startswith(("ATOM  ", "HETATM"))]
+    hybrid = False
     for i, line in enumerate(lines):
-        if line.startswith(("ATOM  ", "HETATM")) and line[22:23].isalpha():
-            extended[int(line[6:11])] = decode_pdb_number(line[22:26])
-            lines[i] = line[:22] + "   0" + line[26:]
-    mol = Chem.MolFromPDBBlock("\n".join(lines) + "\n", removeHs=False, sanitize=False,
+        if line.startswith(("ATOM  ", "HETATM")) and (line[6:7].isalpha() or line[22:23].isalpha()):
+            hybrid = True
+            if line[22:23].isalpha():
+                lines[i] = line[:22] + "   0" + line[26:]
+    mol = Chem.MolFromPDBBlock("\n".join(with_decimal_serials(lines)) + "\n", removeHs=False, sanitize=False,
                               proximityBonding=proximityBonding)
-    if mol is None:
+    if mol is None or (hybrid and mol.GetNumAtoms() != len(numbers)):
         raise ValueError(f"could not parse {pdb.name}")
-    for atom in mol.GetAtoms():
-        info = atom.GetPDBResidueInfo()
-        if info and info.GetSerialNumber() in extended:
-            info.SetResidueNumber(extended[info.GetSerialNumber()])
+    if hybrid:
+        for atom, (serial, number) in zip(mol.GetAtoms(), numbers):
+            atom.GetPDBResidueInfo().SetSerialNumber(serial)
+            atom.GetPDBResidueInfo().SetResidueNumber(number)
     return mol
 
 

@@ -39,7 +39,7 @@ from ..ligand_conect import _with_charge
 from ..pose_select import BondAssignError, assign_atoms, conect_lines, end_atoms_to_exchange
 from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES, Atom, parse_pdb, parse_residue_id
 from ..validation.structure_check import METAL_CLASH_A, covalent_radius, is_metal_donor_pair
-from ..validation.structure_io import read_as_pdb_text, require_single_model
+from ..validation.structure_io import atom_serial, conect_line, encode_pdb_number, read_as_pdb_text, require_single_model
 from .curator import _conect_serials, _resolve_altlocs
 
 # A bond is drawn when the distance is below the sum of covalent radii + this.
@@ -611,17 +611,17 @@ def build_cofactor_state(pdb_path: Path | str, chain: str | None, resseq: int | 
     lines = text.splitlines()
     serial_to_target = {heavy[c].serial: t for c, t in m.pairs.items()}
     residue_serials = {a.serial for a in res}
-    max_serial = max(int(line[6:11]) for line in lines
+    max_serial = max(atom_serial(line) for line in lines
                      if line.startswith(("ATOM  ", "HETATM", "TER   ")) and line[6:11].strip())
     ref = next(line for line in lines if line.startswith(("ATOM  ", "HETATM"))
-               and int(line[6:11]) in kept)
+               and atom_serial(line) in kept)
     residue_field = ref[17:27]
     new_field = f"{out_resname:>3s}" + residue_field[3:]
     out = []
     last_idx = None
     for line in lines:
         if line.startswith(("ATOM  ", "HETATM", "ANISOU")):
-            serial = int(line[6:11])
+            serial = atom_serial(line)
             if serial in residue_serials:
                 if serial not in kept:
                     continue
@@ -645,7 +645,7 @@ def build_cofactor_state(pdb_path: Path | str, chain: str | None, resseq: int | 
                 partners = cross
             if not partners:
                 continue
-            line = "CONECT" + "".join(f"{a:5d}" for a in (source, *partners))
+            line = conect_line((source, *partners))
         out.append(line)
     assert last_idx is not None
 
@@ -665,8 +665,6 @@ def build_cofactor_state(pdb_path: Path | str, chain: str | None, resseq: int | 
         if serials[t]:
             continue
         max_serial += 1
-        if max_serial > 99999:
-            raise ValueError("--pdb has no room for extra atom serials. Renumber the structure.")
         serials[t] = max_serial
         el = atom.GetSymbol()
         if t in names:
@@ -675,7 +673,7 @@ def build_cofactor_state(pdb_path: Path | str, chain: str | None, resseq: int | 
             name = next(f"H{i}" for i in range(1, 1000) if f"H{i}" not in used)
             used.add(name)
         xyz = conf.GetAtomPosition(t)
-        line = (f"HETATM{max_serial:5d} {_fmt_name(name, el)} {new_field}   "
+        line = (f"HETATM{encode_pdb_number(max_serial, 5)} {_fmt_name(name, el)} {new_field}   "
                 f"{xyz.x:8.3f}{xyz.y:8.3f}{xyz.z:8.3f}  1.00  0.00")
         added_lines.append(_with_charge(line, el.upper(), atom.GetFormalCharge()))
         if t in new:

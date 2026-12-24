@@ -20,8 +20,8 @@ Top-level commands are flat; run `pairzyme --help` for the installed list.
 | `predict` | AF3 / Boltz structure prediction; `--steps {prepare,run,collect}` selects sub-phases | `pairzyme predict --config build.yaml --out out/ --run-config af3.yaml` | `out/{prepared/, runs/, receptors/}` |
 | `build` | R/P complexes from a prepared receptor | `pairzyme build --config build.yaml --out out/` | `out/final_candidate_{R,P}_complex.pdb`, `summary.json`, `components.json` (atom names with map numbers) |
 | `curate` | Source-mode-aware receptor curation + optional atom-order verify | `pairzyme curate --pdb COMPLEX.pdb --mode af3 --out OUT/` | `OUT/{receptor.pdb, stripped.pdb, pocket.json, receptor_meta.json}` |
-| `curate` (selection) | Keep one chain, add or drop residues | add `--chain A --keep-resname NAP --drop-resname BME` | Disulfides are kept and metal coordination is accepted; other bonds between residues stop curation. Removed residues and resolved alternate locations are listed in `pocket.json` |
-| `curate` (+ verify) | Curate + RDKit substruct match against canonical SMILES | add `--verify-smiles 'CCO...'` (and `--ligand RES` if not auto-detected) | JSON output also carries `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` |
+| `curate` (selection) | Keep one chain, add or drop residues | add `--chain A --ligand FOL --drop-resname BME` | All components but the ligand and water stay. Disulfides are kept and metal coordination is accepted; other bonds between residues stop curation. Kept and removed residues and resolved alternate locations are listed in `pocket.json` |
+| `curate` (+ verify) | Curate + RDKit substruct match against canonical SMILES | add `--verify-smiles 'CCO...'` (and `--ligand RES` if there are several molecules) | JSON output also carries `verify_atom_order: {matched, n_atoms_pdb, n_atoms_smiles, map_pdb_to_smiles}` |
 | `validate` | Structural check against explicit ligand chemistry and 3D stereo | `pairzyme validate --complex-pdb C.pdb --smiles 'CCO' --ligand-chain X --cofactor-resname SAM --cofactor-atom-name CE` (a protein partner: add `--cofactor-resseq A:124`) | JSON checks + atom_mapping table; exit 1 on any defect; cofactor distances are informational |
 | `run` | Map, build and validate | `pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out/` | `out/{map/mapping.json, build/, validate/validation.json, REPORT.md}`; exit 1 if a complex fails |
 | `cofactor-state` | Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM); MCS or `--map crystal_atom,target_index` CSV, matched atoms keep crystal coordinates, missing atoms placed with SMILES stereo | `pairzyme cofactor-state --pdb in.pdb --resseq A:402 --resname SAH --smiles 'C[S@@+](CC[C@H](N)C(=O)O)C[C@H]1O[C@@H](n2cnc3c(N)ncnc32)[C@H](O)[C@@H]1O' --out-resname SAM --new-atom-names CE --out sam.pdb` | PDB with target charges, bond orders and hydrogens; JSON with mapping, added atoms with their closest atom of the protein and of metals, ligands and waters, `clashes`, stereo check; exit 1 on a clash or stereo mismatch |
@@ -39,8 +39,8 @@ Top-level commands are flat; run `pairzyme --help` for the installed list.
 | `--run-config` | AF3 run config YAML (`af3_dir`, `db_dir`, `hmmer_bindir`, preflight). Needed for AF3 `predict --steps run` and for `--launcher` |
 | `--launcher run.sh` | `predict` only, AF3 only: bake a hand-runnable bash script (per-job loop, baked AF3 paths) |
 | `--mode` | `curate`: `af3` / `apo` / `analogue` / `homologue` / `product` |
-| `--ligand` | 3-letter ligand resname; auto-detected when omitted (largest non-protein, non-water, non-static residue) |
-| `--pocket-center 'x,y,z'` | apo-mode pocket centre in Å; ignored otherwise |
+| `--ligand` | 3-letter ligand resname; needed when the structure holds more than one molecule besides protein, water and ions |
+| `--pocket-center 'x,y,z'` | pocket centre in Å; required for apo mode, ignored otherwise |
 | `--verify-smiles 'SMILES'` | `curate` only: match the retained product ligand to this SMILES; append `verify_atom_order` block |
 | `--reactive-dock` | `build` / `run`, states given as one SDF: `multiseed`, `gauss`, `tether` or `none`. Default: the search whose block is in the YAML |
 | `--gauss-strength` | `build`: depth of the potential of `gauss` in kcal/mol, instead of the YAML value |

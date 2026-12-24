@@ -23,6 +23,7 @@ from rdkit.Geometry import Point3D
 from scipy.optimize import linear_sum_assignment
 
 from .validation.structure_check import covalent_radius
+from .validation.structure_io import atom_serial, conect_line, encode_pdb_number
 
 
 class BondAssignError(ValueError):
@@ -311,7 +312,7 @@ def conect_lines(bonds: list[tuple[int, int, int]], serial: list[int]) -> list[s
     for s in sorted(partners):
         js = partners[s]
         for k in range(0, len(js), 4):
-            out.append("CONECT" + f"{s:5d}" + "".join(f"{t:5d}" for t in js[k:k + 4]))
+            out.append(conect_line((s, *js[k:k + 4])))
     return out
 
 
@@ -526,9 +527,7 @@ def write_complex(
         raise ValueError(f"receptor already has a chain {chain!r}; pass another --chain for the ligand")
     # receptor lines keep their serials, so its connection records stay valid;
     # the ligand continues after the largest serial
-    first = max((int(ln[6:11]) for ln in rec), default=0) + 1
-    if first + molh.GetNumAtoms() - 1 > 99999:
-        raise ValueError("PDB atom serial overflow; renumber the receptor first")
+    first = max((atom_serial(ln) for ln in rec), default=0) + 1
     head = [ln for ln in text if ln.startswith(("SSBOND", "LINK"))]
     rec_conect = [ln for ln in text if ln.startswith("CONECT")]
     body = [ln for ln in text if ln.startswith(("ATOM", "HETATM", "TER"))]
@@ -538,7 +537,7 @@ def write_complex(
         q, nm, el = xyz[a.GetIdx()], names[a.GetIdx()], a.GetSymbol()
         fc = a.GetFormalCharge()
         chg = f"{abs(fc)}{'+' if fc > 0 else '-'}" if fc else ""
-        lines.append(f"HETATM{first + a.GetIdx():5d} {nm:<4s} {resname:>3s} {chain}   1    "
+        lines.append(f"HETATM{encode_pdb_number(first + a.GetIdx(), 5)} {nm:<4s} {resname:>3s} {chain}   1    "
                      f"{q[0]:8.3f}{q[1]:8.3f}{q[2]:8.3f}  1.00  0.00          {el.upper():>2s}{chg}")
     # bonds straight from the pose molecule (it is the SMILES graph), so bond
     # orders stay on the same atoms as the formal charges; geometric matching

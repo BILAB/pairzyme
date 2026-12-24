@@ -6,26 +6,27 @@ description: The five receptor source modes (af3 / apo / analogue / homologue / 
 # Receptor source modes
 
 `pairzyme curate --mode <m>` accepts five inputs and converges on the
-same downstream contract: `receptor.pdb` (protein + static entities),
-`stripped.pdb` (protein-only), `pocket.json` (centre + size + metadata).
+same downstream contract: `receptor.pdb` (protein, metals, cofactors),
+`stripped.pdb` (the same without the ligand), `pocket.json` (centre + size + metadata).
 
 ## Mode matrix
 
 | mode | input description | ligand action | pocket source | extra notes |
 |---|---|---|---|---|
 | `af3` | AF3 / Boltz / Chai-1 output complex | drop | ligand centroid | default; use after `predict --steps collect` |
-| `apo` | apo crystal / homology model with no ligand | n/a (no drop) | `--pocket-center 'x,y,z'` if supplied, else protein bbox centroid | bbox fallback yields a 20 Å box; supply pocket centre for tighter sampling |
+| `apo` | apo crystal / homology model with no ligand | n/a (no drop) | `--pocket-center 'x,y,z'`, required; the box is 20 Å | curation stops without a centre; take the catalytic residues or the ligand of a superposed homologue |
 | `analogue` | crystal with substrate analogue / inhibitor | drop the analogue | analogue centroid | analogue gives the box position; the actual substrate is docked separately |
 | `homologue` | superposed homologue PDB with bound ligand | drop ligand | ligand centroid | similar to `af3`; the pre-aligned homologue gives a holo-like pocket |
-| `product` | product-only crystal | **keep ligand** | ligand centroid | also writes `stripped.pdb` so the protein-only receptor is available for redocking |
+| `product` | product-only crystal | **keep ligand** | ligand centroid | `stripped.pdb` is the receptor without the product, for redocking |
 
 ## What each mode emits
 
 ```
 <out>/
-  receptor.pdb         # protein + static entities (af3 / apo / analogue / homologue);
-                       # protein + static + ligand (product)
-  stripped.pdb         # protein-only copy (always written; excludes static entities and ligands)
+  receptor.pdb         # everything but ligand and water (af3 / apo / analogue / homologue);
+                       # the ligand stays in product mode
+  stripped.pdb         # receptor without the ligand (always written); metals and cofactors stay, because
+                       # the ligand must not be docked into their place
   pocket.json          # source_mode, ligand_resname, pocket_center [x,y,z],
                        # pocket_size [sx,sy,sz], static_entities_kept,
                        # n_ligand_atoms_dropped, n_ligand_atoms_kept
@@ -68,8 +69,9 @@ or supply CONECT records in the input PDB.
 
 ## Static-entity handling
 
-`pocket.json:static_entities_kept` lists the ions / cofactors retained
-on the receptor side. The default keep-list lives in
-`pairzyme.defaults.DEFAULT_KEEP_STATIC_ENTITIES`; inspect it via
-`python -c "import pairzyme.defaults as d; print(d.DEFAULT_KEEP_STATIC_ENTITIES)"`.
-Override with `keep_static=[...]` in the Python API.
+No list of names decides what is kept. Ions, cofactors and additives all stay,
+and `pocket.json:static_entities_kept` lists them. Compare this list with the
+inventory of the source and remove additives with `--drop-resname`.
+If the structure holds more than one molecule, name the ligand with `--ligand`;
+curation stops otherwise. `--keep-resname` (`keep_static=[...]` in Python) names
+a molecule that is part of the enzyme, or a modified amino acid.

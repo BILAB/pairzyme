@@ -25,7 +25,7 @@ def _ligand_mol_from_pdb(
     from rdkit import Chem
 
     from ..validation.qmmm_oracle import parse_residue_id, residue_id
-    from ..validation.structure_io import detect_format, read_with_chain_names
+    from ..validation.structure_io import detect_format, read_with_chain_names, with_decimal_serials
 
     text, shortened = read_with_chain_names(pdb_path)
     selected = None
@@ -65,7 +65,7 @@ def _ligand_mol_from_pdb(
                 cif_bonds[a, b] = order.upper()
     has_bonds = bool(cif_bonds) or any(line.startswith("CONECT") for line in keep_lines)
     keep_lines.append("END")
-    block = "\n".join(keep_lines) + "\n"
+    block = "\n".join(with_decimal_serials(keep_lines)) + "\n"
     mol = Chem.MolFromPDBBlock(block, sanitize=not cif_bonds, removeHs=False, proximityBonding=not has_bonds)
     if mol is None:
         raise ValueError(

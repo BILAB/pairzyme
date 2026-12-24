@@ -22,16 +22,18 @@ only and are not evidence for validation.
 `--mode homologue` assumes the source is already aligned to the target.
 Default curation removes waters and records their removed atom count. Use
 `curate --keep-waters` (Python: `keep_waters=True`) to retain ordered waters
-for review. Explicitly retain other required catalytic components via `keep_static`
-and check the output against the source inventory. Multiple identical
+for review. All other components stay in the receptor and are listed; remove
+additives with `--drop-resname` and check the output against the source
+inventory. Name the ligand if there is more than one molecule. Multiple identical
 residue names require unambiguous source selection before curation.
 Retained residues keep their explicit internal CONECT records, including
 bond-order multiplicity, and disulfides keep their SSBOND records. Connections
 to absent atoms fail before output. Metal coordination (LINK or CONECT) is
 accepted. Any other bond between residues stops curation because this path
-cannot preserve its topology: use an independently prepared, bond-validated
-receptor and keep the original connection evidence. Curation reports the
-residues it removed and the alternate locations it resolved; compare both with
+cannot preserve its topology: drop a glycan or crosslinker by name, or use an
+independently prepared, bond-validated receptor, and keep the original connection
+evidence. Curation reports the residues it kept or removed and the alternate
+locations it resolved; compare them with
 the source inventory. A modified amino acid stops curation until you name it
 with `--keep-resname` or `--drop-resname`.
 

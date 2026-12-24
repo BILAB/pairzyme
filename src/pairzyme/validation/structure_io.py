@@ -69,6 +69,75 @@ def read_with_chain_names(path: Path | str) -> tuple[str, dict[str, str]]:
     return structure.make_pdb_string(), renamed
 
 
+def read_with_component_bonds(path: Path | str) -> tuple[str, dict[str, str]]:
+    """`read_with_chain_names`, with the bond tables of the components of an mmCIF file as CONECT records.
+
+    Protein residues and water have none. A double bond repeats the partner.
+    """
+    text, renamed = read_with_chain_names(path)
+    if detect_format(path) == "pdb":
+        return text, renamed
+    import gemmi
+
+    from .qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES
+
+    tables: dict[str, list[tuple[str, str, str]]] = {}
+    block = gemmi.cif.read(str(path))[0]
+    for row in block.find("_chem_comp_bond.", ["comp_id", "atom_id_1", "atom_id_2", "value_order"]):
+        name, a, b, order = map(gemmi.cif.as_string, row)
+        if name not in STANDARD_AMINO_ACIDS and name not in WATER_RESNAMES:
+            tables.setdefault(name, []).append((a, b, order[:4].upper()))
+    lines = text.splitlines()
+    residues: dict[str, list[str]] = {}
+    for line in lines:
+        if line.startswith(("ATOM  ", "HETATM")) and line[17:20].strip() in tables:
+            residues.setdefault(line[17:27], []).append(line)
+    records: dict[tuple[int, int], int] = {}
+    for key, atoms in residues.items():
+        for alt in {ln[16] for ln in atoms} - {" "} or {" "}:
+            copy = {ln[12:16].strip(): ln for ln in atoms if ln[16] in {" ", alt}}
+            bonds = [(copy[a], copy[b], order) for a, b, order in tables[key[:3].strip()] if a in copy and b in copy]
+            try:
+                orders = _whole_orders(bonds)
+            except ValueError as exc:
+                log.warning("%s: the bonds of the mmCIF file are left out, because their orders cannot be written as "
+                            "single, double and triple bonds (%s)", key.strip(), exc)
+                continue
+            records.update({(atom_serial(a), atom_serial(b)): order for a, b, order in orders})
+    conect = [conect_line((a, *[b] * order)) for (a, b), order in records.items()]
+    end = next((i for i, line in enumerate(lines) if line.strip() == "END"), len(lines))
+    return "\n".join([*lines[:end], *conect, *(lines[end:] or ["END"])]) + "\n", renamed
+
+
+def _whole_orders(bonds: list[tuple[str, str, str]]) -> list[tuple[str, str, int]]:
+    """Bond orders as numbers; aromatic bonds become single and double ones."""
+    orders = {"SING": 1, "DOUB": 2, "TRIP": 3, "AROM": 0}
+    unknown = {order for *_, order in bonds} - orders.keys()
+    if unknown:
+        raise ValueError(f"value_order {', '.join(sorted(unknown))}")
+    if any(order == "AROM" for *_, order in bonds):
+        from rdkit import Chem
+
+        atoms = list(dict.fromkeys(line for bond in bonds for line in bond[:2]))
+        types = {"SING": Chem.BondType.SINGLE, "DOUB": Chem.BondType.DOUBLE, "TRIP": Chem.BondType.TRIPLE,
+                 "AROM": Chem.BondType.AROMATIC}
+        mol = Chem.RWMol()
+        for line in atoms:
+            atom = Chem.Atom(pdb_element(line).capitalize())
+            charge = line[78:80].strip()
+            atom.SetFormalCharge(int(charge[::-1]) if charge else 0)      # "1+"
+            mol.AddAtom(atom)
+        for a, b, order in bonds:
+            mol.AddBond(atoms.index(a), atoms.index(b), types[order])
+            if order == "AROM":
+                for line in (a, b):
+                    mol.GetAtomWithIdx(atoms.index(line)).SetIsAromatic(True)
+        Chem.SanitizeMol(mol)
+        Chem.Kekulize(mol, clearAromaticFlags=True)
+        return [(atoms[b.GetBeginAtomIdx()], atoms[b.GetEndAtomIdx()], int(b.GetBondTypeAsDouble())) for b in mol.GetBonds()]
+    return [(a, b, orders[order]) for a, b, order in bonds]
+
+
 def require_single_model(text: str, name: str) -> None:
     """Several models would be read as one structure with every atom repeated."""
     n = sum(line.startswith("MODEL ") for line in text.splitlines())
@@ -116,6 +185,42 @@ def encode_pdb_number(number: int, width: int) -> str:
         value, digit = divmod(value, 36)
         digits.append(alphabet[digit])
     return "".join(reversed(digits))
+
+
+def atom_serial(line: str) -> int:
+    """Serial number of an atom or TER line."""
+    return decode_pdb_number(line[6:11])
+
+
+def conect_line(serials) -> str:
+    """CONECT record of an atom and its partners."""
+    return "CONECT" + "".join(encode_pdb_number(s, 5) for s in serials)
+
+
+def with_decimal_serials(lines: list[str]) -> list[str]:
+    """The lines with serials that RDKit reads, which refuses hybrid-36 ones.
+
+    The atoms of CONECT records get the first numbers. If there are more atoms than
+    five digits can count, the others share the last number, which no record names.
+    """
+    atoms = [ln[6:11] for ln in lines if ln.startswith(("ATOM  ", "HETATM"))]
+    if not any(serial[:1].isalpha() for serial in atoms):
+        return lines
+    named = [ln[i:i + 5] for ln in lines if ln.startswith("CONECT")
+             for i in range(6, len(ln.rstrip()), 5) if ln[i:i + 5].strip()]
+    number = {serial: n for n, serial in enumerate(dict.fromkeys([*named, *atoms]), start=1)}
+    if len(set(named)) >= 99999:
+        raise ValueError("more than 99998 atoms have CONECT records; select the chains to check")
+    out = []
+    for ln in lines:
+        if ln.startswith(("ATOM  ", "HETATM")):
+            ln = f"{ln[:6]}{min(number[ln[6:11]], 99999):5d}{ln[11:]}"
+        elif ln.startswith("CONECT"):
+            ln = "CONECT" + "".join(f"{number[ln[i:i + 5]]:5d}" for i in range(6, len(ln.rstrip()), 5) if ln[i:i + 5].strip())
+        elif ln.startswith(("TER", "ANISOU")):
+            continue
+        out.append(ln)
+    return out
 
 
 def pdb_element(line: str) -> str:

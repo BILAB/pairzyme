@@ -30,7 +30,6 @@ from . import __version__
 from .defaults import (
     DEFAULT_HEAVY_ATOM_RMSD_THRESH_A,
     DEFAULT_IN_LINE_ANGLE_MIN_DEG,
-    DEFAULT_KEEP_STATIC_ENTITIES,
     DEFAULT_RXN_CENTER_RMSD_THRESH_A,
 )
 
@@ -436,7 +435,7 @@ def _predict_collect(out_dir: Path, inputs: tuple[Path, ...],
 )
 @click.option(
     "--ligand-resname", default=None,
-    help="ligand 3-letter resname for collect step; auto-detected if omitted",
+    help="ligand 3-letter resname for collect step; needed if a model holds several molecules",
 )
 def predict(
     extra_inputs: tuple[Path, ...],
@@ -611,12 +610,12 @@ def _build(config_path: Path, out_dir: Path, *, reactive_dock: str | None = None
     "--ligand",
     "ligand_resname",
     default=None,
-    help="ligand 3-letter resname; auto-detected when omitted",
+    help="ligand 3-letter resname; needed if the structure holds several molecules",
 )
 @click.option(
     "--pocket-center",
     default=None,
-    help="apo-mode pocket centre 'x,y,z' (Å); ignored for other modes",
+    help="pocket centre 'x,y,z' (Å); required for apo mode, ignored for other modes",
 )
 @click.option(
     "--verify-smiles",
@@ -628,7 +627,7 @@ def _build(config_path: Path, out_dir: Path, *, reactive_dock: str | None = None
 @click.option("--ligand-residue", default=None, metavar="CHAIN:RESSEQ",
               help="the copy of the ligand that marks the pocket, if there are several (default: the first)")
 @click.option("--keep-resname", "keep_resnames", multiple=True,
-              help="also keep this cofactor/ion residue (added to the default list, e.g. NAP)")
+              help="part of the enzyme: a cofactor that is not the ligand (e.g. NAP), or a modified amino acid")
 @click.option("--drop-resname", "drop_resnames", multiple=True,
               help="remove this residue first, with its LINK records (e.g. BME, a second-site ion)")
 @click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path))
@@ -671,8 +670,7 @@ def curate(
             chain=chain,
             ligand_residue=ligand_residue,
             drop_resnames=list(drop_resnames),
-            keep_static=(None if not keep_resnames else
-                         [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
+            keep_static=[r.upper() for r in keep_resnames],
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -689,10 +687,9 @@ def curate(
     for key in ("other_residues_removed", "altloc_residues_resolved", "selenomethionine_to_methionine",
                 "bonds_to_removed_residues", "other_copies_of_ligand"):
         payload[key] = pocket[key]
-    if pocket["other_residues_removed"]:
-        click.echo("curate: removed residues not on the keep list: "
-                   + ", ".join(f"{k} ({v} atoms)" for k, v in pocket["other_residues_removed"].items())
-                   + "; pass --keep-resname to keep one", err=True)
+    if res.static_entities_kept:
+        click.echo("curate: kept with the protein: " + ", ".join(res.static_entities_kept)
+                   + "; remove what is not part of the enzyme with --drop-resname", err=True)
     if verify_smiles:
         from .aam.atom_order import verify_ligand_atom_order
 

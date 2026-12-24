@@ -8,14 +8,7 @@ DEFAULT_GNINA_CNN_SCORING = "none"
 DEFAULT_POSE_TOP_K = 10
 DEFAULT_BEAM_SIZE = 30
 
-# Common 3-letter resnames for metals & cofactors retained from AF3 / QM/MM
-# inputs. We accept Amber/CHARMM variants like `MG2` (divalent magnesium) and
-# numbered metal labels (`ZN1`, `ZN2`, `MN1`). Cofactor list is extensible.
-DEFAULT_KEEP_STATIC_ENTITIES = [
-    "MG", "MG2", "ZN", "ZN1", "ZN2", "MN", "MN1", "MN2",
-    "FE", "FE2", "FE3", "CA", "CO", "CU", "NI", "K", "NA",
-    "FAD", "FMN", "NAD", "NDP", "SAM", "SAH", "PLP",
-]
+# Residue names of metal ions, with the Amber/CHARMM variants such as `MG2` and numbered labels (`ZN1`).
 KNOWN_METAL_RESNAMES = frozenset({
     "MG", "MG2", "ZN", "ZN1", "ZN2", "MN", "MN1", "MN2",
     "FE", "FE2", "FE3", "CA", "CO", "CU", "NI", "K", "NA",

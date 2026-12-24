@@ -22,7 +22,7 @@ pairzyme predict --config build.yaml --out out/ --steps collect
 | `<out>/runs/` | Per-job backend output directories |
 | `<out>/receptors/` | Curated `receptor.pdb` + `pocket.json` per model |
 
-`--steps collect` with positional inputs (PDB / CIF files or directories) curates an existing prediction set without running the predictor again. Specify `--backend boltz` for Boltz outputs when no configuration file is given. Collection records each model's score when its matching score file is available. Collection reports the number of successful models and exits with code 1 if none were collected. AF3 scores come from the summary confidence JSON or the seed/sample ranking CSV. [AF3 output format](https://github.com/google-deepmind/alphafold3/blob/v3.0.1/docs/output.md)
+`--steps collect` with positional inputs (PDB / CIF files or directories) curates an existing prediction set without running the predictor again. Specify `--backend boltz` for Boltz outputs when no configuration file is given. Collection records each model's score when its matching score file is available. If a model holds several molecules, such as a substrate and a cofactor, name the ligand that marks the pocket with `--ligand-resname`. Collection reports the number of successful models and exits with code 1 if none were collected. AF3 scores come from the summary confidence JSON or the seed/sample ranking CSV. [AF3 output format](https://github.com/google-deepmind/alphafold3/blob/v3.0.1/docs/output.md)
 
 Repeat an entity name in `state_composition` to include multiple copies in the same state.
 

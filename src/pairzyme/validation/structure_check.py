@@ -1,8 +1,8 @@
 """Structure validation for docked / built complexes.
 
 Checks (per pose / per ligand chain):
-    1. bond_length    — every heavy-heavy bond within [0.9, 2.0] Å, every
-                        heavy-H bond within [0.7, 1.3] Å
+    1. bond_length    — every bond within 0.75-1.15 times the sum of the
+                        covalent radii of its two elements
     2. valence        — exact heavy-atom graph, charges, hydrogen counts
                         and 3D stereochemistry match the input SMILES
     3. ring_closure   — every SMILES ring is closed in the complex PDB
@@ -46,6 +46,24 @@ def is_metal_donor_pair(first: str, second: str) -> bool:
 
     return ((first in DONOR_ELEMENTS and gemmi.Element(second).is_metal)
             or (second in DONOR_ELEMENTS and gemmi.Element(first).is_metal))
+
+
+@cache
+def covalent_radius(element: str) -> float:
+    """Single-bond covalent radius (A, Cordero 2008) of an element symbol in any case."""
+    from rdkit import Chem
+
+    return Chem.GetPeriodicTable().GetRcovalent(element.capitalize())
+
+
+def bond_length_range(first: str, second: str) -> tuple[float, float]:
+    """Shortest and longest length (A) accepted for a bond between two elements.
+
+    0.75 leaves room for triple bonds (N2 is at 0.77 of the sum of the radii); bonds of
+    cofactors in crystal structures reach 1.10.
+    """
+    total = covalent_radius(first) + covalent_radius(second)
+    return round(0.75 * total, 3), round(1.15 * total, 3)
 
 
 @dataclass
@@ -167,18 +185,18 @@ def _match_reference(mol_pose, smiles: str):
     )
     if heavy_bonds != ref.GetNumBonds():
         return ref, None
-    match = mol_pose.GetSubstructMatch(ref, useChirality=True)
-    if match and any(
-        ref.GetAtomWithIdx(i).GetTotalNumHs(includeNeighbors=True)
-        != mol_pose.GetAtomWithIdx(j).GetTotalNumHs(includeNeighbors=True)
-        for i, j in enumerate(match)
-    ):
-        return ref, None
-    return ref, (match or None)
+    # the N and NH of an imidazole match either way without their hydrogens, so these are compared in every match
+    hydrogens = [[a.GetTotalNumHs(includeNeighbors=True) for a in m.GetAtoms()] for m in (ref, mol_pose)]
+    params = Chem.SubstructMatchParameters()
+    params.useChirality = True
+    params.maxMatches = 1
+    params.setExtraFinalCheck(lambda _, match: all(hydrogens[0][i] == hydrogens[1][j] for i, j in enumerate(match)))
+    matches = mol_pose.GetSubstructMatches(ref, params)
+    return ref, (matches[0] if matches else None)
 
 
-def _check_bond_length(mol, *, hh_lo=0.9, hh_hi=2.0, hH_lo=0.7, hH_hi=1.3) -> CheckResult:
-    """Heavy-heavy 0.9-2.0 Å, heavy-H 0.7-1.3 Å."""
+def _check_bond_length(mol) -> CheckResult:
+    """Every bond within the range of its two elements."""
     conf = mol.GetConformer()
     defects = []
     for bond in mol.GetBonds():
@@ -188,8 +206,7 @@ def _check_bond_length(mol, *, hh_lo=0.9, hh_hi=2.0, hH_lo=0.7, hH_hi=1.3) -> Ch
         pi = conf.GetAtomPosition(i)
         pj = conf.GetAtomPosition(j)
         d = math.sqrt((pi.x - pj.x) ** 2 + (pi.y - pj.y) ** 2 + (pi.z - pj.z) ** 2)
-        is_h = a_i.GetSymbol() == "H" or a_j.GetSymbol() == "H"
-        lo, hi = (hH_lo, hH_hi) if is_h else (hh_lo, hh_hi)
+        lo, hi = bond_length_range(a_i.GetSymbol(), a_j.GetSymbol())
         if not (lo <= d <= hi):
             defects.append({
                 "i": i, "j": j,

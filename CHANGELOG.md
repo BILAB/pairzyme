@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `mdflow-input` keeps mdflow's restrained NPT (`rest_pr`) and stepwise release (`pre_pr`) when restraints are given.
   Both stages were switched off, so the restraints ended with the equilibration. `restrained_production: false` in the spec
   gives the former behaviour.
+- `validate` and `handoff` take the limits of a bond length from the covalent radii of its two elements, instead of
+  0.9–2.0 Å for all. S–S, C–I, C–Br, P–S and S–H bonds of normal length pass now, and a C–C bond of 1.8 Å fails.
+
+### Fixed
+
+- `add-ligand-conect` matches molecules with S–H, P–H, Se–H and silicon, and molecules with many equal end atoms such as
+  inositol hexaphosphate, which stopped with a false hydrogen count.
+- `validate` accepts a ring with N and NH, such as imidazole, for every order of its atoms.
 
 ## [0.1.0] — 2026-12-24
 

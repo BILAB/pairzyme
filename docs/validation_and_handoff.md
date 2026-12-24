@@ -10,7 +10,7 @@ pairzyme validate --complex-pdb complex.pdb --smiles 'CCO' --ligand-chain X --ou
 
 | Check | Criterion |
 |---|---|
-| `bond_length` | Heavy–heavy bonds within 0.9–2.0 Å, heavy–H bonds within 0.7–1.3 Å |
+| `bond_length` | Every bond within 0.75–1.15 times the sum of the covalent radii of its two elements (C–C 1.14–1.75 Å, S–S 1.58–2.42 Å, C–H 0.80–1.23 Å) |
 | `valence` | Heavy-atom graph, charges, hydrogen counts and 3D stereochemistry match the SMILES |
 | `ring_closure` | Every SMILES ring is closed in the PDB |
 | `clash` | Count of receptor–ligand heavy-atom pairs at or below 2.0 Å (metal to O, N or S: 1.7 Å) |

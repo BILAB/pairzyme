@@ -19,12 +19,9 @@ from pathlib import Path
 import numpy as np
 from rdkit import Chem
 from rdkit.Geometry import Point3D
+from scipy.optimize import linear_sum_assignment
 
-# Cordero 2008 single-bond covalent radii (A); used only to list candidate bonds.
-COV_R = {
-    "H": 0.31, "C": 0.76, "N": 0.71, "O": 0.66, "S": 1.05, "P": 1.07,
-    "F": 0.57, "CL": 1.02, "BR": 1.20, "I": 1.39, "B": 0.84, "SE": 1.20,
-}
+from .validation.structure_check import covalent_radius
 
 
 class BondAssignError(ValueError):
@@ -46,11 +43,8 @@ def _candidate_graph(elems: list[str], xyz: np.ndarray, multiplier: float) -> Ch
         rw.AddAtom(a)
     for i in range(len(elems)):
         for j in range(i + 1, len(elems)):
-            ri, rj = COV_R.get(elems[i].upper()), COV_R.get(elems[j].upper())
-            if ri is None or rj is None:
-                continue
             d = float(np.linalg.norm(xyz[i] - xyz[j]))
-            if 0.4 < d < (ri + rj) * multiplier:
+            if 0.4 < d < (covalent_radius(elems[i]) + covalent_radius(elems[j])) * multiplier:
                 rw.AddBond(i, j, Chem.BondType.SINGLE)
     return _finish(rw)
 
@@ -103,6 +97,23 @@ _USUAL_LENGTH = {
 }
 
 
+_H_REACH = 1.21     # times the sum of the covalent radii: 1.29 A for C-H, 1.65 A for S-H
+_MAX_MATCHES = 100000
+_NO_BOND = 1e9      # cost of a place that an atom cannot take
+
+
+def _equal_end_atoms(ref: Chem.Mol) -> dict[int, int]:
+    """{atom: its only neighbour} for atoms of one element that end at the same neighbour."""
+    out: dict[int, int] = {}
+    for centre in ref.GetAtoms():
+        ends: dict[int, list[int]] = {}
+        for n in centre.GetNeighbors():
+            if n.GetDegree() == 1 and centre.GetDegree() > 1:
+                ends.setdefault(n.GetAtomicNum(), []).append(n.GetIdx())
+        out.update((i, centre.GetIdx()) for same in ends.values() if len(same) > 1 for i in same)
+    return out
+
+
 def match_smiles(
     elems: list[str], xyz: np.ndarray, smiles: str | Chem.Mol, multiplier: float = 1.30,
     known: dict[int, int] | None = None,
@@ -127,11 +138,6 @@ def match_smiles(
         raise BondAssignError(
             f"heavy-atom count {len(heavy)} != SMILES heavy-atom count {ref.GetNumAtoms()}")
     cand = _candidate_graph([elems[i] for i in heavy], xyz[heavy], multiplier)
-    matches = cand.GetSubstructMatches(_plain_template(ref), uniquify=False, maxMatches=2000 if not known else 100000)
-    if known:
-        matches = [m for m in matches if all(heavy[m[i]] == k for i, k in known.items())]
-    if not matches:
-        raise BondAssignError("SMILES bond graph not found among close heavy-atom pairs")
     hxyz = xyz[heavy]
 
     usual = []
@@ -147,9 +153,10 @@ def match_smiles(
     near: dict[int, int] = {}
     for h in hyd:
         d = np.linalg.norm(hxyz - xyz[h], axis=1)
-        if float(d.min()) > 1.3:
-            raise BondAssignError(f"H atom {h} is {d.min():.2f} A from any heavy atom")
-        near[h] = int(np.argmin(d))
+        k = int(np.argmin(d))
+        if float(d[k]) > _H_REACH * (covalent_radius(elems[heavy[k]]) + covalent_radius("H")):
+            raise BondAssignError(f"H atom {h} is {d[k]:.2f} A from any heavy atom")
+        near[h] = k
     got = [0] * len(heavy)
     for k in near.values():
         got[k] += 1
@@ -157,6 +164,42 @@ def match_smiles(
 
     def h_mismatch(m):
         return sum(got[k] != want[i] for i, k in enumerate(m)) if hyd else 0
+
+    # Only the rest of the molecule is enumerated. The end atoms, such as the O of a phosphate,
+    # then get the places with the smallest sum of their costs: with them, inositol
+    # hexaphosphate would match in 559872 ways.
+    ends = _equal_end_atoms(ref)
+    length = {i: want for a, b, want in usual for i in (a, b) if i in ends}
+    core, inner = Chem.RWMol(_plain_template(ref)), [i for i in range(len(heavy)) if i not in ends]
+    for i in sorted(ends, reverse=True):
+        core.RemoveAtom(i)
+    found = cand.GetSubstructMatches(_finish(core), uniquify=False, maxMatches=_MAX_MATCHES)
+    if len(found) == _MAX_MATCHES:
+        raise BondAssignError(f"the SMILES fits the atoms in {_MAX_MATCHES} ways or more")
+
+    def end_cost(i, k, place):
+        """h_mismatch and misfit of the end atom ``i`` at ``k``, in this order."""
+        if (k in place.values() or cand.GetBondBetweenAtoms(place[ends[i]], k) is None
+                or cand.GetAtomWithIdx(k).GetAtomicNum() != ref.GetAtomWithIdx(i).GetAtomicNum()
+                or (known or {}).get(i, heavy[k]) != heavy[k]):
+            return _NO_BOND
+        d = float(np.linalg.norm(hxyz[place[ends[i]]] - hxyz[k]))
+        return 1e4 * (bool(hyd) and got[k] != want[i]) + ((d - length[i]) ** 2 if length[i] else 0.0) + 1e-6 * d
+
+    matches = []
+    for m in found:
+        place = dict(zip(inner, m))
+        if any(heavy[place[i]] != k for i, k in (known or {}).items() if i in place):
+            continue
+        if ends:
+            cost = np.array([[end_cost(i, k, place) for k in range(len(heavy))] for i in ends])
+            rows, columns = linear_sum_assignment(cost)
+            if cost[rows, columns].max() >= _NO_BOND:
+                continue
+            place.update(zip(ends, map(int, columns)))
+        matches.append([place[i] for i in range(len(heavy))])
+    if not matches:
+        raise BondAssignError("SMILES bond graph not found among close heavy-atom pairs")
 
     best = min(matches, key=lambda m: (h_mismatch(m), misfit(m)))
     if h_mismatch(best):

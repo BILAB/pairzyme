@@ -5,10 +5,10 @@ import re
 from pathlib import Path
 
 import numpy as np
-from rdkit import Chem
 
-from .pose_select import COV_R, BondAssignError, conect_lines, smiles_graph
+from .pose_select import BondAssignError, conect_lines, smiles_graph
 from .validation.qmmm_oracle import parse_residue_id, residue_id
+from .validation.structure_check import covalent_radius
 from .validation.structure_io import pdb_element, read_as_pdb_text, require_single_model
 
 
@@ -29,9 +29,7 @@ def _residues(lines: list[str]) -> dict[str, dict[str, list[dict]]]:
 
 def _by_distance(atoms: list[dict], multiplier: float) -> list[tuple[int, int, int]]:
     bonds = []
-    periodic = Chem.GetPeriodicTable()
-    radii = [COV_R[a["elem"]] if a["elem"] in COV_R else periodic.GetRcovalent(a["elem"].capitalize())
-             for a in atoms]
+    radii = [covalent_radius(a["elem"]) for a in atoms]
     for i, a in enumerate(atoms):
         for j in range(i + 1, len(atoms)):
             b = atoms[j]

@@ -137,14 +137,52 @@ def test_one_alternate_location_is_kept(tmp_path):
     "OC(=O)CC(O)(CC(=O)O)C(=O)O", "OS(=O)(=O)c1ccccc1", DMAPP, "[Mg+2]",
 ])
 def test_bonds_and_charges_follow_the_smiles_for_any_conformer(smiles):
+    """The conformer is made from the same molecule, so each bond and charge has one right place."""
     for seed in range(1, 11):
         mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
         AllChem.EmbedMolecule(mol, randomSeed=seed)
         xyz = np.round(mol.GetConformer().GetPositions(), 3)
         bonds, charges = smiles_graph([a.GetSymbol() for a in mol.GetAtoms()], xyz, smiles)
-        assert {b[:2] for b in bonds} == {
-            tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))) for b in mol.GetBonds()}
-        assert sum(charges.values()) == Chem.GetFormalCharge(mol)
+        back, ref = _molecule_of(mol, bonds, charges), Chem.MolFromSmiles(smiles)
+        assert Chem.MolToSmiles(back, isomericSmiles=False) == Chem.MolToSmiles(ref, isomericSmiles=False)
+        assert back.HasSubstructMatch(ref, useChirality=True)
+        order = {b[:2]: b[2] for b in bonds}
+        for b in mol.GetBonds():
+            pair = tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())))
+            assert order.pop(pair) == b.GetBondTypeAsDouble() or (b.GetIsAromatic() and pair not in order)
+        assert not order
+        assert charges == {a.GetIdx(): a.GetFormalCharge() for a in mol.GetAtoms() if a.GetFormalCharge()}
+
+
+def _molecule_of(mol, bonds, charges):
+    """The elements and positions of ``mol`` with the given bonds and charges, without hydrogens."""
+    back = Chem.RWMol()
+    for a in mol.GetAtoms():
+        new = Chem.Atom(a.GetAtomicNum())
+        new.SetFormalCharge(charges.get(a.GetIdx(), 0))
+        new.SetNoImplicit(True)
+        back.AddAtom(new)
+    for i, j, order in bonds:
+        back.AddBond(i, j, Chem.BondType.values[order])
+    back = back.GetMol()
+    back.AddConformer(Chem.Conformer(mol.GetConformer()))
+    Chem.SanitizeMol(back)
+    Chem.AssignStereochemistryFrom3D(back)
+    return Chem.RemoveHs(back)
+
+
+@pytest.mark.parametrize("smiles", [
+    "OP(=O)(O)OC1C(OP(=O)(O)O)C(OP(=O)(O)O)C(OP(=O)(O)O)C(OP(=O)(O)O)C1OP(=O)(O)O",       # 559872 matches
+    "OP(=O)(O)OCC(COP(=O)(O)O)(COP(=O)(O)O)COP(=O)(O)O",      # 31104 matches
+])
+def test_molecule_with_many_equal_atoms_is_matched_in_any_atom_order(smiles):
+    for seed in range(1, 6):
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        AllChem.EmbedMolecule(mol, randomSeed=seed)
+        mol = Chem.RenumberAtoms(mol, np.random.default_rng(seed).permutation(mol.GetNumAtoms()).tolist())
+        bonds, charges = smiles_graph([a.GetSymbol() for a in mol.GetAtoms()], mol.GetConformer().GetPositions(), smiles)
+        assert set(bonds) == {(*sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())), int(b.GetBondTypeAsDouble()))
+                              for b in mol.GetBonds()} and not charges
 
 
 def _pdb_of(smiles, resname, chain, resseq, first, shift):

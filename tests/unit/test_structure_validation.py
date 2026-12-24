@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
+import numpy as np
 import pytest
 from click.testing import CliRunner
+from rdkit import Chem
+from rdkit.Chem import AllChem
 
 from pairzyme.cli import cli
 from pairzyme.validation.structure_check import validate_complex
@@ -83,7 +87,9 @@ def test_charge_and_no_receptor_controls(tmp_path):
 def test_3d_chirality_control(tmp_path):
     # Unique substituents on a tetrahedral center; reflection reverses its
     # handedness while preserving every bond length and connectivity.
-    xyz = ((0,0,0), (.8,.8,.8), (.8,-.8,-.8), (-.8,.8,-.8), (-.8,-.8,.8))
+    corners = ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1))
+    lengths = (1.36, 1.77, 1.94, 1.47)      # C-F, C-Cl, C-Br, C-N
+    xyz = ((0, 0, 0), *(tuple(c * d / 3 ** .5 for c in corner) for corner, d in zip(corners, lengths)))
     pdb = complex_pdb(tmp_path, elements=("C", "F", "Cl", "Br", "N"),
                       xyz=xyz, bonds=((1,2), (1,3), (1,4), (1,5)))
     a = validate_complex(pdb, "N[C@](F)(Cl)Br")
@@ -164,3 +170,68 @@ def test_nac_partner_can_be_a_protein_residue(tmp_path):
     assert nac(res).ok and nac(res).details["closest_3_aa"][0] == pytest.approx(3.162, abs=1e-3)
     assert nac(res).details["cofactor"] == "ASP A:124@OD2"
     assert res.provenance["cofactor_resseq"] == 124
+
+
+def _hydrogenated(smiles, order=None):
+    """A conformer from RDKit as PDB text without bonds; `order` shuffles the atoms."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(mol, randomSeed=5) == 0
+    AllChem.UFFOptimizeMolecule(mol)
+    if order is not None:
+        mol = Chem.RenumberAtoms(mol, np.random.default_rng(order).permutation(mol.GetNumAtoms()).tolist())
+    lines, count = ["ATOM      1  CA  ALA A   1      30.000  30.000  30.000  1.00  0.00           C"], {}
+    for i, (atom, p) in enumerate(zip(mol.GetAtoms(), mol.GetConformer().GetPositions()), start=2):
+        el = atom.GetSymbol().upper()
+        count[el] = count.get(el, 0) + 1
+        lines.append(f"HETATM{i:5d} {el + str(count[el]):<4s} LIG X   1    {p[0]:8.3f}{p[1]:8.3f}{p[2]:8.3f}"
+                     f"  1.00  0.00          {el:>2s}")
+    return "\n".join([*lines, "END"]) + "\n"
+
+
+def _with_smiles_bonds(tmp_path, smiles, order=None):
+    from pairzyme.ligand_conect import add_ligand_conect
+
+    source, out = tmp_path / "plain.pdb", tmp_path / "bonds.pdb"
+    source.write_text(_hydrogenated(smiles, order))
+    add_ligand_conect(source, out, [f"LIG:{smiles}"])
+    return out
+
+
+@pytest.mark.parametrize("smiles", ["CCS", "CSSC", "CCI", "COP(=O)([O-])SC", "[SiH3]c1ccccc1", "C[SeH]", "CP", "CB(O)O"])
+def test_long_bonds_of_heavier_elements_are_accepted(tmp_path, smiles):
+    """The geometry is the UFF minimum of RDKit."""
+    result = validate_complex(_with_smiles_bonds(tmp_path, smiles), smiles)
+    assert result.overall_ok, [c for c in result.checks if not c.ok]
+
+
+@pytest.mark.parametrize("smiles, moved, distance", [
+    ("CSSC", "S2", 2.6), ("CCI", "I1", 2.7), ("CCS", "S1", 2.2), ("CC", "C2", 1.95), ("CO", "O1", 1.0)])
+def test_stretched_and_compressed_bonds_are_rejected_for_every_element(tmp_path, smiles, moved, distance):
+    """The atom and all atoms behind it are moved along the bond, so that one bond has a wrong length."""
+    path = _with_smiles_bonds(tmp_path, smiles)
+    lines = path.read_text().splitlines()
+    rows = {ln[12:16].strip(): i for i, ln in enumerate(lines) if ln.startswith("HETATM")}
+    xyz = {n: np.array([float(lines[i][k:k + 8]) for k in (30, 38, 46)]) for n, i in rows.items()}
+    partner = min((n for n in xyz if n != moved and not n.startswith("H")),
+                  key=lambda n: np.linalg.norm(xyz[n] - xyz[moved]))
+    axis = (xyz[moved] - xyz[partner]) / np.linalg.norm(xyz[moved] - xyz[partner])
+    shift = axis * (distance - np.linalg.norm(xyz[moved] - xyz[partner]))
+    for name, i in rows.items():
+        if np.linalg.norm(xyz[name] - xyz[moved]) < np.linalg.norm(xyz[name] - xyz[partner]):
+            lines[i] = lines[i][:30] + "".join(f"{v:8.3f}" for v in xyz[name] + shift) + lines[i][54:]
+    path.write_text("\n".join(lines) + "\n")
+    result = validate_complex(path, smiles)
+    (check,) = [c for c in result.checks if c.name == "bond_length"]
+    assert not check.ok and [d["distance_aa"] for d in check.details["defects"]] == [pytest.approx(distance, abs=0.002)]
+
+
+@pytest.mark.parametrize("smiles", ["c1c[nH]cn1", "c1ccc2[nH]cnc2c1", "c1cn[nH]c1"])
+def test_ring_with_n_and_nh_passes_in_any_atom_order(tmp_path, smiles):
+    for order in range(1, 7):
+        result = validate_complex(_with_smiles_bonds(tmp_path, smiles, order), smiles)
+        assert result.overall_ok, (order, [c for c in result.checks if not c.ok])
+        lines = {int(ln[6:11]): ln for ln in (tmp_path / "bonds.pdb").read_text().splitlines() if ln.startswith("HETATM")}
+        hydrogens = [ln for ln in lines.values() if ln[76:78] == " H"]
+        for row in result.atom_mapping:      # H within bonding distance of the atom, from the coordinates
+            near = sum(math.dist(row["pose_xyz"], [float(h[k:k + 8]) for k in (30, 38, 46)]) < 1.25 for h in hydrogens)
+            assert near == Chem.MolFromSmiles(smiles).GetAtomWithIdx(row["smiles_atom_idx"]).GetTotalNumHs()

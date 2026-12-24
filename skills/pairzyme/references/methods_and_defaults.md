@@ -103,7 +103,7 @@ Neither primary paper above calibrates these package settings.
 
 | Check | Actual rule and code origin | Limits |
 |---|---|---|
-| Ligand bond lengths | `src/pairzyme/validation/structure_check.py`, `_check_bond_length`: heavy–heavy 0.9–2.0 Å inclusive; bonds involving H 0.7–1.3 Å inclusive | Broad implementation screening windows, without element-, bond-order- or mechanism-specific calibration. |
+| Ligand bond lengths | `src/pairzyme/validation/structure_check.py`, `bond_length_range`: 0.75–1.15 × the sum of the covalent radii of the two elements (Cordero et al. 2008, doi:10.1039/b801115j, as in RDKit) | Screening window by element, without bond order or mechanism. Triple bonds lie at 0.77 or above; 1036 cofactor bonds measured in crystal structures lay between 0.79 and 1.10. |
 | Receptor–ligand clashes | The same source, `_check_clash`: reject any heavy-atom pair at distance ≤ 2.0 Å, or ≤ 1.7 Å between a metal and O, N or S | Fixed-distance screen; different from state-score < 1.7 Å and coupled docking's radius-based heuristic (`DEFAULT_COUPLED_CLASH_VDW_FACTOR = 0.6`). Record the check actually used. |
 | Chemical identity | The same source, `validate_complex`, `_match_reference`, `_check_valence`, `_check_ring_closure` | Finite coordinates, protein presence, successful sanitization, matching heavy-atom graph, charges, H counts, rings and 3D stereochemistry. Explicit ligand CONECT bond orders are required; desired chemistry is not assigned onto the pose. A pass covers one ligand chain. |
 | Closest-distance probe | The same source, `_check_nac` | Reports the closest three ligand/cofactor heavy-atom distances. It has no distance acceptance threshold: valid probe inputs return `ok=True` regardless of distance. |

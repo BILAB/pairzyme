@@ -317,6 +317,30 @@ def test_charge_calculation_that_does_not_converge_is_explained(tmp_path):
     spec = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "CC(=O)[O-]"}])
     with pytest.raises(ValueError, match="did not converge.*Give prep and frcmod"):
         build_mdflow_input(spec, tmp_path / "out", parameterize_components=True, amber_bin=tmp_path)
+# ---------------------------------------------------------------- system.yaml
+
+
+def test_lists_of_the_user_join_the_generated_ones(tmp_path):
+    for f in ("LIG.lib", "frcmod.LIG"):
+        (tmp_path / f).write_text("x\n")
+    mine = {"atoms": ["3@CA", "5@CA"], "r2": 1.0, "r3": 9.0, "r4": 12.0, "k": 5.0}
+    spec = _spec(tmp_path, _protein() + _ligand_atoms("CCO", "LIG", "X", 1),
+                 [{"from": "X:1", "smiles": "CCO", "prep": "LIG.lib", "frcmod": "frcmod.LIG"}],
+                 restraints=[{"atoms": ["A:12@O", "X:1@O1"], "r2": 2.5, "r3": 3.0, "r4": 5.0, "k": 10.0}],
+                 mdflow={"forcefield": {"custom_frcmod": ["mine.frcmod"], "custom_prep": ["mine.prep"]},
+                         "restraints": {"distance": [mine]}})
+    out = tmp_path / "out"
+    build_mdflow_input(spec, out)
+    ff = yaml.safe_load((out / "system.yaml").read_text())["forcefield"]
+    assert ff == {"custom_prep": ["components/supplied_LIG.lib", "mine.prep"],
+                  "custom_frcmod": ["components/supplied_frcmod.LIG", "mine.frcmod"]}
+    prepared = _write(tmp_path / "prepared.pdb", read_pdb(out / "complex_md.pdb"))
+    for _ in range(2):                                 # a second run writes its own entry anew
+        resolve_restraints(out, prepared)
+        rows = yaml.safe_load((out / "system.yaml").read_text())["restraints"]["distance"]
+        assert rows[0] == mine and [r["atoms"] for r in rows] == [["3@CA", "5@CA"], ["3@O", "7@O1"]]
+
+
 def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp_path):
     """Two identical chains: the names match twice, the coordinates once."""
     a = _protein()

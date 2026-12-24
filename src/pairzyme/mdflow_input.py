@@ -880,9 +880,15 @@ def _is_water(smiles: str) -> bool:
 
 
 def _merge(a: dict, b: dict) -> dict:
+    """``b`` over ``a``. Lists are joined, with ``b`` last: a file of ``b`` is loaded after those of ``a``."""
     out = dict(a)
     for k, v in b.items():
-        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+        old = out.get(k)
+        if isinstance(v, dict) and isinstance(old, dict):
+            v = _merge(old, v)
+        elif isinstance(v, list) and isinstance(old, list):
+            v = old + [x for x in v if x not in old]
+        out[k] = v
     return out
 
 
@@ -955,8 +961,18 @@ def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None 
         out.append(item)
     text = config.read_text()
     cfg = yaml.safe_load(text) or {}
-    cfg.setdefault("restraints", {})["distance"] = out
+    # keep the restraints of the user; those of an earlier run of this command are written anew
+    done = input_dir / "restraints.resolved.json"
+    earlier = [r["atoms"] for r in json.loads(done.read_text())] if done.is_file() else []
+    section = cfg.get("restraints") or {}
+    kept = [r for r in section.get("distance") or [] if r.get("atoms") not in earlier]
+    twice = [r["atoms"] for r in out if any(set(r["atoms"]) == set(k.get("atoms") or []) for k in kept)]
+    if twice:
+        raise ValueError(f"{config.name} already restrains {twice}; remove those entries or the ones of the spec")
+    cfg["restraints"] = {**section, "distance": kept + out}
+    done.write_text(json.dumps(out, indent=2) + "\n")
     header = "".join(line for line in text.splitlines(keepends=True) if line.startswith("#"))
     config.write_text(header + yaml.safe_dump(cfg, sort_keys=False))
-    return {"config": str(config), "prepared": str(prepared_pdb), "translation_A": [round(float(x), 3) for x in shift],
+    return {"config": str(config), "prepared": str(prepared_pdb), "kept_restraints": kept,
+            "translation_A": [round(float(x), 3) for x in shift],
             "restraints": [{"from": [a["selector"] for a in r["atoms"]], "to": o["atoms"]} for r, o in zip(req, out)]}

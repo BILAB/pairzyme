@@ -815,7 +815,7 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         req.append(item)
     (out_dir / "restraints.request.json").write_text(json.dumps(req, indent=2) + "\n")
     # system.yaml skeleton
-    cfg: dict = {"replicas": 1, "input": {"pdb": "complex_md.pdb"}}
+    cfg: dict = {"input": {"pdb": "complex_md.pdb"}}
     own = [c["parameters"] for c in comps if "prep" in (c.get("parameters") or {})]
     for m in modified:
         own.append(_copy_parameters(m, base, out_dir / "components", supplied))

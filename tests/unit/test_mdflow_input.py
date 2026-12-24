@@ -341,6 +341,15 @@ def test_lists_of_the_user_join_the_generated_ones(tmp_path):
         assert rows[0] == mine and [r["atoms"] for r in rows] == [["3@CA", "5@CA"], ["3@O", "7@O1"]]
 
 
+def test_replicas_are_left_to_mdflow(tmp_path):
+    lig = _ligand_atoms("CCO", "LIG", "X", 1)
+    comps = [{"from": "X:1", "smiles": "CCO"}]
+    build_mdflow_input(_spec(tmp_path, _protein() + lig, comps), tmp_path / "a")
+    assert "replicas" not in yaml.safe_load((tmp_path / "a/system.yaml").read_text())
+    build_mdflow_input(_spec(tmp_path, _protein() + lig, comps, mdflow={"replicas": 5}), tmp_path / "b")
+    assert yaml.safe_load((tmp_path / "b/system.yaml").read_text())["replicas"] == 5
+
+
 def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp_path):
     """Two identical chains: the names match twice, the coordinates once."""
     a = _protein()

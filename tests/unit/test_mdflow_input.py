@@ -317,3 +317,24 @@ def test_charge_calculation_that_does_not_converge_is_explained(tmp_path):
     spec = _spec(tmp_path, _protein() + lig, [{"from": {"chain": "X"}, "smiles": "CC(=O)[O-]"}])
     with pytest.raises(ValueError, match="did not converge.*Give prep and frcmod"):
         build_mdflow_input(spec, tmp_path / "out", parameterize_components=True, amber_bin=tmp_path)
+def test_restraint_stays_on_its_copy_when_the_prepared_pdb_has_another_order(tmp_path):
+    """Two identical chains: the names match twice, the coordinates once."""
+    a = _protein()
+    b = [Atom(x.record, x.name, x.resname, "B", x.resseq, "", "", x.xyz + [0, 20, 0], x.element) for x in a]
+    spec = _spec(tmp_path, a + b, [], protein={"chains": ["A", "B"]}, restraints=[
+        {"atoms": ["A:12@CA", "B:12@CA"], "r2": 2.5, "r3": 30.0, "r4": 35.0, "k": 10.0}])
+    shift = np.array([-3.0, 7.0, 2.0])
+
+    def prepared(*chains):
+        moved = [Atom(x.record, x.name, x.resname, "", x.resseq + 100 * k, "", "", x.xyz + shift, x.element)
+                 for k, chain in enumerate(chains) for x in chain]
+        return _write(tmp_path / "prepared.pdb", moved)
+    for name, chains, to in (("same", (a, b), ["3@CA", "9@CA"]), ("other", (b, a), ["9@CA", "3@CA"])):
+        build_mdflow_input(spec, tmp_path / name)
+        res = resolve_restraints(tmp_path / name, prepared(*chains))
+        assert res["restraints"][0]["to"] == to and np.allclose(res["translation_A"], shift, atol=2e-3)
+    build_mdflow_input(spec, tmp_path / "half")
+    with pytest.raises(ValueError, match="0 translations put all 48 heavy solute atoms"):
+        resolve_restraints(tmp_path / "half", prepared(b))
+
+

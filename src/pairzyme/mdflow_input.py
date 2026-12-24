@@ -889,6 +889,38 @@ def _merge(a: dict, b: dict) -> dict:
 # --------------------------------------------------------------------------- restraints after prepare
 
 
+def _translation(orig: list[Atom], prep: list[Atom], tol: float) -> np.ndarray:
+    """The shift from complex_md.pdb to the prepared PDB that puts every solute atom on an atom of the same name.
+
+    One matched atom does not give it: another copy of the residue has the same names.
+    """
+    from scipy.spatial import cKDTree
+
+    heavy = [a for a in orig if not a.is_h and a.resname not in WATER_NAMES]
+    xyz, target = np.array([a.xyz for a in heavy]), np.array([a.xyz for a in prep])
+    tree = cKDTree(target)
+    where: dict[str, list[int]] = {}
+    for i, a in enumerate(prep):
+        where.setdefault(a.name, []).append(i)
+    anchors = [k for k, a in enumerate(heavy) if a.name in where]
+    if not anchors:
+        raise ValueError("the prepared PDB has none of the atom names of complex_md.pdb; is it of this input?")
+    k = min(anchors, key=lambda k: len(where[heavy[k].name]))
+    fits: list[np.ndarray] = []
+    most = 0
+    for i in where[heavy[k].name]:
+        shift = target[i] - xyz[k]
+        found = int((tree.query(xyz + shift)[0] <= tol).sum())
+        most = max(most, found)
+        if found == len(heavy) and all(np.linalg.norm(shift - f) > tol for f in fits):
+            fits.append(shift)
+    if len(fits) != 1:
+        raise ValueError(f"{len(fits)} translations put all {len(heavy)} heavy solute atoms of complex_md.pdb on atoms "
+                         f"of the prepared PDB, need 1 (best: {most} atoms within {tol} A). Give the "
+                         "a_top/complex.pdb that mdflow prepared from this complex_md.pdb, before any MD")
+    return fits[0]
+
+
 def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None = None,
                        tol: float = 0.05) -> dict:
     """Find each requested atom in mdflow's prepared PDB and write `restraints.distance` into system.yaml."""
@@ -905,13 +937,7 @@ def resolve_restraints(input_dir: Path, prepared_pdb: Path, config: Path | None 
             idx += 1
             prev = key
         resid.append(idx)
-    orig = read_pdb(input_dir / "complex_md.pdb")
-    first = orig[0]
-    hits = [i for i, a in enumerate(prep) if a.name == first.name and a.record == "ATOM"]
-    if not hits:
-        raise ValueError("cannot find the first protein atom of complex_md.pdb in the prepared PDB")
-    shift = prep[hits[0]].xyz - first.xyz
-    # check the shift on every heavy protein atom name/order pair we can pair by sequence
+    shift = _translation(read_pdb(input_dir / "complex_md.pdb"), prep, tol)
     coords = np.array([a.xyz for a in prep])
     out = []
     for r in req:

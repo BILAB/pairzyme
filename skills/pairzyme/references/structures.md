@@ -37,8 +37,9 @@ with `--keep-resname` or `--drop-resname`.
 
 To turn a crystal cofactor into another state (e.g. SAH into SAM), give the
 target as SMILES with explicit stereo to `pairzyme cofactor-state`. Matched
-atoms (MCS, or a `--map` CSV) keep their crystal coordinates; only missing atoms
-are placed, and the written residue is checked with `pairzyme check-stereo`
+atoms (MCS, or a `--map` CSV) keep their crystal coordinates. The output has
+the target charges, bond orders and hydrogens. Check atom centres and double
+bonds with `pairzyme check-stereo`
 (rdCIPLabeler; the legacy RDKit `_CIPCode` can invert the SAM sulfonium).
 Review the reported contacts of the added atoms.
 
@@ -47,11 +48,10 @@ For docking, install the separate `[docking]` extra and provide external
 
 ```bash
 pairzyme preflight --mode docking
-pairzyme build --config build.yaml --out docked --reactive-dock multiseed
+pairzyme build --config build.yaml --out docked
 ```
 
-Use the coupled build schema documented in `pairzyme-cli` and
-`common/yaml_loader.py`: `receptor` (or per-state `receptors`),
+The YAML names `receptor` (or per-state `receptors`),
 `pocket_json` (or explicit center/size), `states`, `maps` and `coupled`.
 If the reaction has more than one molecule on either side (co-substrate,
 cofactor that reacts, water, leaving group, reacting protein residue), write
@@ -60,9 +60,8 @@ molecule already in the receptor, or `{sdf, residue, resname}`. Set
 `coupled.assembly.contacts` for hydride or proton transfer, where no bond
 between heavy atoms changes, and `coupled.assembly.angles` for a minimum attack
 angle, both by map number. The keys and defaults are in `docs/docking.md`.
-Run `build --help`; a receptor is required by the coupled path, so do not
-assume `build` predicts it automatically. The `run` wrapper is map-only
-unless `--build-yaml` is supplied. Validate each resulting R/P independently.
+`build` and `run` need a prepared receptor; neither predicts it. Validate each
+resulting R and P on its own.
 
 Use the existing gnina CPU interface (`--cnn_scoring=none`, explicit `--cpu`
 and `--seed`) for an inexpensive smoke test. Record the exact `gnina

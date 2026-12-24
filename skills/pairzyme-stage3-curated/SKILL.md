@@ -1,171 +1,99 @@
 ---
 name: pairzyme-stage3-curated
-description: >-
-  Stage 3 (canonical R/P projection via `pairzyme build-rp`) で auto-map が拒否される multi-bond reaction (KASIII Claisen + decarb / 異 reaction class 含む multi-substrate transfer) 用に curated atom-mapped reaction SMILES と SDF-derived canonical reference PDB を生成して build-rp に通すための手順。TRIGGER when `pairzyme build-rp` のログに「auto-map distrusted」「sanity gate flagged」「oracle reconcile failed (no kept move)」「canonicalize_ligand_names: SDF<->reference graph match failed」のいずれかが出た時、または cqsB1 / bezA など QM/MM oracle 不在で auto-map が機構を再現できない系で R/P projection を強行したい時。SKIP for clean single-group transfer (bezA SAM transfer, cqsB4 prenyl transfer = D-P3 で自動可)。
-argument-hint: "[case dir / substrate SDF / cofactor SDF / product SDF / 文献 mechanism source]"
+description: Project a docked reactant complex to a product geometry with `pairzyme build-rp` or `pairzyme project-curated` when the bond changes are known, for reactions that change several bonds or lose fragments. Covers a hand-written atom map, a reference PDB for the atom names, ligands missing from a collected prediction, and the JSON specification of project-curated. TRIGGER when build-rp stops with "auto-map distrusted", "oracle reconcile failed", "reference graph match failed" or "heavy-atom multiset NOT conserved". SKIP for building a pair for MD; `pairzyme build` with every molecule listed does that.
+argument-hint: "[R complex PDB] [substrate, cofactor and product SDFs] [mechanism source]"
 allowed-tools: Read Grep Glob Bash
 ---
 
-# pairzyme Stage 3 curated R/P projection
+# Projecting R to P with known bond changes
 
-Scope: `build-rp` and `project-curated` generate reaction-coordinate starting
-geometries. They do not independently dock or relax a product into a valid
-bound pose. Do not hand these projections directly to MD as accepted R/P
-pairs; validate each chemical state and review it through `pairzyme`.
-The projections contain no CONECT graph and remain diagnostic geometries.
-`project-curated` translates one uniquely identified residue at a time;
-intramolecular ring closure and ambiguous atom selections are unsupported.
-The CLI rejects incomplete specifications and unresolved moves.
+`build-rp` and `project-curated` move the reacting atoms of a docked R complex to their product positions and leave
+everything else in place. The result is a diagnostic geometry, or a starting point for a path search. It is not relaxed
+and does not go to MD.
 
-Goal: literature-derived chemistry を `pairzyme build-rp --curated-mapped-rxn ... --ref-pdb ...` の入力に変換し、auto-map の失敗系で Stage 3 を通す。
+For a pair that goes on to MD, use `pairzyme build` with every molecule listed under `states:` (`docs/docking.md`). It
+handles several molecules, leaving groups and reacting residues, relaxes P and checks each molecule.
 
-`pairzyme-reaction-mapping` skill の延長: あちらは auto-map 判定 + 機構選択。本 skill は機構を atom-mapped SMILES に書き下して projection を強制する後段。
+The mechanism comes from the user, a named paper or QM/MM structures. Write its source into the report.
 
-## いつ使うか
+## Which command
 
-| 症状 | 真因 | 本 skill で fix |
+| Situation | Command |
+|---|---|
+| One substrate and one cofactor, a group moves from one to the other | `build-rp`; add `--curated-mapped-rxn` if it does not trust its own map |
+| Several bonds change, or fragments leave the complex | `project-curated` with a JSON specification |
+
+## `build-rp`
+
+```bash
+pairzyme build-rp --r-complex out/complex_R_top1.pdb \
+    --substrate-sdf sub.sdf --cofactor-sdf cof.sdf \
+    --product-substrate-sdf product.sdf --product-cofactor-sdf cof_product.sdf \
+    --ref-pdb ref.pdb --substrate-resname SUB --cofactor-resname COF \
+    --curated-mapped-rxn "$(cat mapped.txt)" --out rp
+```
+
+| Message | Meaning | What to do |
 |---|---|---|
-| `Error: canonicalize_ligand_names SDF<->reference graph match failed (ref_resname='...')` | build-rp が ligand canonical reference PDB を要求するが、CCD / QM-MM oracle / built_v2 のどれも対象 ligand を持たない (cqsB の典型) | §1 SDF-derived ref-PDB |
-| `Error: ... ZERO resolved to PDB atoms` (= build_rp.json `resolve.n_resolved=0`) | auto-map の AAM 番号と canonicalised PDB の atom 集合が不整合 (大抵は cofactor が build's collect で drop された) | §2 AF3 CIF cofactor 復元 |
-| `Error: oracle reconcile failed (no kept move or uncovered true bond)` | auto-map が QM/MM oracle の forming bond を 1 つも再現できない (= 機構不一致) | §3 curated mapped SMILES |
-| `sanity gate: heavy-atom multiset NOT conserved` (B-P3 alert) | substrate/cofactor SDF と product SDF で atom 集合が合わない (cqsB1 KASIII: COMBINED product compound 3 が clean R/P 不可) | §3 curated mapped SMILES + §4 split-fragment workaround |
+| `reference graph match failed` | `--ref-pdb` does not contain the ligand, or as another molecule | Write one from the SDF: `python build_ref_pdb.py --sdf sub.sdf --resname SUB --out ref.pdb` |
+| `ZERO resolved to PDB atoms` | A molecule of the reaction is not in the R complex | Add it; see below |
+| `auto-map distrusted`, `oracle reconcile failed` | The automatic map does not give the bonds of the mechanism | Give `--curated-mapped-rxn` |
+| `heavy-atom multiset NOT conserved` | A molecule is missing on one side | Complete the SDF files or the mapped reaction |
 
-## §1. SDF-derived canonical reference PDB
+### The mapped reaction
 
-`build-rp` の `canonicalize_ligand_names(R_complex_pdb, substrate_sdf, ref_pdb=..., ref_resname=...)` は ref_pdb に該当 resname を含み、かつ SDF と heavy-atom 接続 graph が isomorphic な atom 集合を要求する。
+Every heavy atom has a number; the same atom has the same number on both sides. For a transfer of one group,
 
-CCD / QM-MM oracle なしの ligand では SDF 自身から ref-PDB を auto-generate。
-
-```python
-# tools/build_ref_pdb.py  (cqs verification dir / PairZyme tools 配下に置く)
-from rdkit import Chem
-from pathlib import Path
-
-def sdf_to_ref_pdb(sdf_path, resname, out_pdb):
-    m = Chem.MolFromMolFile(sdf_path, removeHs=False)
-    elem_count = {}
-    for a in m.GetAtoms():
-        e = a.GetSymbol()
-        elem_count[e] = elem_count.get(e, 0) + 1
-        name = f"{e}{elem_count[e]}"
-        info = Chem.AtomPDBResidueInfo()
-        info.SetName(f" {name[:3]:<3}"[:4])
-        info.SetResidueName(resname[:3])
-        info.SetResidueNumber(1)
-        info.SetChainId("A")
-        info.SetIsHeteroAtom(True)
-        a.SetMonomerInfo(info)
-    Path(out_pdb).write_text(Chem.MolToPDBBlock(m))
-```
-
-per-element-indexed atom name (C1, C2, ..., N1, O1, ...) を SDF の RDKit graph 直接から書き出す。SDF と ref-PDB が同じ Mol 由来 → bond perception 完全一致 → SubstructMatch 必ず成功。
-
-build-rp invocation:
 ```bash
-pairzyme build-rp \
-  --r-complex <R_complex.pdb> \
-  --substrate-sdf <substrate.sdf> --cofactor-sdf <cofactor.sdf> \
-  --product-substrate-sdf <prod_sub.sdf> --product-cofactor-sdf <prod_cof.sdf> \
-  --ref-pdb <SDF-derived ref.pdb>   # ←§1 で生成
-  --substrate-resname <RES> --cofactor-resname <RES2> \
-  --out <out_dir>
+python build_curated_rxn.py --mode transfer --r-sdfs sub.sdf cof.sdf --p-sdfs product.sdf cof_product.sdf --out mapped.txt
 ```
 
-## §2. AF3 CIF からの cofactor 復元
+writes it, or refuses if more than one group moves. For other reactions start from `pairzyme map --mapper mcs`, correct
+the numbers by hand or pair the fragments with `build_mapped_rxn_via_mcs.py`, and check the result:
 
-`pairzyme build` の collect step は state_composition の "substrate" として 1 ligand を選び docked complex に UNL として置く + 第 2 entity を `static_entities_kept` に保持。**3 つ目以上の non-protein entity (cqsB4 の DMA、cqsB1 の HBS) は drop される**。
-
-AF3 raw CIF (`predict_af3/runs/<case>_<state>_seed<n>/<lowercase>/seed-<n>_sample-0/model.cif`) には LIG_B / LIG_C / MG 等として全 entity が placed されている。drop された entity を抽出して docked complex PDB に inject:
-
-```python
-from pathlib import Path
-def extract_lig_from_cif(cif_path, target_n_heavy, target_resname, target_chain="X"):
-    """LIG_* with target heavy-atom count → PDB HETATM lines (target_resname)."""
-    text = Path(cif_path).read_text()
-    comps = {}
-    for ln in text.splitlines():
-        if not (ln.startswith("ATOM") or ln.startswith("HETATM")): continue
-        tok = ln.split()
-        if len(tok) < 13: continue
-        comp, elem = tok[5], tok[2]
-        if comp.startswith("LIG"):
-            comps.setdefault(comp, []).append((elem, tok))
-    # Match by heavy count
-    for c, atoms in comps.items():
-        if len(atoms) == target_n_heavy:
-            return _to_pdb_lines(atoms, target_resname, target_chain)
-    return None
-```
-
-target_n_heavy で対象を特定 (cqsB4: DMA=14、cqsB1: HBS=7、bezA: SAM=27 / SAH=27)。
-
-## §3. Curated atom-mapped reaction SMILES
-
-### §3a. 単一基転移 — D-P3 自動生成
-
-CqsB4 prenyl transfer / bezA SAM methyl transfer のような clean single-group transfer は `propose_group_transfer` (D-P3) で deterministic に atom-mapped SMILES を生成可:
-
-```python
-from pairzyme.aam.mcs_mapper import propose_group_transfer
-from rdkit import Chem
-
-# substrate + cofactor SMILES (RDKit canonical from SDFs)
-r_smi_sub = Chem.MolToSmiles(Chem.MolFromMolFile("AO6.sdf"))      # acceptor
-r_smi_cof = Chem.MolToSmiles(Chem.MolFromMolFile("DMA.sdf"))      # donor
-p_smi_sub = Chem.MolToSmiles(Chem.MolFromMolFile("prenAO6.sdf"))  # product
-p_smi_cof = Chem.MolToSmiles(Chem.MolFromMolFile("PPi.sdf"))      # leaving group
-
-r_rxn = f"{r_smi_sub}.{r_smi_cof}>>{p_smi_sub}.{p_smi_cof}"
-result = propose_group_transfer(r_rxn)
-if result is not None:
-    print("curated_mapped_rxn:", result.mapped_rxn)
-```
-
-D-P3 が refused した場合 → §3b。
-
-### §3b. Multi-bond / multi-fragment reaction — 手 curate
-
-KASIII Claisen+decarb のように複数結合変化 + 複数 byproduct を含む reaction は D-P3 invariant 外 (single-group transfer / connected leaving group / formula equal の不変式不成立)。
-
-手 curate の手順:
-1. 文献 mechanism (e.g. Kobayashi 2019 p.13484 for cqsB1) から forming/breaking bond リストを抽出
-2. RDKit で R-side SMILES (substrate.cofactor) と P-side SMILES (product.byproduct1.byproduct2) を構築
-3. atom map number を heavy atom 毎に **R↔P で一致するよう** 振る (非変化 atom は同一 map、移動 atom は同一 map)
-4. SMILES に `[Atom:N]` 形式で埋め込み
-
-例 (cqsB1 KASIII Claisen + decarb, 簡略化):
-```
-[CH3:1][CH:2]([OH:3])[CH2:4][C:5](=[O:6])[SH:7] .
- [CH3:8][C:9](=[O:10])[C:11]([OH:12])([CH2:13][c:14]1[cH:15][nH:16][c:17]2[cH:18][cH:19][cH:20][cH:21][c:22]12)[C:23](=[O:24])[OH:25]
->>
-[CH3:1][CH:2]([OH:3])[CH2:4][C:5](=[O:6])[C:11]([OH:12])([C:9](=[O:10])[CH3:8])[CH2:13][c:14]1[cH:15][nH:16][c:17]2[cH:18][cH:19][cH:20][cH:21][c:22]12 .
- [O:24]=[C:23]=[O:25] .
- [SH:7]
-```
-
-確認（両側の構文、全重原子の一意な対応、元素と同位体の保存）:
-```python
-from build_curated_rxn import mode_validate
-assert mode_validate(rxn_smi)
-```
-
-build-rp invocation:
 ```bash
-pairzyme build-rp ... --curated-mapped-rxn "$(cat curated_rxn.txt)"
+python build_curated_rxn.py --mode validate --mapped-rxn-file mapped.txt
 ```
 
-## §4. 機械的 fallback: project-curated (atom-name spec)
+### A ligand that the collected prediction does not have
 
-curated_mapped_rxn を書くのが困難 (e.g. cqsB1 で SDF-derived 命名と oracle 命名が不一致) な場合は `pairzyme project-curated --spec spec.json` (form_bonds / break_bonds / drop_atoms / rename_atoms の atom-name 直指定) でバイパス可。
+`pairzyme predict --steps collect` keeps one ligand and the usual cofactors and metals. Another ligand is still in the
+CIF of the prediction. Take it from there by its number of heavy atoms:
 
-spec の前提として、PDB の atom names が canonical (= D-P1 / D-P3 期待の命名) で揃っている必要あり。さもなくば §1 の SDF-derived ref-PDB で先に canonicalize (`canonicalize_ligand_names`) してから project-curated を流すこと。
+```bash
+python extract_lig_from_cif.py --cif model.cif --target-heavy 14 --target-resname COS --chain D \
+    --inject-into complex_R_top1.pdb --out complex_R_full.pdb
+```
 
-## 例: 一式 (cqsB1 = §3b + §4 ハイブリッド)
+## `project-curated`
 
-bezA は §3a (D-P3) + §1 (SDF ref-PDB) で組み立て。cqsB1 は §3b (手 curate mapped rxn) + §1 + §2 (HBS 復元) のフル組み合わせ。
+Atoms are named by residue and atom name as in the input structure. The residue is its name, if that is unique, or
+`CHAIN:RESSEQ` with the insertion code, if any (`A:42B`).
 
-## 関連 skill
+```json
+{
+  "_source": "DOI or description of the mechanism",
+  "form_bonds":  [["DON", "C3", "ACC", "C2", 1.52]],
+  "break_bonds": [["DON", "C3", "DON", "S1"], ["ACC", "C2", "ACC", "C1"]],
+  "drop_atoms":  [["DON", "S1"], ["ACC", "C1"], ["ACC", "O1"], ["ACC", "O2"]],
+  "rename_atoms": [["DON", "C3", "PRD", "C10"]]
+}
+```
 
-- `pairzyme-reaction-mapping` — auto-map 判定 + 機構選択 (本 skill の前段)
-- `pairzyme-cli` — build-rp / project-curated / add-ligand-conect の CLI リファレンス
-- `pairzyme-overview` — pipeline 全体像
+This is a Claisen-type condensation with decarboxylation: the acyl carbon C3 of the donor joins C2 of the acceptor, the
+thiol leaves with S1 and the carboxylate leaves as CO2.
+
+```bash
+pairzyme project-curated --r-pdb complex_R.pdb --spec spec.json --out-pdb complex_P.pdb --report-json report.json
+```
+
+The donor residue is moved as a rigid body until the new bond has the given length, dropped atoms are removed, and atoms
+are renamed. Connection records follow: those of renamed atoms are kept, those of dropped atoms and broken bonds are
+removed. A ring closure inside one molecule is not supported.
+
+## Afterwards
+
+Write the bonds with `pairzyme add-ligand-conect`, check each molecule with `pairzyme validate`, and compare with QM/MM
+structures of the same step, if there are any, with `pairzyme validate-oracle`.
+
+`pairzyme-reaction-mapping` covers the choice of the map, `pairzyme-cli` all commands.

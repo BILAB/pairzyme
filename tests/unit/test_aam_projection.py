@@ -1,7 +1,7 @@
 """Unit tests for the canonical AAM-projection R/P generator core.
 
-Pure-logic tests (no external dataset / binaries). The real bezA reproduction
-against the phase16 winner + QM/MM oracle lives in the integration suite.
+Pure-logic tests (no external dataset / binaries). Runs against QM/MM
+structures are in the integration suite.
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ def test_derive_atom_moves_methyl_transfer_is_migration():
 
 def test_derive_atom_moves_warns_unsupported_non_migration():
     # Intramolecular ring closure: new C-C bond between two atoms that each
-    # only gain a bond (neither breaks one) -> v1 cannot single-atom place it.
+    # only gain a bond (neither breaks one) -> one atom cannot be placed.
     rxn = "[CH3:1][CH2:2][CH2:3][CH3:4]>>[CH2:1]1[CH2:2][CH2:3][CH2:4]1"
     moves, warnings = derive_atom_moves(rxn, ignore_h=True)
     assert moves == []
@@ -144,18 +144,15 @@ def test_moves_from_oracle_mismatch_guard_returns_3tuple(monkeypatch, tmp_path):
 
 
 def test_rxn_too_long_for_rxnmapper_typed_error():
-    """D-P2: typed exception carries n_tokens/limit/smiles_len for the
-    caller's RC3 diagnostic — was a bare ValueError before."""
+    """The exception carries n_tokens, limit and smiles_len."""
     from pairzyme.aam.rxnmapper_wrap import RxnTooLongForRxnmapper
     e = RxnTooLongForRxnmapper(813, 512, 1234)
     assert e.n_tokens == 813 and e.limit == 512 and e.smiles_len == 1234
-    assert "813" in str(e) and "512" in str(e) and "RC3" in str(e)
+    assert "813" in str(e) and "512" in str(e) and "--mapper mcs" in str(e)
 
 
-def test_select_reaction_moves_emits_rc3_when_token_cap_hit(monkeypatch):
-    """D-P2: when any backend's error mentions the RXNMapper token cap and
-    the auto-map is distrusted, diagnostics include the RC3 line so the
-    caller knows the proposer fell back to mcs/slap."""
+def test_select_reaction_moves_reports_token_cap(monkeypatch):
+    """Report the token limit when RXNMapper cannot run."""
     from pairzyme.aam import auto_mapper as AM
     from pairzyme.docking import aam_projection as P
     from rdkit import Chem
@@ -177,7 +174,7 @@ def test_select_reaction_moves_emits_rc3_when_token_cap_hit(monkeypatch):
     monkeypatch.setattr(AM, "map_reaction_auto", lambda _: _FakeR())
     m = Chem.MolFromSmiles("CCO")
     sel = P.select_reaction_moves(reactant_sdfs=[m], product_sdfs=[m])
-    assert any("RC3" in d and "512" in d for d in sel.diagnostics), \
+    assert any("RXNMapper skipped" in d and "512" in d for d in sel.diagnostics), \
         sel.diagnostics
 
 
@@ -266,7 +263,7 @@ def test_obabel_smiles_repair_valid_input_unchanged():
 
 
 # ---------------------------------------------------------------------------
-# B-P3: oracle-free sanity gate (heavy-atom conservation, fabricated-shift)
+# Checks without a reference (heavy-atom conservation, fabricated-shift)
 # ---------------------------------------------------------------------------
 def test_sanity_check_conserved_rxn_passes():
     """Conserved methyl transfer (CH3 from one fragment to another) is
@@ -276,7 +273,7 @@ def test_sanity_check_conserved_rxn_passes():
     # [CH3:1][O:2][H].[O:3]=[C:4] >> [O:2]=[CH2:1].[O:3][CH3:4]  -- shape
     # Use a verified-clean methyl transfer: methanol + formaldehyde dummy
     # is hard without an oracle; just hand-write 2-frag conserved SMILES
-    # of the bezA-class shape: [C:1][O:2].[O:3] >> [O:2].[O:3][C:1]
+    # of the shape: [C:1][O:2].[O:3] >> [O:2].[O:3][C:1]
     rxn = "[CH3:1][N:2].[O:3]>>[N:2].[O:3][CH3:1]"
     out = sanity_check_mapping(rxn)
     assert out["formula_conserved"] is True, out
@@ -301,7 +298,7 @@ def test_sanity_check_suspicious_extra_moves_flag():
     """An auto-map that invents a second migration on a single-transfer
     topology (n_react_frags=2 -> threshold=1, but n_moves=2) trips
     suspicious_extra_moves. This is the fabricated-1,2-shift signature
-    documented for the bezA auto-map."""
+    known from automatic maps of methyl transfers."""
     from pairzyme.docking.aam_projection import sanity_check_mapping
     # 2 reactant fragments, both atoms migrate -> n_moves=2 vs threshold 1
     rxn = "[C:1][N:2].[O:3][S:4]>>[N:2][C:1][O:3][S:4]"
@@ -433,7 +430,7 @@ def test_project_state_unresolved_move_is_skipped_not_raised(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# B-P2: MoveSelection.candidates exposes the full enumerated mapping set
+# MoveSelection.candidates exposes the full enumerated mapping set
 # ---------------------------------------------------------------------------
 def test_select_reaction_moves_candidates_populated_from_auto_map(monkeypatch):
     """When the auto-mapper runs, every distinct mapped_rxn from `mappings`
@@ -503,7 +500,7 @@ def test_select_reaction_moves_candidates_populated_from_auto_map(monkeypatch):
 def test_select_reaction_moves_candidates_empty_when_mapped_rxn_supplied():
     """Caller supplies a mapped_rxn directly -> the auto-mapper is not
     run, candidates is left empty (caller already chose). Locks the
-    contract that mapped_rxn-path is byte-equivalent to pre-B-P2."""
+    contract that a given map is used as it is."""
     from pairzyme.docking.aam_projection import select_reaction_moves
     rxn = "[CH3:1][N:2].[O:3]>>[N:2].[O:3][CH3:1]"
     sel = select_reaction_moves(mapped_rxn=rxn)
@@ -513,7 +510,7 @@ def test_select_reaction_moves_candidates_empty_when_mapped_rxn_supplied():
 
 
 # ---------------------------------------------------------------------------
-# D-P4: distinguish UNDEFINED (cross-fragment) from INCONSISTENT in diagnostics
+# distinguish UNDEFINED (cross-fragment) from INCONSISTENT in diagnostics
 # ---------------------------------------------------------------------------
 def test_is_intermolecular_transfer_detects_cross_fragment():
     """Two reactant fragments with different heavy multisets from any
@@ -549,8 +546,8 @@ def test_is_intermolecular_transfer_safe_on_malformed():
 
 
 def test_distrust_diagnostic_includes_undefined_marker_for_transfer(monkeypatch):
-    """D-P4: when the distrusted auto-map is a cross-fragment transfer
-    (the bezA/COMT/SAM class) the diagnostic must explicitly tag it
+    """When the distrusted auto-map is a cross-fragment transfer
+    (a methyl transfer from SAM) the diagnostic must explicitly tag it
     UNDEFINED rather than INCONSISTENT — distrust here is the absence
     of an applicable check, not a positive verdict that backends
     disagreed. n_backends_consistent (numeric trust signal) is byte-
@@ -582,7 +579,7 @@ def test_distrust_diagnostic_includes_undefined_marker_for_transfer(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# A-P2: anti-overshoot guard (chemically-invalid dissociating-bond shortening)
+# a bond that breaks must not become shorter
 # ---------------------------------------------------------------------------
 def test_place_atom_anti_overshoot_guard_picks_safer_candidate():
     """Synthetic: cone direction points toward the breaking partner, so the
@@ -633,10 +630,7 @@ def test_place_atom_anti_overshoot_guard_picks_safer_candidate():
 
 def test_place_atom_anti_overshoot_noop_when_safe():
     """When the blended placement is already farther from the breaker
-    than the R position was, the guard is a no-op (byte-identical to
-    A-P1 only). This is exactly the case for bezA/COMT/VIM1 (their
-    proj separations > R separations by measurement), which is why
-    A-P2 cannot regress the anchors."""
+    than the R position was, the placement does not change."""
     import numpy as np
     from pairzyme.docking.aam_projection import place_atom
 
@@ -651,7 +645,7 @@ def test_place_atom_anti_overshoot_noop_when_safe():
 
 
 # ---------------------------------------------------------------------------
-# D-P1: reaction-centre coupled sub-SMILES (mass-balance + token reduction)
+# reaction centre cut out of the SMILES (mass-balance + token reduction)
 # ---------------------------------------------------------------------------
 def test_centre_subrxn_two_frag_methyl_transfer():
     """A 2-frag methyl transfer with a spectator chain should shrink:
@@ -674,8 +668,7 @@ def test_centre_subrxn_two_frag_methyl_transfer():
 
 def test_centre_subrxn_token_reduction_on_long_cofactor():
     """A reaction with a large spectator cofactor must shrink to a
-    substantially shorter SMILES (the win RC3 / 512-token-cap was made
-    for big-cofactor cases)."""
+    substantially shorter SMILES, which RXNMapper can read."""
     from pairzyme.aam.centre_subrxn import reaction_centre_subrxn
     # Long aliphatic donor + small acceptor; only the SC-CH3 / O-CH3
     # neighbourhood is reactive. radius=3 should drop the long chain.
@@ -721,7 +714,7 @@ def test_centre_subrxn_mass_balance_refusal():
 
 
 # ---------------------------------------------------------------------------
-# D-P3: deterministic single-group-transfer proposer
+# transfer of one group
 # ---------------------------------------------------------------------------
 def test_propose_group_transfer_methyl_clean_transfer():
     """A clean 2-frag methyl transfer (donor loses connected {CH3},
@@ -743,8 +736,7 @@ def test_propose_group_transfer_methyl_clean_transfer():
 
 def test_propose_group_transfer_refuses_intramolecular_cyclisation():
     """A 1-fragment intramolecular ring-closing reaction is NOT a
-    single-group transfer -> must return None (no over-claim). This
-    is the CqsB2-class invariant: it has no donor/acceptor frag pair."""
+    single-group transfer -> must return None."""
     from pairzyme.aam.mcs_mapper import propose_group_transfer
     # Linear hexane -> cyclohexane (toy intramolecular C-C closure)
     rxn = "CCCCCC>>C1CCCCC1"

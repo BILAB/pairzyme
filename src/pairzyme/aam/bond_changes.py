@@ -41,13 +41,19 @@ def _atom_neighbors_by_map(mol, ignore_h: bool) -> tuple[dict[int, set[int]], di
     return neighbors, symbols
 
 
+def _read_mapped_smiles(smiles: str, ignore_h: bool):
+    from rdkit import Chem
+
+    params = Chem.SmilesParserParams()
+    params.removeHs = ignore_h
+    return Chem.MolFromSmiles(smiles, params)
+
+
 def extract_bond_changes(mapped_rxn_smiles: str, *, ignore_h: bool = True) -> list[MappedBondChange]:
     """Diff reactant- and product-side bond sets to produce forming / breaking pairs.
 
     Heavy-atom default; set ignore_h=False to include hydrogens (proton transfers).
     """
-    from rdkit import Chem
-
     if ">>" not in mapped_rxn_smiles:
         raise ValueError("expected a reaction SMILES with `>>` separator")
     reactants_smi, products_smi = mapped_rxn_smiles.split(">>", 1)
@@ -55,8 +61,8 @@ def extract_bond_changes(mapped_rxn_smiles: str, *, ignore_h: bool = True) -> li
     if ">" in reactants_smi:
         reactants_smi = reactants_smi.split(">")[0]
 
-    rmol = Chem.MolFromSmiles(reactants_smi)
-    pmol = Chem.MolFromSmiles(products_smi)
+    rmol = _read_mapped_smiles(reactants_smi, ignore_h)
+    pmol = _read_mapped_smiles(products_smi, ignore_h)
     if rmol is None or pmol is None:
         raise ValueError(f"failed to parse mapped SMILES: {mapped_rxn_smiles!r}")
 

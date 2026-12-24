@@ -1,4 +1,4 @@
-"""M4 integration: metal / cofactor preservation in receptor curation +
+"""Metal / cofactor preservation in receptor curation +
 metal-coordination scoring on real QM/MM PDBs.
 """
 

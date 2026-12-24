@@ -50,7 +50,7 @@ on each axis (default; tunable via `pocket_padding=` in the Python API).
 Product mode keeps the in-PDB ligand pose as canonical. The atom ordering
 in the PDB usually does not match RXNMapper's canonical SMILES ordering.
 Pass `--verify-smiles 'CANONICAL_SMILES'` to `curate` to run an RDKit
-substructure match in the same invocation; the JSON output appends a
+match on the retained product ligand. If several copies remain, pass `--ligand-residue CHAIN:RESSEQ`. The JSON output appends a
 `verify_atom_order:` block:
 
 | field | meaning |
@@ -60,7 +60,7 @@ substructure match in the same invocation; the JSON output appends a
 | `n_atoms_smiles` | heavy atoms in the canonical SMILES |
 | `map_pdb_to_smiles` | dict of in-PDB index → canonical-SMILES index |
 
-If `matched=False`, RDKit's bond perception likely produced an
+A mismatch exits with code 1. RDKit's bond perception can produce an
 inconsistent skeleton. Common causes: missing CONECT records, charged or
 stereo-mismatched ligand, atom names that confuse the PDB element guess.
 Either re-prep the ligand from SMILES in `meeko_prep.smiles_to_3d_mol`

@@ -1,12 +1,8 @@
-"""Backend protocol shared by AF3Backend / BoltzBackend.
-
-The plan/boltz_backend_v4.md design guarantees that the receptors/ output
-schema is identical across backends, so post-prediction stages
-(curate / dock / score / export) are completely backend-blind.
-"""
+"""Backend protocol and shared structure collection."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -38,10 +34,49 @@ class Backend(Protocol):
         ...
 
     def collect(self, out_dir: Path, into_dir: Path, cfg: dict) -> list[Path]:
-        """Produce receptor sub-dirs (pocket.json + receptor.pdb + meta.json)
-        under ``into_dir``. Returns the list of created sub-dir paths.
-
-        The output schema is shared across backends (see plan §4.4) so the
-        downstream pipeline is backend-agnostic.
-        """
+        """Collect model files and return the output directories that succeeded."""
         ...
+
+
+def collect_models(source: Path, into: Path, cfg: dict, score) -> list[Path]:
+    """Curate each input with its backend's score and keep one result per file."""
+    from ..receptor.curator import curate_receptor
+
+    files = [source] if source.is_file() else sorted(
+        p for p in source.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".pdb", ".ent", ".cif", ".mmcif", ".bcif"}
+    )
+    anchor = source.parent if source.is_file() else source
+    rows = cfg.get("rows")
+    used = cfg.get("used_targets", set())
+    ligand = cfg.get("ligand_resname")
+    into.mkdir(parents=True, exist_ok=True)
+    created = []
+    for model in files:
+        stem = "_".join(model.relative_to(anchor).with_suffix("").parts)
+        name = stem
+        index = 2
+        while name in used:
+            name = f"{stem}_{index}"
+            index += 1
+        used.add(name)
+        target = into / name
+        value, provenance = score(model)
+        row = {"input": str(model)}
+        try:
+            result = curate_receptor(
+                model, target, source_mode="af3",
+                ligand_resnames=[ligand] if ligand else None,
+                ranking_score=value, ranking_score_source=provenance,
+                ranking_score_direction="higher_better" if value is not None else None,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            row["error"] = str(exc)
+            logging.getLogger(__name__).warning("curate skipped %s: %s", model.name, exc)
+        else:
+            created.append(target)
+            row.update(receptor=str(result.receptor_pdb), pocket_center=result.pocket_center,
+                       ligand_resname=result.ligand_resname, static_entities_kept=result.static_entities_kept)
+        if rows is not None:
+            rows.append(row)
+    return created

@@ -1,15 +1,4 @@
-"""State-specific receptor alignment helpers.
-
-The MVP of coupled-multistate docking (plan/coupled_dock_v3.md §1) ships
-with ``--shared-receptor`` as the default, so these two helpers are not on
-the critical path for the bezA / CqsB1 / CqsB2 / CqsB4 smoke gate.
-
-The full implementation is post-MVP (v3.1 / Step 8) and uses biopython
-``Bio.PDB.Superimposer().set_atoms(fixed=anchor_CAs, moving=mobile_CAs)``
-with CA pairing by ``(chain_id, resseq, icode)``. For now both functions
-raise ``NotImplementedError`` so the public API surface is complete and
-``cli.py`` can refuse ``--state-specific-receptor`` with a clean message.
-"""
+"""Superposition of two receptors by the CA atoms of their matching chains."""
 
 from __future__ import annotations
 

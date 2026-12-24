@@ -1,10 +1,4 @@
-"""Unit tests for Variant L4 (gnina --user_grid Gaussian bias).
-
-The module writes AutoDock 4 ``.map`` ASCII files that gnina consumes via
-``--user_grid``. These tests cover the three pure-function entry points
-(BiasGridSpec.from_yaml, find_atom_xyz_in_pdb, write_gaussian_map +
-build_bias_grid) and never invoke gnina.
-"""
+"""The attractive potential of --reactive-dock gauss (docking/grid_bias.py); gnina is not run."""
 
 from __future__ import annotations
 
@@ -15,7 +9,6 @@ import pytest
 from pairzyme.docking.grid_bias import (
     BiasGridSpec,
     build_bias_grid,
-    find_atom_xyz_in_pdb,
     gnina_user_grid_args,
     write_gaussian_map,
 )
@@ -23,7 +16,6 @@ from pairzyme.docking.grid_bias import (
 
 # ---------------------------------------------------------------------------
 # Mini receptor PDB with a SAM HETATM block carrying a CE atom.
-# Cofactor xyz: (-3.813, -0.479, 4.819) — matches bezA receptor.
 # ---------------------------------------------------------------------------
 
 PDB_WITH_SAM = """\
@@ -48,7 +40,7 @@ def test_bias_grid_spec_from_yaml_minimal() -> None:
     assert spec.target_atom_name == "CE"
     assert spec.target_resname == "SAM"
     # Defaults
-    assert spec.well_depth == pytest.approx(-2.0)
+    assert spec.well_depth == pytest.approx(-0.5)
     assert spec.sigma_aa == pytest.approx(1.5)
     assert spec.spacing_aa == pytest.approx(0.5)
     assert spec.user_grid_lambda == pytest.approx(0.5)
@@ -87,28 +79,12 @@ def test_bias_grid_spec_missing_required_key() -> None:
         BiasGridSpec.from_yaml({"enabled": True, "target_resname": "SAM"})
 
 
-# ---------------------------------------------------------------------------
-# find_atom_xyz_in_pdb
-# ---------------------------------------------------------------------------
-
-
-def test_find_atom_xyz_finds_sam_ce(tmp_path: Path) -> None:
-    pdb = tmp_path / "r.pdb"
-    pdb.write_text(PDB_WITH_SAM)
-    xyz = find_atom_xyz_in_pdb(pdb, "SAM", "CE")
-    assert xyz is not None
-    assert xyz[0] == pytest.approx(-3.813)
-    assert xyz[1] == pytest.approx(-0.479)
-    assert xyz[2] == pytest.approx(4.819)
-
-
-def test_find_atom_xyz_returns_none_when_missing(tmp_path: Path) -> None:
-    pdb = tmp_path / "r.pdb"
-    pdb.write_text(PDB_WITH_SAM)
-    # SAH (= product-side cofactor) is intentionally absent.
-    assert find_atom_xyz_in_pdb(pdb, "SAH", "CE") is None
-    # Wrong atom name on a present residue.
-    assert find_atom_xyz_in_pdb(pdb, "SAM", "C99") is None
+def test_bias_grid_depth_is_attractive_and_keys_are_checked() -> None:
+    """A positive depth is taken as a depth, and a misspelled key is not ignored."""
+    block = {"target_atom_name": "CE", "target_resname": "SAM"}
+    assert BiasGridSpec.from_yaml({**block, "well_depth": 2.0}).well_depth == pytest.approx(-2.0)
+    with pytest.raises(ValueError, match="unknown coupled.bias_grid keys: \\['depth'\\]"):
+        BiasGridSpec.from_yaml({**block, "depth": 2.0})
 
 
 # ---------------------------------------------------------------------------
@@ -255,34 +231,25 @@ def test_build_bias_grid_writes_map(tmp_path: Path) -> None:
     assert header["NELEMENTS"] == ["6", "6", "6"]
 
 
-def test_build_bias_grid_missing_atom_returns_none(tmp_path: Path) -> None:
+def test_build_bias_grid_needs_one_target_atom(tmp_path: Path) -> None:
+    """Without the atom, or with two of them, there is no silent run without a potential."""
     pdb = tmp_path / "r.pdb"
     pdb.write_text(PDB_WITH_SAM)
-    # SAH is absent → bias is skipped for this receptor (= P-state with
-    # SAH-bound receptor when target is SAM:CE).
-    spec = BiasGridSpec.from_yaml(
-        {"enabled": True, "target_atom_name": "CE", "target_resname": "SAH"}
-    )
-    out = tmp_path / "bias.map"
-    assert (
-        build_bias_grid(
-            spec,
-            pdb,
-            out,
-            pocket_center=(0.0, 0.0, 0.0),
-            pocket_size=(6.0, 6.0, 6.0),
-        )
-        is None
-    )
-    assert not out.exists()
+    box = dict(pocket_center=(0.0, 0.0, 0.0), pocket_size=(6.0, 6.0, 6.0))
+    spec = BiasGridSpec.from_yaml({"target_atom_name": "CE", "target_resname": "SAH"})
+    with pytest.raises(ValueError, match="SAH/CE is not in r.pdb"):
+        build_bias_grid(spec, pdb, tmp_path / "bias.map", **box)
+    second = PDB_WITH_SAM.splitlines()[3].replace("SAM C   1", "SAM D   1").replace("  -3.813", "   2.000")
+    pdb.write_text(PDB_WITH_SAM.replace("END\n", second + "\nEND\n"))
+    block = {"target_atom_name": "CE", "target_resname": "SAM"}
+    with pytest.raises(ValueError, match="several residues"):
+        build_bias_grid(BiasGridSpec.from_yaml(block), pdb, tmp_path / "bias.map", **box)
+    out = build_bias_grid(BiasGridSpec.from_yaml({**block, "target_residue": "D:1", "spacing_aa": 1.0}), pdb,
+                          tmp_path / "bias.map", pocket_center=(2.0, -0.479, 4.819), pocket_size=(6.0, 6.0, 6.0))
+    _, values = _parse_map_header_and_values(out)
+    assert min(values) == pytest.approx(-0.5) and values[3 * 49 + 3 * 7 + 3] == min(values)
 
 
-def test_gnina_user_grid_args_formatting(tmp_path: Path) -> None:
-    map_path = tmp_path / "bias.map"
-    map_path.write_text("")
-    args = gnina_user_grid_args(map_path, 0.75)
-    assert args == [f"--user_grid={map_path}", "--user_grid_lambda=0.75"]
-
-
-def test_gnina_user_grid_args_none_returns_empty() -> None:
-    assert gnina_user_grid_args(None, 0.75) == []
+def test_gnina_user_grid_args(tmp_path: Path) -> None:
+    assert gnina_user_grid_args(tmp_path / "bias.map", 0.75) == [
+        f"--user_grid={tmp_path / 'bias.map'}", "--user_grid_lambda=0.75"]

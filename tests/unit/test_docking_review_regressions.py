@@ -65,7 +65,6 @@ def run_spec(tmp_path, *, interspersed=True, permuted_heavy=False):
         receptor_pdb=receptor(tmp_path / "receptor.pdb"),
         pocket_center=(0., 0., 0.), pocket_size=(20., 20., 20.),
         out_dir=tmp_path / "run", top_seed=1,
-        pocket_uff_relax=False, neb_uff_relax=False,
     )
 
 
@@ -169,7 +168,7 @@ def test_multipass_resolves_acceptor_from_meeko_serial_map(tmp_path, reverse, re
         "R": "[CH3:1][CH2:2][OH:3]", "P": "[CH3:1][CH2:2][O:3][CH3:4]"}}))
     def dock(_receptor, ligand, output, **kwargs):
         Path(output).write_text(pose(Path(ligand).read_text(), reverse=reverse))
-    kwargs = dict(spec=MultipassSpec(enabled=True, n_seeds=1, nac_threshold_aa=2.0 if reject else 5.0),
+    kwargs = dict(spec=MultipassSpec("SAM", "CE", n_seeds=1, nac_threshold_aa=2.0 if reject else 5.0),
                   pocket_center=(0., 0., 0.), pocket_size=(20., 20., 20.),
                   map_json_path=mapping, num_modes=1, exhaustiveness=1, cpu=1,
                   run_gnina_fn=dock)
@@ -182,23 +181,18 @@ def test_multipass_resolves_acceptor_from_meeko_serial_map(tmp_path, reverse, re
 
 
 @pytest.mark.parametrize("smiles", ["C=CC[C@H](F)C(=O)[O-]", "C=CC/C=C/[C@H](F)c1ccccc1", "C=C[C@](Cl)(Br)C"])
-def test_split_keeps_native_double_bond_charge_and_stereochemistry(tmp_path, monkeypatch, smiles):
+def test_split_keeps_native_double_bond_charge_and_stereochemistry(tmp_path, smiles):
     sub = molecule(smiles)
     cof = molecule("C[N+](C)(C)C")
-    bridged, _, _ = bridge_smiles.build_bridged_mol(sub, cof, 1, 0)
+    bridged, n_sub, n_cof = bridge_smiles.build_bridged_mol(sub, cof, 1, 0)
+    # the bond takes a double bond of the substrate and a hydrogen of the cofactor
+    assert n_sub + n_cof == bridged.GetNumAtoms() and n_sub in (sub.GetNumAtoms(), sub.GetNumAtoms() - 1)
     bridged = bridge_smiles.embed_bridged_mol(bridged, seed=19)
-    saved = sdf(bridged, tmp_path / "bridged.sdf")
-    bridged = Chem.SDMolSupplier(str(saved), removeHs=False)[0]
-    pdbqt = tmp_path / "pose.pdbqt"
-    pdbqt.write_text("unused by controlled converter")
-    def convert(_input, output):
-        Path(output).write_text(Chem.MolToPDBBlock(bridged, flavor=4))
-        return output
-    monkeypatch.setattr(bridge_smiles, "_pdbqt_to_pdb_via_obabel", convert)
-    sp, cp, _ = bridge_smiles.split_bridged_pose_to_chains(
-        "", pdbqt, bridged, sub.GetNumHeavyAtoms(),
-        tmp_path / "sub.pdb", tmp_path / "cof.pdb",
-    )
+    positions = {a.GetIdx(): tuple(bridged.GetConformer().GetAtomPosition(a.GetIdx()))
+                 for a in bridged.GetAtoms() if a.GetAtomicNum() != 1}
+    both = bridge_smiles.release_bridge(sub, cof, bridged, positions)
+    sp = bridge_smiles.write_molecule(both, 0, sub, tmp_path / "sub.pdb", resname="SUB", chain="X")
+    cp = bridge_smiles.write_molecule(both, 1, cof, tmp_path / "cof.pdb", resname="COF", chain="X")
     for native, path in ((sub, sp), (cof, cp)):
         text = path.read_text()
         assert "CONECT" in text
@@ -306,32 +300,19 @@ def test_static_merge_rejects_pdb_serial_overflow(tmp_path):
         coupled.merge_static_byproducts(rec, [bpr], tmp_path / "out.pdb")
 
 
-def test_split_rejects_missing_heavy_atoms_before_assigning_graph(tmp_path, monkeypatch):
+def test_split_rejects_other_atoms():
     sub, cof = molecule("CCO"), molecule("C")
-    bridged, _, _ = bridge_smiles.build_bridged_mol(sub, cof, 0, 0)
-    bridged = bridge_smiles.embed_bridged_mol(bridged)
-    broken = Chem.RWMol(Chem.RemoveHs(bridged))
-    broken.RemoveAtom(0)
-    def convert(_input, output):
-        Path(output).write_text(Chem.MolToPDBBlock(broken.GetMol(), flavor=4))
-        return output
-    monkeypatch.setattr(bridge_smiles, "_pdbqt_to_pdb_via_obabel", convert)
-    with pytest.raises(RuntimeError, match="incompatible heavy-atom graph"):
-        bridge_smiles.split_bridged_pose_to_chains(
-            "", tmp_path / "pose.pdbqt", bridged, sub.GetNumHeavyAtoms(),
-            tmp_path / "sub.pdb", tmp_path / "cof.pdb")
+    bridged, n_sub, n_cof = bridge_smiles.build_bridged_mol(molecule("CCN"), cof, 0, 0)
+    assert (n_sub, n_cof) == (9, 4)            # each molecule gives up one hydrogen
+    positions = {a.GetIdx(): (0.0, 0.0, 0.0) for a in bridged.GetAtoms()}
+    with pytest.raises(ValueError, match="does not have the atoms"):
+        bridge_smiles.release_bridge(sub, cof, bridged, positions)
 
 
-def test_bridge_pipeline_uses_verified_pdbqt_and_restores_native_graphs(tmp_path, monkeypatch):
+def test_tether_docks_joined_and_returns_two_native_molecules(tmp_path, monkeypatch):
     mock_receptor(monkeypatch)
     sub, cof = molecule("C=CC"), molecule("CCO")
     sub_path, cof_path = sdf(sub, tmp_path / "sub.sdf"), sdf(cof, tmp_path / "cof.sdf")
-    checked = []
-    def relax(intermediate, *args, **kwargs):
-        native = Chem.MolFromPDBFile(str(intermediate), proximityBonding=False, removeHs=True)
-        checked.append(sorted(Chem.MolToSmiles(f) for f in Chem.GetMolFrags(native, asMols=True)))
-        return 0
-    monkeypatch.setattr(bridge_smiles, "_post_dock_remove_bridge_and_relax", relax)
     def dock(_receptor, ligand, output, **kwargs):
         Path(output).write_text(pose(Path(ligand).read_text(), reverse=True))
     result = bridge_smiles.run_bridge_dock(bridge_smiles.BridgeSpec(
@@ -340,11 +321,25 @@ def test_bridge_pipeline_uses_verified_pdbqt_and_restores_native_graphs(tmp_path
         receptor_pdb=receptor(tmp_path / "receptor.pdb"),
         out_dir=tmp_path / "bridge", pocket_center=(0., 0., 0.), pocket_size=(20., 20., 20.),
     ), run_gnina_fn=dock)
-    assert result.best is not None
-    assert checked and all(fragments == ["C=CC", "CCO"] for fragments in checked)
     for native, output in ((sub, result.best.sub_pdb), (cof, result.best.cof_pdb)):
         actual = Chem.MolFromPDBFile(str(output), removeHs=True, proximityBonding=False)
         assert Chem.MolToSmiles(actual) == Chem.MolToSmiles(Chem.RemoveHs(native))
+    # released from a bond length to a contact distance, and reported as measured in the files
+    atoms = [next(ln for ln in Path(p).read_text().splitlines() if ln[12:16].strip() == n)
+             for p, n in ((result.best.sub_pdb, "C2"), (result.best.cof_pdb, "C1"))]
+    a, b = ([float(ln[i:i + 8]) for i in (30, 38, 46)] for ln in atoms)
+    assert result.best.nac_distance == pytest.approx(sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5, abs=0.003)
+    assert 2.8 < result.best.nac_distance < 4.5
+
+
+def test_tether_without_a_pose_is_an_error(tmp_path, monkeypatch):
+    mock_receptor(monkeypatch)
+    spec = bridge_smiles.BridgeSpec(
+        substrate_sdf=sdf(molecule("C=CC"), tmp_path / "sub.sdf"), cofactor_sdf=sdf(molecule("CCO"), tmp_path / "cof.sdf"),
+        sub_bridge_idx=1, cof_bridge_idx=0, receptor_pdb=receptor(tmp_path / "receptor.pdb"),
+        out_dir=tmp_path / "bridge", pocket_center=(0., 0., 0.), pocket_size=(20., 20., 20.))
+    with pytest.raises(RuntimeError, match="no isomer could be docked .*gnina returned no pose"):
+        bridge_smiles.run_bridge_dock(spec, run_gnina_fn=lambda rec, lig, out, **kw: Path(out).write_text(""))
 
 
 
@@ -366,7 +361,7 @@ def test_coupled_final_candidate_keeps_multipass_order(tmp_path, monkeypatch, mu
     if multipass:
         (tmp_path / "map.json").write_text("{}")
         spec = replace(spec, map_json_path=tmp_path / "map.json",
-                       multipass=MultipassSpec(enabled=True))
+                       multipass=MultipassSpec("SAM", "CE"))
 
     def two_models(ligand):
         text = Path(ligand).read_text()

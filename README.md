@@ -9,15 +9,14 @@
 You can build and check an R/P pair with a **single command**:
 
 ```bash
-pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
-    --build-yaml build.yaml --out out_dir/
+pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ```
 
 Starting from the reaction SMILES and a build YAML that names the receptor, pocket and ligand SDF of each state, the command runs:
 
 **Atom mapping → R docking in the pocket → P placement from R → Validation**
 
-Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LOG.md`, `REPORT.md`). `pairzyme handoff` then packages a passing complex for review; MD itself runs in mdflow.
+Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `REPORT.md`). `pairzyme handoff` then packages a passing complex for review; MD itself runs in mdflow.
 
 ## Features
 
@@ -31,10 +30,10 @@ Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `SESSION_LO
 
 ## Installation
 
-Requirements: Python 3.11 or newer with RDKit (conda-forge). AF3 or Boltz, gnina, Open Babel, model parameters and databases are installed separately.
+Requirements: Python 3.11 or newer with RDKit and, for docking, Open Babel (both from conda-forge). gnina, AF3 or Boltz, model parameters and databases are installed separately.
 
 ```bash
-conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
+conda create -n <env_name> -c conda-forge python=3.11 pip rdkit openbabel
 conda activate <env_name>
 pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping
@@ -47,18 +46,18 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 
 | Subcommand | Role | Doc |
 |---|---|---|
-| `run` | map → predict → build → validate in one command | [workflow](docs/workflow.md) |
+| `run` | map → build → validate in one command | [workflow](docs/workflow.md) |
 | `map` | Atom mapping and bond changes from a reaction SMILES | [atom mapping](docs/atom_mapping.md) |
 | `predict` | AF3 / Boltz structure prediction: prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
 | `curate` | Receptor and pocket from an existing structure (`af3 / apo / analogue / homologue / product`) | [receptor modes](docs/receptor_modes.md) |
 | `build` | R docking and P placement from a build YAML | [docking](docs/docking.md) |
-| `validate` | Chemical and structural checks of one complex | [validation and handoff](docs/validation_and_handoff.md) |
+| `validate` | Chemical and structural checks of one complex, with residue selection by `CHAIN:RESSEQ` | [validation and handoff](docs/validation_and_handoff.md) |
 | `handoff` | Review package of one complex before mdflow | [validation and handoff](docs/validation_and_handoff.md) |
 | `add-ligand-conect` | Ligand CONECT records written into a PDB | [validation and handoff](docs/validation_and_handoff.md) |
-| `preflight` | Read-only dependency and path checks | [installation](docs/installation.md) |
+| `preflight` | Dependency checks, including the configured AF3 environment | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | Pose pool and diagnostic R/P pairing | [pair diagnostics](docs/pair_diagnostics.md) |
 | `build-rp` / `project-curated` | R → P projection onto a reaction coordinate | [pair diagnostics](docs/pair_diagnostics.md) |
-| `validate-oracle` | Reaction-centre comparison with a QM/MM reference | [pair diagnostics](docs/pair_diagnostics.md) |
+| `validate-oracle` | Reaction-centre comparison with a QM/MM reference, including reacting water | [pair diagnostics](docs/pair_diagnostics.md) |
 
 `pairzyme <subcommand> --help` lists every option.
 

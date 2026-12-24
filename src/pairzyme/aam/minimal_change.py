@@ -15,8 +15,12 @@ which oxygen leaves as water), and ``alternatives`` lists the others.
 """
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from dataclasses import dataclass
+from time import monotonic
+
+log = logging.getLogger(__name__)
 
 # larger reactions than RascalMCES accepts by default (1000)
 _MAX_BOND_PAIRS = 20000
@@ -31,7 +35,7 @@ class MinimalChangeResult:
     n_bonds_changed: int
     n_equivalent: int       # sets of changed bonds that are as good, including this one
     n_unmapped: int         # heavy atoms without a partner (unbalanced reaction)
-    confidence: float       # 1 / n_equivalent for a balanced reaction, else 0
+    confidence: float       # 1 / n_equivalent for a balanced reaction and a finished search, else 0
     alternatives: list[str]  # other mappings with as few changes, best first
 
 
@@ -65,19 +69,24 @@ def _skeleton(mol):
     return out
 
 
-def _common_edges(r, p, timeout: int, strict: bool) -> list[dict[int, int]]:
-    """Atom matches {r: p} of the maximum common edge subgraphs found.
+def _common_edges(r, p, deadline: float, strict: bool, floor: float = 0.0) -> tuple[list[dict[int, int]], float]:
+    """Atom matches {r: p} of the maximum common edge subgraphs found, and their similarity.
 
     ``strict`` keeps bond orders and aromaticity apart. The search does not
     return every equally large subgraph, and the strict one finds those that
     keep the double bonds in place.
+
+    The two sides of a reaction are nearly the same, and a search that may drop
+    every branch below a similarity ends in a fraction of a second where an
+    unlimited one takes minutes. The limit is lowered until something is found,
+    so the subgraph is still the largest one. ``floor`` is a similarity that is
+    known to be reached.
     """
     from rdkit.Chem import rdRascalMCES
 
     if not r.GetNumBonds() or not p.GetNumBonds():
-        return [{}]
+        return [{}], 0.0
     opts = rdRascalMCES.RascalOptions()
-    opts.similarityThreshold = 0.0
     opts.returnEmptyMCES = True
     opts.allBestMCESs = True
     opts.maxBestMCESs = 200
@@ -87,11 +96,16 @@ def _common_edges(r, p, timeout: int, strict: bool) -> list[dict[int, int]]:
     opts.ringMatchesRingOnly = False
     opts.completeAromaticRings = False
     opts.minFragSize = 1
-    opts.timeout = timeout
-    found = rdRascalMCES.FindMCES(r, p, opts)
-    if any(f.timedOut for f in found):
-        raise TimeoutError(f"the common subgraph search did not finish in {timeout} s")
-    return [_one_to_one(f.atomMatches(), r, p) for f in found] or [{}]
+    for limit in [*(x for x in (0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) if x > floor), floor]:
+        opts.similarityThreshold = limit
+        opts.timeout = max(1, round(deadline - monotonic()))
+        found = rdRascalMCES.FindMCES(r, p, opts)
+        if any(f.timedOut for f in found):
+            raise TimeoutError("the common subgraph search did not finish in time")
+        found = [f for f in found if f.bondMatches()]
+        if found:
+            return [_one_to_one(f.atomMatches(), r, p) for f in found], found[0].similarity
+    return [{}], 0.0
 
 
 def _one_to_one(matches, r, p) -> dict[int, int]:
@@ -242,10 +256,21 @@ def map_minimal_change(reaction_smiles: str, *, timeout: int = 60) -> MinimalCha
 
     ranks = list(Chem.CanonicalRankAtoms(r, breakTies=False))
     ranks_p = list(Chem.CanonicalRankAtoms(p, breakTies=False))
-    options = [{}]
+    options, exact = [{}], True
     if rest_r and rest_p:
-        found = {tuple(sorted(m.items())) for strict in (True, False)
-                 for m in _common_edges(_part(r, rest_r, strict), _part(p, rest_p, strict), timeout, strict)}
+        deadline = monotonic() + timeout
+        matches, similarity = _common_edges(_part(r, rest_r, True), _part(p, rest_p, True), deadline, True)
+        try:
+            # without bond orders at least as much is common
+            matches += _common_edges(_part(r, rest_r, False), _part(p, rest_p, False), deadline, False,
+                                     max(0.0, similarity - 0.001))[0]
+        except TimeoutError:
+            if not any(matches):
+                raise
+            exact = False
+            log.warning("the search for the fewest bond changes did not finish in %d s; the mapping keeps the "
+                        "most bonds with their orders, and fewer changes may be possible", timeout)
+        found = {tuple(sorted(m.items())) for m in matches}
         most = max(len(m) for m in found)
         left, right = [ranks[i] for i in rest_r], [ranks_p[j] for j in rest_p]
         swaps_r, swaps_p = _symmetries(r, rest_r), _symmetries(p, rest_p)
@@ -287,4 +312,5 @@ def map_minimal_change(reaction_smiles: str, *, timeout: int = 60) -> MinimalCha
         return f"{Chem.MolToSmiles(a)}>>{Chem.MolToSmiles(b)}"
     unmapped = r.GetNumAtoms() + p.GetNumAtoms() - 2 * len(ranked[0][2])
     return MinimalChangeResult(written(ranked[0][2]), n_changed, len(ranked), unmapped,
-                               0.0 if unmapped else 1.0 / len(ranked), [written(x[2]) for x in ranked[1:10]])
+                               0.0 if unmapped or not exact else 1.0 / len(ranked),
+                               [written(x[2]) for x in ranked[1:10]])

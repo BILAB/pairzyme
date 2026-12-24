@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from .structure_io import decode_pdb_number, pdb_element
 
 STANDARD_AMINO_ACIDS = frozenset({
     "ALA", "ARG", "ASN", "ASP", "CYS",
@@ -46,6 +47,15 @@ class Atom:
     x: float
     y: float
     z: float
+    icode: str = ""
+
+    @property
+    def residue_key(self) -> tuple[str, int, str]:
+        return self.chain, self.resseq, self.icode
+
+    @property
+    def residue_id(self) -> str:
+        return f"{self.chain}:{self.resseq}{self.icode}"
 
     @property
     def coord(self) -> np.ndarray:
@@ -53,7 +63,7 @@ class Atom:
 
     @property
     def is_heavy(self) -> bool:
-        return self.element.strip().upper() != "H"
+        return self.element.strip().upper() not in {"H", "D", "T"}
 
 
 @dataclass
@@ -66,37 +76,50 @@ class Structure:
         return np.array([self.atoms[i].coord for i in indices], dtype=np.float64)
 
 
-def parse_pdb(path: Path | str) -> Structure:
-    """Parse ATOM / HETATM records from a PDB or CIF file.
+def parse_pdb(path: Path | str, *, text: str | None = None) -> Structure:
+    """Read atoms with their original chain, sequence number and insertion code.
 
-    For CIF inputs the file is converted to PDB text via gemmi before
-    parsing (see `validation.structure_io.read_as_pdb_text`). The output
-    Structure carries no HETATM/ATOM distinction.
+    ``text``: PDB text that was already read from ``path``.
     """
-    from .structure_io import read_as_pdb_text
+    from .structure_io import detect_format, require_single_model
+
+    path = Path(path)
+    if text is None and detect_format(path) == "cif":
+        import gemmi
+
+        structure = gemmi.read_structure(str(path))
+        if len(structure) != 1:
+            raise ValueError("write one structure model per input")
+        return Structure([
+            Atom(atom.serial, atom.name, res.name, chain.name, res.seqid.num,
+                 atom.element.name, atom.pos.x, atom.pos.y, atom.pos.z, res.seqid.icode.strip())
+            for chain in structure[0] for res in chain for atom in res
+        ])
 
     atoms: list[Atom] = []
-    text = read_as_pdb_text(path)
+    if text is None:
+        text = path.read_text()
+    require_single_model(text, path.name)
     for line in text.splitlines():
         if not (line.startswith("ATOM") or line.startswith("HETATM")):
             continue
+        resseq = decode_pdb_number(line[22:26])
         try:
-            serial = int(line[6:11])
+            serial = decode_pdb_number(line[6:11])
             name = line[12:16].strip()
             resname = line[17:20].strip()
             chain = line[21:22].strip()
-            resseq = int(line[22:26])
             x = float(line[30:38])
             y = float(line[38:46])
             z = float(line[46:54])
-            element = line[76:78].strip() or _guess_element(name)
+            element = pdb_element(line)
         except ValueError:
             continue
-        atoms.append(Atom(serial, name, resname, chain, resseq, element, x, y, z))
+        atoms.append(Atom(serial, name, resname, chain, resseq, element, x, y, z, line[26:27].strip()))
     return Structure(atoms=atoms)
 
 
-_RESIDUE_ID = re.compile(r"\s*([^:\s]?)\s*:\s*(-?\d+)([A-Za-z]?)\s*")
+_RESIDUE_ID = re.compile(r"\s*([^:\s]*)\s*:\s*(-?\d+)([A-Za-z]?)\s*")
 
 
 def parse_residue_id(value: str) -> tuple[str, int, str]:
@@ -108,8 +131,8 @@ def parse_residue_id(value: str) -> tuple[str, int, str]:
 
 
 def residue_id(line: str) -> str:
-    """``CHAIN:RESSEQ`` plus insertion code of a PDB atom line."""
-    return f"{line[21:22].strip()}:{line[22:26].strip()}{line[26:27].strip()}"
+    """``CHAIN:RESSEQ`` plus insertion code of a PDB atom line, in decimal notation."""
+    return f"{line[21:22].strip()}:{decode_pdb_number(line[22:26])}{line[26:27].strip()}"
 
 
 PEPTIDE_BOND_A = 1.7
@@ -154,25 +177,20 @@ def select_reactive_block(
     exclude_water: bool = True,
     include_h: bool = False,
     catalytic_water_contact_aa: float | None = None,
+    reactive_residues: frozenset[tuple[str, int, str]] = frozenset(),
 ) -> list[int]:
-    """Return atom indices of substrate / cofactor / metal — i.e. atoms in
-    non-protein residues. Used to limit reaction-center search.
+    """Return ligand atoms and any explicitly selected residue atoms.
 
-    Heavy-atom only by default; pass `include_h=True` to also include hydrogens
-    (needed for proton-transfer detection, plan §M3 fallback).
-
-    ``catalytic_water_contact_aa`` (opt-in; default None = legacy behaviour):
-    when set, water atoms within this distance of a non-water block atom are
-    *retained* even though bulk solvent is excluded. Hydrolases (VIM1
-    metallo-β-lactamase, GCPII Zn-peptidase, …) form a C–O bond to a
-    nucleophilic water; excluding every water by name makes that forming bond
-    invisible and yields n_forming=0 — verified on VIM1 1.R→7.P
-    (MER/C7–WAT/O 3.31→1.34 Å forming, dropped by the name-only filter).
+    Water near the ligand can also be included by setting
+    ``catalytic_water_contact_aa``. Hydrogen isotopes are excluded by default.
     """
     indices: list[int] = []
     water_idx: list[int] = []
     for i, atom in enumerate(structure.atoms):
         if not include_h and not atom.is_heavy:
+            continue
+        if atom.residue_key in reactive_residues:
+            indices.append(i)
             continue
         if atom.resname in STANDARD_AMINO_ACIDS:
             continue
@@ -204,12 +222,15 @@ class BondChange:
         return self.distance_b - self.distance_a
 
 
+REACTION_BOND_CUTOFF_A = 1.9
+
+
 def infer_reaction_center(
     state_a: Structure,
     state_b: Structure,
     *,
     indices: list[int] | None = None,
-    bond_cutoff_a: float = 1.9,
+    bond_cutoff_a: float = REACTION_BOND_CUTOFF_A,
     far_cutoff_a: float = 2.5,
     min_change_a: float = 0.6,
     include_hydrogen: bool = False,
@@ -235,6 +256,8 @@ def infer_reaction_center(
     if indices is None:
         indices = list(range(len(state_a.atoms)))
 
+    if len(indices) < 2:
+        return []
     coords_a = state_a.coords(indices)
     coords_b = state_b.coords(indices)
     diff_a = coords_a[:, None, :] - coords_a[None, :, :]
@@ -271,3 +294,24 @@ def infer_reaction_center(
             continue
         out.append(BondChange(indices[i], indices[j], float(da[k]), float(db[k]), "breaking"))
     return out
+
+
+def reacting_water_residues(oracle_a: Structure, oracle_b: Structure) -> set[tuple[str, int, str]]:
+    """Find waters whose oxygen forms or breaks a bond to a non-water heavy atom."""
+    water = [i for i, a in enumerate(oracle_a.atoms)
+             if a.resname in WATER_RESNAMES and a.element.upper() == "O"]
+    other = [i for i, a in enumerate(oracle_a.atoms)
+             if a.resname not in WATER_RESNAMES and a.is_heavy]
+    if not water or not other:
+        return set()
+    from scipy.spatial import cKDTree
+
+    a_near = cKDTree(oracle_a.coords(other)).query_ball_point(oracle_a.coords(water), REACTION_BOND_CUTOFF_A)
+    b_near = cKDTree(oracle_b.coords(other)).query_ball_point(oracle_b.coords(water), REACTION_BOND_CUTOFF_A)
+    residues = set()
+    for i, left, right in zip(water, a_near, b_near):
+        for j in set(left) ^ set(right):
+            k = other[j]
+            if infer_reaction_center(oracle_a, oracle_b, indices=[i, k]):
+                residues.update((oracle_a.atoms[i].residue_key, oracle_a.atoms[k].residue_key))
+    return residues

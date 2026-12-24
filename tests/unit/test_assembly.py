@@ -262,7 +262,7 @@ def test_build_command_takes_a_list_of_molecules(system, monkeypatch):
     config["coupled"]["multipass"] = {"enabled": True}
     (system / "build.yaml").write_text(yaml.safe_dump(config))
     r = CliRunner().invoke(cli, ["build", "--config", str(system / "build.yaml"), "--out", str(system / "c")])
-    assert r.exit_code != 0 and "do not use multipass" in r.output
+    assert r.exit_code != 0 and "do not use ['multipass']" in r.output
 
 
 def test_residue_of_the_other_hand_is_refused(tmp_path, monkeypatch):

@@ -2,7 +2,6 @@
 
 import importlib.util
 import json
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,12 +63,6 @@ def test_curated_rejects_nonbijective_mapping(reaction):
 def test_curated_accepts_complete_element_preserving_mapping():
     assert helper("build_curated_rxn.py").mode_validate(
         "[CH3:1][OH:2]>>[CH2:1]=[O:2]")
-
-
-def test_worked_mapping_example_parses_and_preserves_elements():
-    text = (Path(__file__).parents[2] / "skills/pairzyme-stage3-curated/SKILL.md").read_text()
-    block = text.split("例 (cqsB1", 1)[1].split("```", 2)[1]
-    assert helper("build_curated_rxn.py").mode_validate("".join(block.split()))
 
 
 def test_cif_extraction_multiatom_round_trip(tmp_path):
@@ -174,7 +167,9 @@ def test_build_rp_cli_requires_every_move_to_resolve(tmp_path, monkeypatch, comp
     atoms, _ = ap._parse_pdb(path)
     sdf = tmp_path / "s.sdf"
     Chem.MolToMolFile(Chem.MolFromSmiles("C"), str(sdf))
-    mapped = "[CH4:1].[CH4:2].[CH4:3]>>[CH4:1].[CH4:2].[CH4:3]"
+    cofactor = tmp_path / "cofactor.sdf"
+    Chem.MolToMolFile(Chem.MolFromSmiles("CC"), str(cofactor))
+    mapped = "[CH4:1].[CH3:2][CH3:3]>>[CH4:1].[CH3:2][CH3:3]"
     def canonicalize(source, sub, dest, **kw):
         dest.write_text(source.read_text())
         return {"unmapped": 0}
@@ -186,9 +181,10 @@ def test_build_rp_cli_requires_every_move_to_resolve(tmp_path, monkeypatch, comp
     monkeypatch.setattr(ap, "resolve_map_to_pdb", lambda *a: {
         i+1: atom_ for i, atom_ in enumerate(atoms) if complete or i != 2})
     args = ["build-rp", "--r-complex", str(path), "--ref-pdb", str(path),
+            "--substrate-resname", "GPP", "--cofactor-resname", "SAM",
             "--curated-mapped-rxn", mapped, "--out", str(out)]
     for flag in ["--substrate-sdf", "--cofactor-sdf", "--product-substrate-sdf", "--product-cofactor-sdf"]:
-        args.extend([flag, str(sdf)])
+        args.extend([flag, str(cofactor if "cofactor" in flag else sdf)])
     result = CliRunner().invoke(cli, args)
     assert (result.exit_code == 0) == complete, result.output
     assert (out / "P_complex.pdb").exists() == complete
@@ -204,90 +200,91 @@ def test_mapping_sanity_rejects_element_swap_before_projection():
 
 @pytest.mark.parametrize("survives", [True, False])
 def test_actual_map_output_is_accepted_by_build(tmp_path, monkeypatch, survives):
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
     import pairzyme.docking.coupled as coupled
-    mapping, fasta, sdf, rec = (tmp_path / n for n in ["map.json", "p.fa", "s.sdf", "rec.pdb"])
-    fasta.write_text(">p\nMK\n")
-    sdf.write_text("")
+
+    mapping, rec = tmp_path / "map.json", tmp_path / "rec.pdb"
     rec.write_text("")
+    for state, smiles in (("R", "CCO"), ("P", "CC=O")):
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        AllChem.EmbedMolecule(mol, randomSeed=1)
+        with Chem.SDWriter(str(tmp_path / f"{state}.sdf")) as writer:
+            writer.write(mol)
     result = CliRunner().invoke(cli, ["map", "-r", "CCO>>CC=O", "--mapper", "mcs", "--out", str(mapping)])
     assert result.exit_code == 0, result.output
     observed = []
     def fake(spec):
         observed.append(spec)
-        candidate = SimpleNamespace(affinity_by_state={}, mcs_rmsd_pocket={}, clash_count={},
-                                    status="consensus", complex_pdb_by_state={"R": rec, "P": rec})
-        return SimpleNamespace(case=spec.case, states=spec.states, candidates=[candidate] if survives else [],
-                               final_candidate=candidate if survives else None, summary_json=tmp_path / "summary.json")
+        paths = {}
+        for state in ("R", "P"):
+            paths[state] = spec.out_dir / f"complex_{state}_top1.pdb"
+            mol = Chem.SDMolSupplier(str(spec.state_sdf[state]), removeHs=False)[0]
+            coupled._rdkit_mol_to_pdb(mol, paths[state], resname="UNL")
+        candidate = coupled.CoupledCandidate("R", {"R": -5.0, "P": -4.0}, {"R": 0.0, "P": 0.1}, {"R": 0.0, "P": 0.1},
+                                             {"R": 0, "P": 0}, "consensus", paths)
+        return coupled.CoupledResult.write(spec, [candidate] if survives else [], "X", order="default")
     monkeypatch.setattr(coupled, "run_coupled", fake)
     cfg = tmp_path / "cfg.yaml"
-    cfg.write_text(yaml.safe_dump({"case": "test", "backend": "af3", "protein_fasta": str(fasta),
-        "ligand_entities": {"s": {"sdf": str(sdf)}}, "state_composition": {"R": ["s"], "P": ["s"]},
-        "seeds": [1], "receptor": str(rec), "pocket_center": [0, 0, 0], "pocket_size": [20, 20, 20],
-        "states": {"R": str(sdf), "P": str(sdf)}, "maps": [{"sides": ["R", "P"], "path": str(mapping)}],
-        "coupled": {"seed_state": "R"}}))
+    cfg.write_text(yaml.safe_dump({"case": "test", "receptor": "rec.pdb", "pocket_center": [0, 0, 0],
+        "pocket_size": [20, 20, 20], "states": {"R": "R.sdf", "P": "P.sdf"},
+        "maps": [{"sides": ["R", "P"], "path": "map.json"}], "coupled": {"seed_state": "R"}}))
     result = CliRunner().invoke(cli, ["build", "--config", str(cfg), "--out", str(tmp_path / "out")])
     assert (result.exit_code == 0) == survives, result.output
-    if not survives:
-        assert "no surviving candidate" in result.output
+    if survives:
+        table = json.loads((tmp_path / "out/components.json").read_text())
+        assert [c["smiles"] for s in "RP" for c in table[s]] == ["CCO", "CC=O"]
+        assert [len(table[s][0]["atoms"]) for s in "RP"] == [3, 3]
+    else:
+        assert "no candidate passed the checks" in result.output
     assert len(observed) == 1
 
 
 def run_control(tmp_path, monkeypatch, *, mode="valid", multi=False):
     import pairzyme.aam.mcs_mapper as mapper
+    import pairzyme.docking.build as build_module
     import pairzyme.validation.structure_check as validator
     mapped = "[CH3:1][OH:2]>>[CH2:1]=[O:2]"
     if multi:
         mapped = "[CH3:1][OH:2].[NH3:3]>>[CH2:1]=[O:2].[NH3:3]"
-    monkeypatch.setattr(mapper, "map_reaction_mcs", lambda _: SimpleNamespace(mapped_rxn=mapped, confidence=1.0))
-    fasta, cfg, out = tmp_path / "p.fa", tmp_path / "build.yaml", tmp_path / "run"
-    fasta.write_text(">p\nMK\n")
-    cfg.write_text(yaml.safe_dump({"states": {"R": "r.sdf", "P": "p.sdf"},
-                                  "maps": [{"sides": ["R", "P"], "path": "old.json"}]}))
+    monkeypatch.setattr(mapper, "map_reaction_mcs", lambda _: SimpleNamespace(
+        mapped_rxn=mapped, confidence=1.0, alternatives=[], n_unmapped=0))
+    cfg, out = tmp_path / "build.yaml", tmp_path / "run"
+    cfg.write_text(yaml.safe_dump({"states": {"R": "r.sdf", "P": "p.sdf"}}))
     (out / "build").mkdir(parents=True)
-    stale = out / "build/final_candidate_R_complex.pdb"
-    stale.write_text("STALE\n")
+    (out / "build/final_candidate_R_complex.pdb").write_text("STALE\n")
     calls = []
-    def build(cmd, **kw):
-        paths = {}
-        for state in ["R", "P"]:
-            path = out / "build" / f"current_{state}.pdb"
-            path.write_text(atom(1, "C1", "LIG", "X", 1, (0, 0, 0)) + "\nEND\n")
-            paths[state] = str(path)
-        if mode == "missing_p":
-            del paths["P"]
-        summary = {"states": ["R", "P"], "final_candidate": {"complex_pdb_by_state": paths}}
-        if mode == "no_candidate":
-            summary["final_candidate"] = None
-        return SimpleNamespace(returncode=0, stdout="build progress\n" + json.dumps(summary, indent=2) + "\n", stderr="")
-    def validate(path, smiles, **kw):
-        calls.append((str(path), smiles))
-        ok = not (mode == "bad_p" and "current_P" in str(path))
-        return SimpleNamespace(overall_ok=ok, checks=[], atom_mapping=[], to_json=lambda: {"overall_ok": ok})
-    monkeypatch.setattr(subprocess, "run", build)
-    monkeypatch.setattr(validator, "validate_complex", validate)
-    result = CliRunner().invoke(cli, ["run", "--reaction-smiles", mapped, "--protein-fasta", str(fasta),
-        "--out", str(out), "--mapper", "mcs", "--build-yaml", str(cfg)])
+    def build(config, out_dir, **kw):
+        paths = {s: str(Path(out_dir) / f"current_{s}.pdb") for s in ("R", "P")}
+        final = {"complex_pdb_by_state": paths, "components_by_state": {
+            s: [{"residue": "X:1", "smiles": smiles, "part_of_protein": False}] for s, smiles in (("R", "CO"), ("P", "C=O"))}}
+        return {"final_candidate": None if mode == "no_candidate" else final, "summary_json": "summary.json"}
+    def validate(path, smiles, residue, *, linked):
+        calls.append((str(path), smiles, residue))
+        return {"residue": residue, "smiles": smiles, "ok": not (mode == "bad_p" and "current_P" in str(path)), "failed": {}}
+    monkeypatch.setattr(build_module, "build_from_config", build)
+    monkeypatch.setattr(validator, "validate_component", validate)
+    result = CliRunner().invoke(cli, ["run", "--reaction-smiles", mapped, "--out", str(out), "--mapper", "mcs",
+                                      "--build-yaml", str(cfg)])
     return result, calls, out
 
 
-@pytest.mark.parametrize("mode", ["valid", "no_candidate", "bad_p", "missing_p"])
+@pytest.mark.parametrize("mode", ["valid", "no_candidate", "bad_p"])
 def test_run_uses_current_manifest_and_validates_both_states(tmp_path, monkeypatch, mode):
     result, calls, out = run_control(tmp_path, monkeypatch, mode=mode)
-    assert all("final_candidate_R" not in path for path, _ in calls)
+    assert all("final_candidate_R" not in path for path, *_ in calls)
     assert (result.exit_code == 0) == (mode == "valid"), result.output
-    if mode in {"valid", "bad_p"}:
-        assert len(calls) == 2
-        assert calls[0][1] == "[CH3:1][OH:2]"
-        assert calls[1][1] == "[CH2:1]=[O:2]"
+    if mode != "no_candidate":
+        assert [c[1:] for c in calls] == [("CO", "X:1"), ("C=O", "X:1")]
     report = json.loads((out / "validate/validation.json").read_text())
     assert report["overall_ok"] == (mode == "valid")
+    assert ("Problem:" in (out / "REPORT.md").read_text()) == (mode != "valid")
 
 
-def test_run_multicomponent_scope_is_unassessed_without_chain_provenance(tmp_path, monkeypatch):
-    result, calls, out = run_control(tmp_path, monkeypatch, multi=True)
+def test_run_reports_molecules_that_the_build_did_not_place(tmp_path, monkeypatch):
+    result, _, out = run_control(tmp_path, monkeypatch, multi=True)
     assert result.exit_code != 0
-    assert calls == []  # Never compare a whole reaction side against one chain.
     report = json.loads((out / "validate/validation.json").read_text())
     assert not report["overall_ok"]
-    assert all(e["status"] == "unassessed" for e in report["endpoints"].values())
-    assert all(len(e["components"]) == 2 for e in report["endpoints"].values())
+    assert all(e["status"] == "incomplete" and "2 molecules" in e["reason"] for e in report["endpoints"].values())

@@ -1,4 +1,4 @@
-"""Unit tests for backends.boltz (M4)."""
+"""Unit tests for backends.boltz."""
 
 from __future__ import annotations
 

@@ -78,7 +78,7 @@ def test_haware_orphans_proton_bonds_so_heavy_stays_default():
     ("GCPII", "1.R.pdb", "5.P.pdb"),  # collision case (was rmsd 32 A)
 ])
 def test_oracle_selfcompare_rmsd_zero(sysn, Rf, Pf):
-    """C-P1 regression: a perfect-candidate self-compare must give
+    """a perfect-candidate self-compare must give
     rmsd_a/b ~ 0 across all systems, including the multi-copy
     substrate/glycopeptide ones (SHMT/GCPII) that the bare 2-tuple key
     silently first-wins-collapsed (SHMT 17 A, GCPII 32 A pre-fix)."""
@@ -107,7 +107,7 @@ def test_oracle_selfcompare_rmsd_zero(sysn, Rf, Pf):
     ("GCPII", "1.R.pdb", "5.P.pdb", "no_reaction_at_endpoints"),
 ])
 def test_level1_status_typed_enum(sysn, Rf, Pf, expected_status):
-    """C-P3 regression: machine-readable status enum (`scored` vs
+    """machine-readable status enum (`scored` vs
     `no_reaction_at_endpoints` vs `matching_gap` vs
     `oracle_no_reactive_block`). bezA/COMT/VIM1 keep `scored` (no
     success/threshold drift); GCPII gets the typed dataset flag instead
@@ -128,11 +128,11 @@ def test_level1_status_typed_enum(sysn, Rf, Pf, expected_status):
     ("COMT", "1.R.pdb", "3.P.pdb"),
 ])
 def test_oracle_direct_forming_err_near_zero(sysn, Rf, Pf, tmp_path):
-    """A-P3 regression: on the oracle-direct path the projected forming-
+    """on the oracle-direct path the projected forming-
     bond distance error must collapse to numerical noise (~1e-3 A) on
     the anchors, because moves_from_oracle now feeds the
     oracle-measured bond_length to place_atom instead of the covalent-
-    radius ideal. Before A-P3: bezA 0.0149 A, COMT 0.0454 A; after:
+    radius ideal. Before that: bezA 0.0149 A, COMT 0.0454 A; after:
     both ~3e-4 A."""
     if not _Q:
         pytest.skip("PAIRZYME_QMMM_DIR not set")
@@ -159,7 +159,7 @@ def test_oracle_direct_forming_err_near_zero(sysn, Rf, Pf, tmp_path):
 
 
 def test_level1_distinct_pass_fields_conjunction(tmp_path):
-    """C-P2: `success` == (reaction_center_pass AND rmsd_pass) when both
+    """`success` == (reaction_center_pass AND rmsd_pass) when both
     non-None. The split lets a consumer tell "chemistry reproduced but
     cross-method conformer differs" from "reaction centre wrong" —
     currently expressible only in prose. Locked: byte-identical

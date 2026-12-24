@@ -4,9 +4,9 @@ A single `RunInputs` describes one prediction-target case for a specific
 backend at the parent dispatcher level. Each backend reads only the fields it
 understands and ignores backend-specific extras with an info-level log.
 
-Design contract (see plan/boltz_backend_v4.md §4.1):
+Contract:
 
-  - LigandEntity: SDF or CCD per entity. SMILES is rejected harness-wide so
+  - LigandEntity: SDF or CCD per entity. SMILES is rejected so
     that atom-index restraint references are reproducible.
   - TemplateSpec: per-template path + optional Boltz-only knobs (force /
     threshold) under `boltz_extra`. AF3 ignores `boltz_extra`.

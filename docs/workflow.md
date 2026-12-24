@@ -19,20 +19,16 @@ Stage pages: [Atom mapping](atom_mapping.md) · [Structure prediction](structure
 ## One-command pipeline: `run`
 
 ```bash
-pairzyme run \
-    -r 'CCO>>CC=O' --protein-fasta protein.fasta --build-yaml build.yaml \
-    --reactive-dock multiseed --backend af3 \
-    --out out_dir/
+pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ```
 
-`run` writes `out_dir/{map/mapping.json, build/, validate/, SESSION_LOG.md, REPORT.md}`.
+`run` maps the reaction, builds the complexes and validates every molecule in them. It writes `out_dir/{map/mapping.json, build/, validate/validation.json, REPORT.md}` and exits with code 1 if a complex fails.
 
-- Without `--build-yaml`, `run` performs mapping only.
-- The coupled `build` path requires a prepared receptor and box in its YAML; use `predict` first when starting from a sequence.
-- `run` replaces the `maps:` entries of the build YAML with its own `map/mapping.json`.
-- `--reactive-dock` picks the NAC enforcement variant (`gauss`, `multiseed` [default], or `tether`; see [Docking](docking.md)); `--backend` selects `af3` (default) or `boltz`.
-- Validate each candidate against its own state.
-- If the build YAML lists every molecule of each state, `run` checks each one in its own residue. A state with several molecules that is given as one SDF is reported as unassessed.
+- The build YAML names the receptor and pocket. Prepare them first with `curate`, or with `predict` when starting from a sequence.
+- The atom map of the run replaces the R/P entry of `maps:` in the YAML.
+- `--reactive-dock` and `--relax` work as in `build` ([Docking](docking.md)).
+- If the reaction has more molecules than the build places, the complex is reported as `incomplete`. List every molecule under `states:`.
+- Without `--build-yaml`, only the atom map is written.
 
 ## After `run`
 

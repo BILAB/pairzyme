@@ -78,7 +78,7 @@ def test_parse_gnina_pdbqt_two_poses(tmp_path: Path) -> None:
     assert poses[1].affinity == pytest.approx(-7.012)
 
 
-# --- Step 2 (coupled-dock M1) extensions: gnina kwargs, meeko file writer,
+# --- gnina arguments, meeko file writer,
 #     receptor_pdb_to_pdbqt strip-by-default.
 
 class _FakeProc:
@@ -190,6 +190,7 @@ def test_mol_to_pdbqt_string_rejects_implicit_hs() -> None:
 
 def test_receptor_pdb_to_pdbqt_strip_default(tmp_path: Path, monkeypatch) -> None:
     """receptor_pdb_to_pdbqt(strip=True) routes through strip_to_protein before obabel."""
+    monkeypatch.setattr("pairzyme.docking.gnina.shutil.which", lambda name: name)
     from pairzyme.docking import receptor_prep
 
     src = tmp_path / "raw.pdb"
@@ -219,6 +220,7 @@ def test_receptor_pdb_to_pdbqt_strip_default(tmp_path: Path, monkeypatch) -> Non
 
 def test_receptor_pdb_to_pdbqt_no_strip_passes_through(tmp_path: Path, monkeypatch) -> None:
     """receptor_pdb_to_pdbqt(strip=False) forwards the input PDB directly to obabel."""
+    monkeypatch.setattr("pairzyme.docking.gnina.shutil.which", lambda name: name)
     from pairzyme.docking import receptor_prep
 
     src = tmp_path / "raw.pdb"

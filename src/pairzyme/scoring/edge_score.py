@@ -5,6 +5,7 @@ the primary signal for Level 1 success.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,16 +15,22 @@ from ..validation.qmmm_oracle import (
     BondChange,
     Structure,
     infer_reaction_center,
+    reacting_water_residues,
     select_reactive_block,
 )
 
 
 @dataclass
 class EdgeScoreBreakdown:
-    reaction_geometry: float
+    reaction_geometry: float | None
     pair_consistency: float
     mapping_prior: float
     total: float
+    missing_bonds: int = 0
+
+
+def _key(atom):
+    return atom.residue_key, atom.resname, atom.name, atom.element.upper()
 
 
 def reaction_geometry_error(
@@ -31,46 +38,31 @@ def reaction_geometry_error(
     candidate_b: Structure,
     bonds: list[BondChange],
     oracle_a: Structure,
-) -> float:
-    """For each oracle BondChange, look up the same atom pair in the candidate
-    by (resname, atom name, resseq, chain) and accumulate squared distance
-    error.
-    """
-    if not bonds:
-        return 0.0
+    oracle_b: Structure | None = None,
+) -> float | None:
+    """Return mean squared distance error when every bond can be measured."""
+    return _reaction_geometry(candidate_a, candidate_b, bonds, oracle_a, oracle_b or oracle_a)[0]
 
-    def lookup(structure: Structure) -> dict[tuple[str, str, int, str], int]:
-        return {
-            (a.resname, a.name, a.resseq, a.chain): i
-            for i, a in enumerate(structure.atoms)
-        }
 
-    cand_a_lookup = lookup(candidate_a)
-    cand_b_lookup = lookup(candidate_b)
-    out = 0.0
-    counted = 0
-    for bc in bonds:
-        ai = oracle_a.atoms[bc.atom_i]
-        aj = oracle_a.atoms[bc.atom_j]
-        key_i = (ai.resname, ai.name, ai.resseq, ai.chain)
-        key_j = (aj.resname, aj.name, aj.resseq, aj.chain)
-        ci = cand_a_lookup.get(key_i)
-        cj = cand_a_lookup.get(key_j)
-        cii = cand_b_lookup.get(key_i)
-        cjj = cand_b_lookup.get(key_j)
-        if None in (ci, cj, cii, cjj):
+def _reaction_geometry(candidate_a, candidate_b, bonds, oracle_a, oracle_b):
+    def coordinates(structure):
+        counts = Counter(_key(atom) for atom in structure.atoms)
+        return {_key(atom): atom.coord for atom in structure.atoms if counts[_key(atom)] == 1}
+
+    cand_a, cand_b = coordinates(candidate_a), coordinates(candidate_b)
+    error = 0.0
+    missing = 0
+    for bond in bonds:
+        i, j = bond.atom_i, bond.atom_j
+        ai, aj = (cand_a.get(_key(oracle_a.atoms[k])) for k in (i, j))
+        bi, bj = (cand_b.get(_key(oracle_b.atoms[k])) for k in (i, j))
+        if any(xyz is None for xyz in (ai, aj, bi, bj)):
+            missing += 1
             continue
-        cand_da = float(
-            np.linalg.norm(candidate_a.atoms[ci].coord - candidate_a.atoms[cj].coord)
-        )
-        cand_db = float(
-            np.linalg.norm(candidate_b.atoms[cii].coord - candidate_b.atoms[cjj].coord)
-        )
-        out += (cand_da - bc.distance_a) ** 2 + (cand_db - bc.distance_b) ** 2
-        counted += 1
-    if counted == 0:
-        return 0.0
-    return out / counted
+        da = np.linalg.norm(ai - aj)
+        db = np.linalg.norm(bi - bj)
+        error += (da - bond.distance_a) ** 2 + (db - bond.distance_b) ** 2
+    return (float(error / len(bonds)) if bonds and not missing else None), missing
 
 
 def pair_consistency_error(candidate_a: Structure, candidate_b: Structure) -> float:
@@ -78,11 +70,11 @@ def pair_consistency_error(candidate_a: Structure, candidate_b: Structure) -> fl
     by (resname, name, resseq, chain) identity.
     """
     a_idx_map = {
-        (x.resname, x.name, x.resseq, x.chain): i
+        _key(x): i
         for i, x in enumerate(candidate_a.atoms)
     }
     b_idx_map = {
-        (x.resname, x.name, x.resseq, x.chain): i
+        _key(x): i
         for i, x in enumerate(candidate_b.atoms)
     }
     common = set(a_idx_map) & set(b_idx_map)
@@ -103,12 +95,14 @@ def score_edge(
     mapping_confidence: float = 1.0,
     weights: dict[str, dict[str, float]] | None = None,
 ) -> EdgeScoreBreakdown:
-    block = select_reactive_block(oracle_a)
+    if len(oracle_a.atoms) != len(oracle_b.atoms):
+        raise ValueError("reference endpoints must have equal atom counts and preserved atom order")
+    block = select_reactive_block(oracle_a, reactive_residues=reacting_water_residues(oracle_a, oracle_b))
     bonds = infer_reaction_center(oracle_a, oracle_b, indices=block)
     w = (weights or DEFAULT_WEIGHTS)["edge"]
-    geom = w["reaction_geometry"] * reaction_geometry_error(
-        candidate_a, candidate_b, bonds, oracle_a
-    )
+    error, missing = _reaction_geometry(candidate_a, candidate_b, bonds, oracle_a, oracle_b)
+    geom = w["reaction_geometry"] * error if error is not None else None
     cons = w["pair_consistency"] * pair_consistency_error(candidate_a, candidate_b)
     prior = w["mapping_prior"] * (1.0 - mapping_confidence)
-    return EdgeScoreBreakdown(geom, cons, prior, geom + cons + prior)
+    total = (geom or 0.0) + cons + prior
+    return EdgeScoreBreakdown(geom, cons, prior, total, missing)

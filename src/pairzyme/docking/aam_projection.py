@@ -1,27 +1,15 @@
-"""AAM-projection: synthesize a reaction state from a docked reference state.
+"""Projection of a docked state to another state through the atom map.
 
-This is the **canonical R/P (R/IM/P) pair generator** (ledger-LOCKED recipe).
+State B copies state A, and only the atoms that react are moved: each is placed at
+the usual bond length from its new partner. Atoms are found through the atom-mapped
+reaction SMILES and the SDF of each molecule.
 
-State *A* (e.g. R) is docked once with the multiseed strategy (the LOCKED
-winner). State *B* (e.g. P) is **not docked independently** — independent
-docking lets the two states settle into different sub-poses and the heavy-atom
-RMSD between them diverges to 4-7 A, which is unusable as a Growing-String /
-NEB end-point. Instead *B* copies *A* verbatim and only the reaction-centre
-atoms are repositioned, at ideal local geometry off their *new* bonding
-partner. Every non-reacting atom keeps its *A* coordinate, so the A/B
-heavy-atom RMSD stays < 1 A (GSM / NEB friendly).
+One kind of change is covered: an atom that breaks a bond to one partner and forms a
+bond to another (methyl transfer, 1,2-shift, proton transfer with ``ignore_h=False``).
+A new bond between two atoms that both stay is reported and skipped.
 
-This generalises an earlier case-specific projection recipe, which hard-coded
-(1) the two bezA atom moves, (2) RCSB GPP atom names, and (3) a 1.52 A C-C
-bond length. Here the moves are derived from the atom-mapped reaction SMILES
-(``extract_bond_changes`` machinery), atom identities are resolved through the
-per-state SDF, and bond lengths come from a covalent-radius table.
-
-Scope (v1): the *migration* reaction-centre pattern — an atom that breaks a
-bond to one partner and forms a bond to another (methyl transfer, 1,2-shift,
-proton transfer with ``ignore_h=False``). Pure additions / eliminations whose
-new bond joins two non-migrating atoms are reported as unsupported and skipped
-with a warning rather than silently mis-placed.
+The result is a diagnostic geometry or a start for a path search. Pairs for MD come from
+`docking.assembly` and `docking.build`.
 """
 
 from __future__ import annotations
@@ -67,15 +55,9 @@ def ideal_bond_length(elem_a: str, elem_b: str) -> float:
 
 
 _NAC_APPROACH_WEIGHT = 0.4
-"""Blend weight for the moved atom's R-approach direction into the vacant
-cone (A-P1). The vacant cone alone is 43–64 degrees off the true product
-direction for non-methyl acceptors (water O / sp2 carbonyl), because it
-discards the near-attack vector the migrating atom already carries in R.
-0.4 is the documented global sweet spot on bezA/COMT/VIM1: forming bonds
-stay invariant (still placed at ideal bond length from the kept centre,
-only the azimuth shifts); breaking-partner distances improve markedly
-(bezA CE-SD 0.85→0.24, COMT SD 0.75→0.15, VIM1 C7..N4 1.59→0.61).
-No per-system tuning."""
+"""Weight of the direction from which the moved atom comes, against the direction of the
+free valence of its new partner. The free valence alone turns the moved atom away from the
+partner it leaves; the bond length does not depend on the weight."""
 
 
 def place_atom(
@@ -87,29 +69,15 @@ def place_atom(
     approach_weight: float = _NAC_APPROACH_WEIGHT,
     breaking_partner_xyzs: list[np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Place an atom bonded to ``center`` along the vacant valence direction.
+    """Place an atom bonded to ``center``, opposite the atoms that are bonded to it already.
 
-    The vacant direction is the negative of the summed unit vectors from the
-    centre to the atoms already bonded to it (so the new atom sits opposite
-    the existing substituents — sp3 / sp2 vacant cone). Degenerate cases
-    (no neighbours, or neighbours that sum to ~0 such as a linear centre)
-    fall back to an arbitrary axis perpendicular to the existing bonds.
+    Without neighbours, or if their directions cancel out, an axis perpendicular to
+    the first bond is used.
 
-    ``approach_xyz`` (opt-in; default None = exact legacy behaviour): the
-    moved atom's R-position. When given, blend the vacant cone with the
-    unit R-approach direction at ``approach_weight`` — this is the
-    near-attack signal the migrating atom already encodes, which the
-    vacant cone alone discards. Used by ``project_state`` to fix the
-    non-methyl breaking-direction error documented in A-P1.
-
-    ``breaking_partner_xyzs`` (A-P2, opt-in): the R-position of every atom
-    the moved atom dissociates from. When the blended (A-P1) placement
-    puts the moved atom *closer* to a breaking partner than its R-distance
-    (chemically impossible for a dissociating bond), pick whichever of
-    {cone, blend} maximises the min breaking separation — a pure safety
-    rail against future systems with dissociative geometry traps. By
-    measurement the predicate never fires on bezA/COMT/VIM1 (their proj
-    separations all exceed R), so the 3 anchors stay byte-identical.
+    ``approach_xyz``: where the moved atom comes from; this direction is mixed in with
+    ``approach_weight``. ``breaking_partner_xyzs``: the atoms it leaves. If the mixed
+    direction brings it closer to one of them than before, the direction with the larger
+    distance is taken.
     """
     center = np.asarray(center_xyz, dtype=np.float64)
     if not occupied_neighbor_xyzs:
@@ -135,8 +103,8 @@ def place_atom(
         vacant = np.cross(ref, trial)
         vacant /= np.linalg.norm(vacant)
     direction = vacant
-    cone_p = center + vacant * bond_length          # A-P2 candidate 1
-    blend_p = cone_p                                 # A-P2 fallback
+    cone_p = center + vacant * bond_length
+    blend_p = cone_p
     if approach_xyz is not None:
         v = np.asarray(approach_xyz, dtype=np.float64) - center
         n = float(np.linalg.norm(v))
@@ -149,10 +117,7 @@ def place_atom(
                 blend_p = center + direction * bond_length
     chosen = center + direction * bond_length
 
-    # A-P2: anti-overshoot guard. If ANY breaking partner ends up closer
-    # to `chosen` than to the moved atom's R-position (= a chemically
-    # invalid dissociating-bond shortening), pick whichever of the two
-    # already-computed candidates maximises the min breaking separation.
+    # a bond that breaks must not become shorter
     if approach_xyz is not None and breaking_partner_xyzs:
         approach = np.asarray(approach_xyz, dtype=np.float64)
         bps = [np.asarray(bp, dtype=np.float64)
@@ -163,8 +128,6 @@ def place_atom(
 
         r_sep = _min_sep(approach)
         if _min_sep(chosen) < r_sep:
-            # Predicate fired: chosen is closer to a breaker than R was.
-            # Pick whichever of {cone, blend} has the larger min-sep.
             chosen = max((cone_p, blend_p), key=_min_sep)
     return chosen
 
@@ -172,13 +135,9 @@ def place_atom(
 def full_reaction_smiles_from_sdfs(
     reactant_sdfs: list, product_sdfs: list
 ) -> str:
-    """Build a (heavy-atom) reaction SMILES from per-fragment SDF Mols.
+    """Reaction SMILES (without hydrogens) from the SDF molecules of both sides.
 
-    The reactant side joins every substrate / cofactor fragment with ``.``;
-    likewise the product side. The cofactor MUST be included — a
-    substrate-only reaction hides cofactor-transferred groups (e.g. the SAM
-    methyl), which then cannot be derived and have to be hand-injected
-    (the bezA technical debt this contract removes).
+    Include the cofactor: a group that it transfers has no source otherwise.
     """
     from rdkit import Chem
 
@@ -194,29 +153,18 @@ class MoveSelection:
     source: str  # "auto" | "curated"
     mapped_rxn: str
     diagnostics: list[str]
-    # B-P2: enumerated candidate set the auto-mapper considered. SKILL.md
-    # Step 4 asks the agent to "collect every candidate ... judge against
-    # the mechanism", but the data (`AutoMapResult.mappings` +
-    # `per_backend` `multi_mapped_rxn` / `per_frag_mapped_rxn`) was
-    # discarded until now. Empty when `mapped_rxn` was supplied directly
-    # (= caller already chose) or when the auto-mapper was not run.
+    # every distinct mapping that was considered; empty if one was given
     candidates: list[dict] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
-# B-P3: oracle-free sanity gate
+# Checks of a mapping without a reference
 # ---------------------------------------------------------------------------
 def _is_intermolecular_transfer(reaction_smiles: str) -> bool:
-    """D-P4 helper: True if any paired (reactant, product) fragment has a
-    different heavy-atom multiset. For such reactions per-fragment
-    self-consistency is UNDEFINED (the leg cannot represent a fragment-
-    crossing event), so reporting `self_consistent == False` on it is
-    misleading. Used to upgrade the distrust diagnostic from
-    'INCONSISTENT' to 'UNDEFINED — intermolecular transfer'.
+    """Whether a group moves between molecules, judged by the formulas of paired molecules.
 
-    Greedy heavy-formula overlap pairing matches
-    auto_mapper._split_per_fragment_pairs; returns False on any parse /
-    pairing error (conservative — falls back to the existing message).
+    Mapping the molecules one by one cannot describe such a reaction, so the
+    comparison of the two ways of mapping says nothing about it.
     """
     from collections import Counter
     from rdkit import Chem
@@ -257,15 +205,9 @@ def _is_intermolecular_transfer(reaction_smiles: str) -> bool:
 
 
 def sanity_check_mapping(mapped_rxn: str) -> dict:
-    """Oracle-free sanity gate on a mapped reaction SMILES.
+    """Check that a mapped reaction keeps its atoms and moves a plausible number of them.
 
-    Pure deterministic analysis, *necessary but not sufficient*: a pass does
-    not certify a correct mapping, but a fail surfaces an entire class of
-    broken inputs (atom non-conservation; suspiciously many moves for a
-    single intermolecular transfer) without any chemistry oracle. Designed
-    to compose with the build-rp UNJUDGED_AUTO_MAP fail-loud path so a
-    no-oracle caller has at least one structural guard before burning
-    judgement on a fabricated 1,2-shift.
+    A pass does not show that the mapping is right.
 
     Returns a dict with::
 
@@ -277,10 +219,8 @@ def sanity_check_mapping(mapped_rxn: str) -> dict:
         suspicious_extra_moves : bool   — n_moves > max(n_react_frags-1, 1)
         messages               : list[str]   — human-readable hits
 
-    The "suspicious" heuristic flags the bezA-class fabricated 1,2-shift:
-    a single SAM->GPP methyl transfer should produce 1 move; auto-map
-    sometimes invents a second self-shift inside SAM, surfacing as
-    n_moves > (n_react_frags - 1).
+    ``suspicious_extra_moves``: one group that moves between two molecules gives one move.
+    More of them often mean that the mapper shifted a similar group inside a molecule.
     """
     from collections import Counter
     out: dict = {
@@ -368,24 +308,11 @@ def select_reaction_moves(
     min_confidence: float = 0.5,
     ignore_h: bool = True,
 ) -> MoveSelection:
-    """Resolve reaction-centre moves, auto by default, curated on low trust.
+    """Use a trusted automatic mapping or fall back to a curated mapping.
 
-    Provide either an already atom-mapped reaction (``mapped_rxn``) or the
-    per-fragment SDFs (``reactant_sdfs`` / ``product_sdfs``) to auto-map via
-    the 3-backend ensemble mapper.
-
-    Trust signal — learned the hard way on bezA: ``ensemble_status`` and
-    ``confidence`` are NOT chemical-correctness signals. "unanimous" can be a
-    coarse atom-flow *signature* coincidence on a chemically wrong solution,
-    and ``confidence`` is just the chosen backend's own internal score (bezA:
-    "unanimous conf 0.957" while every backend was self-inconsistent and the
-    mapping fabricated a methyl 1,2-shift). The only honest signal is
-    ``n_backends_consistent`` — how many backends pass their own multi-vs-
-    per-fragment self-consistency. We require >= 2 (majority of the 3 are
-    internally consistent and agree). Anything less ⇒ distrust ⇒ use
-    ``curated_mapped_rxn`` or, failing that, surface the distrust (the caller
-    must reconcile against a QM/MM oracle or supply a curated reaction —
-    auto must never silently drive projection for this reaction class).
+    A backend is consistent when its full and fragment mappings describe the
+    same correspondence. Projection requires two consistent backends or a
+    curated or reference-based check.
     """
     diagnostics: list[str] = []
     candidates: list[dict] = []
@@ -401,19 +328,19 @@ def select_reaction_moves(
         r = map_reaction_auto(raw)
         auto_rxn = r.mapped_rxn
 
-        # B-P2: enumerate every distinct candidate the auto-mapper
-        # considered (cross-backend `mappings` and the per-backend
-        # `multi_mapped_rxn` / `per_frag_mapped_rxn`). SKILL.md Step 4
-        # asks the agent to "collect every candidate ... judge against
-        # the mechanism"; until now that data was discarded and the
-        # caller had to hand-reconstruct it with raw map_reaction_auto.
-        seen: set[str] = set()
+        from ..aam.auto_mapper import _mapping_key
+
+        seen: set[tuple] = set()
+
         def _add_candidate(rxn: str | None, src: str, mode: str,
                            extra: dict | None = None) -> None:
-            if not rxn or rxn in seen:
+            if not rxn:
                 return
-            seen.add(rxn)
             try:
+                signature = _mapping_key(rxn)
+                if signature in seen:
+                    return
+                seen.add(signature)
                 c_moves, _ = derive_atom_moves(rxn, ignore_h=ignore_h)
             except Exception as exc:  # noqa: BLE001
                 candidates.append({
@@ -477,15 +404,6 @@ def select_reaction_moves(
                 "auto-map distrusted: < 2 backends self-consistent — this "
                 "reaction class needs oracle reconciliation or a curated map"
             )
-            # D-P4: distinguish "self-consistency UNDEFINED for intermolecular
-            # transfers" (the cross-fragment topology is structurally outside
-            # what _split_per_fragment_pairs can model meaningfully -- the
-            # leg cannot represent the reaction, so reporting False is
-            # misleading) from "INCONSISTENT" (per-frag ran and produced
-            # an actually different signature). Numeric `n_backends_consistent`
-            # is unchanged (UNDEFINED stays in the not-counted bucket), so
-            # the >=2 trust gate is byte-identical -- this is a diagnostic-
-            # only honesty upgrade.
             if _is_intermolecular_transfer(raw):
                 diagnostics.append(
                     "self-consistency UNDEFINED (intermolecular transfer): "
@@ -493,19 +411,15 @@ def select_reaction_moves(
                     "event — distrust here is the absence of an applicable "
                     "consistency check, NOT a positive 'inconsistent' verdict"
                 )
-            # D-P2: actionable RC3 signal — if any backend failed because
-            # the rxn SMILES exceeded the RXNMapper tokenizer cap, surface
-            # it explicitly so the caller knows the proposer is mcs/slap-only.
             for pb in getattr(r, "per_backend", []) or []:
                 err = (pb.get("error") if isinstance(pb, dict)
                        else getattr(pb, "error", None)) or ""
                 if "RxnTooLongForRxnmapper" in err or (
                         "token" in err.lower() and "512" in err):
                     diagnostics.append(
-                        f"RC3: RXNMapper skipped on {pb.get('mapper', '?')} "
-                        f"(rxn SMILES > 512-token cap); proposer fell back "
-                        "to mcs/slap — reconcile against oracle / curated is "
-                        "mandatory for this reaction class."
+                        "RXNMapper skipped: "
+                        "reaction SMILES exceeds 512 tokens. "
+                        "Check the remaining mappings against the reference or supply a curated mapping."
                     )
                     break
     else:
@@ -538,11 +452,6 @@ def select_reaction_moves(
         "no curated_mapped_rxn supplied; auto result not trustworthy — "
         "caller must supply a curated mapped reaction"
     )
-    # B-P3: oracle-free sanity gate on the untrusted mapping. Non-blocking
-    # by design (a heuristic flag, not a chemistry oracle); composes with
-    # build-rp's UNJUDGED_AUTO_MAP fail-loud so the caller has at least
-    # one structural verdict (atom conservation, fabricated-shift signature)
-    # before manually curating.
     sanity = sanity_check_mapping(auto_rxn)
     if not sanity["formula_conserved"]:
         diagnostics.append(
@@ -588,39 +497,19 @@ def derive_atom_moves(
     Returns ``(moves, warnings)``. A move is emitted for every atom that both
     breaks and forms a heavy-atom bond (set ``ignore_h=False`` to also project
     proton transfers). Forming bonds whose endpoints are both non-migrating
-    are reported in ``warnings`` and skipped (v1 scope).
+    are reported in ``warnings`` and skipped (single-atom projection).
     """
-    from rdkit import Chem
+    from ..aam.bond_changes import _atom_neighbors_by_map, _read_mapped_smiles
 
     if ">>" not in mapped_rxn_smiles:
         raise ValueError("expected a reaction SMILES with a `>>` separator")
     react_smi, prod_smi = mapped_rxn_smiles.split(">>", 1)
-    if ">" in react_smi:
-        react_smi = react_smi.split(">")[0]
-    rmol = Chem.MolFromSmiles(react_smi)
-    pmol = Chem.MolFromSmiles(prod_smi)
+    rmol = _read_mapped_smiles(react_smi.split(">")[0], ignore_h)
+    pmol = _read_mapped_smiles(prod_smi, ignore_h)
     if rmol is None or pmol is None:
         raise ValueError(f"failed to parse mapped SMILES: {mapped_rxn_smiles!r}")
-
-    def nbrs_syms(mol):
-        nb: dict[int, set[int]] = {}
-        sy: dict[int, str] = {}
-        for at in mol.GetAtoms():
-            mi = at.GetAtomMapNum()
-            if mi == 0 or (ignore_h and at.GetSymbol() == "H"):
-                continue
-            sy[mi] = at.GetSymbol()
-            s = set()
-            for n in at.GetNeighbors():
-                mj = n.GetAtomMapNum()
-                if mj == 0 or (ignore_h and n.GetSymbol() == "H"):
-                    continue
-                s.add(mj)
-            nb[mi] = s
-        return nb, sy
-
-    r_nb, r_sy = nbrs_syms(rmol)
-    p_nb, p_sy = nbrs_syms(pmol)
+    r_nb, _ = _atom_neighbors_by_map(rmol, ignore_h)
+    p_nb, p_sy = _atom_neighbors_by_map(pmol, ignore_h)
 
     def bondset(nb):
         b = set()
@@ -649,7 +538,7 @@ def derive_atom_moves(
         if len(new_partners) != 1:
             warnings.append(
                 f"atom map {m} forms {len(new_partners)} new bonds "
-                f"({new_partners}); v1 projects single-partner migrations only — skipped"
+                f"({new_partners}); projection requires one new partner per moved atom"
             )
             continue
         b = new_partners[0]
@@ -665,12 +554,12 @@ def derive_atom_moves(
                 old_partner_maps=tuple(sorted(broke.get(m, []))),
             )
         )
-    # Forming bonds with no migrating endpoint = unsupported pattern in v1.
+    # Each forming bond needs at least one moved endpoint.
     for i, j in sorted(forming):
         if i not in migrating and j not in migrating:
             warnings.append(
                 f"forming bond ({i},{j}) joins two non-migrating atoms; "
-                "v1 single-atom projection cannot place it — left at reference geometry"
+                "single-atom projection requires a migrating endpoint"
             )
     return moves, warnings
 
@@ -688,26 +577,81 @@ class _PdbAtom:
     resseq: str
     elem: str
     xyz: tuple[float, float, float]
+    icode: str = ""
+
+    @property
+    def residue_key(self) -> tuple[str, int, str]:
+        return self.chain.strip(), int(self.resseq), self.icode
 
 
 def _parse_pdb(path: Path) -> tuple[list[_PdbAtom], list[str]]:
-    atoms: list[_PdbAtom] = []
-    raw: list[str] = []
-    for i, line in enumerate(Path(path).read_text().splitlines()):
-        if line.startswith(("ATOM", "HETATM")):
-            try:
-                xyz = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
-            except ValueError:
-                raw.append(line)
-                continue
-            name = line[12:16].strip()
-            elem = (line[76:78].strip().upper() or name[:1].upper())
-            atoms.append(
-                _PdbAtom(i, name, line[17:20].strip(), line[21:22],
-                         line[22:26].strip(), elem, xyz)
-            )
-        raw.append(line)
+    from ..validation.qmmm_oracle import _guess_element
+    from ..validation.structure_io import decode_pdb_number, read_with_chain_names, require_single_model
+
+    text, renamed = read_with_chain_names(path)
+    require_single_model(text, Path(path).name)
+    original = {short: full for full, short in renamed.items()}
+    raw = text.splitlines()
+    atoms = []
+    for i, line in enumerate(raw):
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        try:
+            xyz = tuple(float(line[j:j + 8]) for j in (30, 38, 46))
+        except ValueError:
+            continue
+        name = line[12:16].strip()
+        atoms.append(_PdbAtom(
+            i, name, line[17:20].strip(), original.get(line[21:22], line[21:22]),
+            str(decode_pdb_number(line[22:26])), line[76:78].strip().upper() or _guess_element(name),
+            xyz, line[26:27].strip(),
+        ))
     return atoms, raw
+
+
+def _residue_rows(atoms, selector: str):
+    from ..validation.qmmm_oracle import parse_residue_id
+
+    if ":" in selector:
+        key = parse_residue_id(selector)
+        return [a for a in atoms if a.residue_key == key]
+    return [a for a in atoms if a.resname == selector]
+
+
+def pair_mapped_fragments(side_mapped_smiles: str, sdfs: list, *, require_all: bool = True) -> list:
+    """Assign each SDF one complete, chemically matching SMILES fragment."""
+    from rdkit import Chem
+
+    from ..aam.mapping import _molecular_matches
+
+    mol = Chem.MolFromSmiles(side_mapped_smiles)
+    if mol is None:
+        raise ValueError("write a valid mapped SMILES for this reaction side")
+    frags = list(Chem.GetMolFrags(mol, asMols=True))
+    if require_all and len(frags) != len(sdfs):
+        raise ValueError("supply one SDF for each molecule in the mapped SMILES")
+
+    heavy_sdfs = [Chem.RemoveHs(m) for m in sdfs]
+    heavy_frags = [Chem.RemoveHs(m) for m in frags]
+    choices = [[j for j, frag in enumerate(heavy_frags)
+                if _molecular_matches(frag, sdf, max_matches=1)] for sdf in heavy_sdfs]
+    owners = {}
+
+    def assign(i, seen):
+        for j in choices[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if j not in owners or assign(owners[j], seen):
+                owners[j] = i
+                return True
+        return False
+
+    for i in reversed(range(len(sdfs))):
+        if not assign(i, set()):
+            raise ValueError("SDF molecules do not match the mapped SMILES elements, bonds, charges or stereochemistry")
+    by_sdf = {i: frags[j] for j, i in owners.items()}
+    return [by_sdf[i] for i in range(len(sdfs))]
 
 
 def resolve_map_to_pdb(
@@ -717,84 +661,35 @@ def resolve_map_to_pdb(
     *,
     symmetry_strategy: str = "auto",
 ) -> dict[int, _PdbAtom]:
-    """Resolve every AAM map id (one reaction side) to a reference PDB atom.
-
-    ``residue_sdf`` maps a PDB residue name (e.g. ``"GPP"``, ``"SAM"``) to the
-    RDKit Mol read from that fragment's SDF. The chain is:
-    ``AAM map id  ->  SMILES atom idx  ->  SDF row``  (``bridge_smiles_to_sdf``)
-    then ``SDF row -> PDB atom`` via a single-bond graph match of the residue's
-    heavy atoms (gnina / meeko reorder atoms, so positional assumptions break).
-
-    A cofactor-inclusive reaction side is multi-fragment (``SAM.GPP``); each
-    SDF must be bridged to its *own* fragment, never to the whole side mol
-    (a 46-atom combined query can never substruct-match a 19-atom SDF — the
-    failure mode the earlier substrate-only test masked).
-    """
-    from collections import Counter
-
-    from rdkit import Chem
-
+    """Resolve mapped SMILES atoms to PDB atoms through their SDF graphs."""
     from ..aam.mapping import atom_map_to_idx, bridge_smiles_to_sdf
 
     pdb_atoms, _ = _parse_pdb(ref_pdb)
-    side_mol = Chem.MolFromSmiles(side_mapped_smiles)
-    if side_mol is None:
-        raise ValueError(f"unparseable mapped SMILES side: {side_mapped_smiles!r}")
-    frags = list(Chem.GetMolFrags(side_mol, asMols=True, sanitizeFrags=False))
-
-    def heavy_formula(mol) -> Counter:
-        return Counter(a.GetSymbol() for a in mol.GetAtoms()
-                       if a.GetSymbol() != "H")
-
-    out: dict[int, _PdbAtom] = {}
-    used_frag_ids: set[int] = set()
-    for resname, sdf_mol in residue_sdf.items():
-        heavy = [a for a in pdb_atoms if a.resname == resname and a.elem != "H"]
+    frags = pair_mapped_fragments(side_mapped_smiles, list(residue_sdf.values()), require_all=False)
+    out = {}
+    for (selector, sdf_mol), frag in zip(residue_sdf.items(), frags):
+        heavy = [a for a in _residue_rows(pdb_atoms, selector) if a.elem not in {"H", "D", "T"}]
+        if len({a.residue_key for a in heavy}) > 1:
+            raise ValueError(f"residue {selector} occurs more than once; use CHAIN:RESSEQ with the insertion code")
         if not heavy:
             continue
-        sdf_formula = heavy_formula(Chem.RemoveHs(sdf_mol))
-        # Pick the side fragment whose heavy-atom element multiset matches this
-        # SDF (unambiguous for distinct cofactor vs substrate; never bridge the
-        # whole multi-fragment side).
-        match_frag = None
-        for idx, fr in enumerate(frags):
-            if idx in used_frag_ids:
-                continue
-            if heavy_formula(fr) == sdf_formula:
-                match_frag = (idx, fr)
-                break
-        if match_frag is None:
-            log.warning("resolve_map_to_pdb: no side fragment matches %s SDF "
-                        "(heavy formula %s)", resname, dict(sdf_formula))
-            continue
-        frag_idx, frag = match_frag
-        used_frag_ids.add(frag_idx)
-        map_to_smi = atom_map_to_idx(frag)
-        try:
-            smi_to_sdf = bridge_smiles_to_sdf(
-                frag, sdf_mol, symmetry_strategy=symmetry_strategy
-            )
-        except ValueError as exc:
-            log.warning("resolve_map_to_pdb: %s fragment->SDF bridge failed: %s",
-                        resname, exc)
-            continue
+        smi_to_sdf = bridge_smiles_to_sdf(frag, sdf_mol, symmetry_strategy=symmetry_strategy)
         sdf_to_pdb = _sdf_to_pdb_rows(sdf_mol, heavy)
         if sdf_to_pdb is None:
-            log.warning("resolve_map_to_pdb: %s SDF->PDB graph match failed", resname)
+            log.warning("resolve_map_to_pdb: %s SDF does not match the PDB atoms", selector)
             continue
-        for mp, si in map_to_smi.items():
-            sdf_row = smi_to_sdf.get(si)
-            if sdf_row is None:
-                continue
-            pa = sdf_to_pdb.get(sdf_row)
+        for map_id, idx in atom_map_to_idx(frag).items():
+            pa = sdf_to_pdb.get(smi_to_sdf.get(idx))
             if pa is not None:
-                out[mp] = pa
+                out[map_id] = pa
     return out
 
 
 def _sdf_to_pdb_rows(sdf_mol, pdb_heavy: list[_PdbAtom]):
     """Map SDF heavy-row index -> _PdbAtom via element-only graph match."""
     from rdkit import Chem
+
+    from ..aam.mapping import _heavy_view_with_orig_idx
 
     block = "\n".join(
         f"HETATM{i + 1:>5} {a.name:<4} LIG X   1    "
@@ -807,7 +702,10 @@ def _sdf_to_pdb_rows(sdf_mol, pdb_heavy: list[_PdbAtom]):
     )
     if dock_mol is None:
         return None
-    sdf_heavy = Chem.RemoveHs(sdf_mol)
+    tagged = _heavy_view_with_orig_idx(sdf_mol)
+    removal = Chem.RemoveHsParameters()
+    removal.removeIsotopes = True
+    sdf_heavy = Chem.RemoveHs(tagged, removal)
     sc = Chem.RWMol(sdf_heavy)
     for b in sc.GetBonds():
         b.SetBondType(Chem.BondType.SINGLE)
@@ -817,15 +715,18 @@ def _sdf_to_pdb_rows(sdf_mol, pdb_heavy: list[_PdbAtom]):
     sdf_q, dock_h = sc.GetMol(), dc.GetMol()
     # Try sdf-as-query first; fall back to dock-as-query (proximity-bonding ring
     # perception under sanitize=False can make one direction's subgraph search
-    # fail while the reverse succeeds — phase16 dock_unl_to_sdf_mapping pattern).
+    # fail while the reverse succeeds).
+    rows = [a.GetIntProp("orig_idx") for a in sdf_heavy.GetAtoms()]
+    if len(rows) != len(pdb_heavy):
+        return None
     matches = dock_h.GetSubstructMatches(sdf_q, uniquify=False)
     if matches:
         m = matches[0]  # m[sdf_row] = pdb_heavy index
-        return {sdf_row: pdb_heavy[m[sdf_row]] for sdf_row in range(len(m))}
+        return {rows[i]: pdb_heavy[j] for i, j in enumerate(m)}
     rev = sdf_q.GetSubstructMatches(dock_h, uniquify=False)
     if rev:
         m = rev[0]  # m[pdb_heavy index] = sdf_row
-        return {m[pdb_idx]: pdb_heavy[pdb_idx] for pdb_idx in range(len(m))}
+        return {rows[i]: pdb_heavy[j] for j, i in enumerate(m)}
     return None
 
 
@@ -843,92 +744,28 @@ def project_curated(
     rename_atoms: list[tuple[str, str, str, str]] | None = None,
     strict: bool = False,
 ) -> dict:
-    """Curated-mechanism R -> P projector for multi-bond reactions the
-    auto-mapper / D-P3 single-group invariant cannot deterministically
-    handle (KASIII Claisen + decarb, multi-step carbazole cyclisation,
-    etc).
+    """Translate residues, drop or rename atoms and update PDB connection records."""
+    from dataclasses import replace
 
-    The caller specifies the elementary heavy-atom changes per the
-    literature mechanism; this function rewrites the PDB accordingly:
+    atoms, raw = _parse_pdb(ref_pdb)
 
-      break_bonds  : list of (resname1, atom1, resname2, atom2). No
-                     coordinate change -- only documents what bonds the
-                     downstream pre-opt / QM / MM step should NOT have
-                     (CONECT records are not emitted by this projector
-                     either way, so the bond list is informational).
-      form_bonds   : list of (resname1, atom1, resname2, atom2, length).
-                     Rigid-translate the entire residue ``resname1`` so
-                     that atom1 lands ``length`` A from atom2 along the
-                     current (atom1 - atom2) unit vector. Internal
-                     geometry of resname1 is preserved (minimum-
-                     perturbation Friedel-Crafts / Claisen / aldol-like
-                     coupling). Apply form_bonds in order; later moves
-                     ride the earlier translations.
-      drop_atoms   : list of (resname, atom). HETATM / ATOM lines for
-                     those atoms are REMOVED from the output -- they are
-                     small-molecule byproducts (CO2, thiol, water, PPi)
-                     that leave the complex on completion of the
-                     reaction. Their absence in P is more honest than a
-                     "stranded" fragment at non-bonded geometry.
-      rename_atoms : list of (old_resname, atom, new_resname, new_atom).
-                     Rewrites the resname / atom-name fields for the
-                     listed atoms so the product complex carries the
-                     final ligand identities (e.g. donor minus leaving
-                     group -> new product residue PRD).
+    def resolve(res: str, name: str, option: str, rows=atoms) -> int | None:
+        matches = [a for a in _residue_rows(rows, res) if a.name == name]
+        if len(matches) > 1 or (matches and raw[matches[0].line_idx][16:17].strip()):
+            raise ValueError(f"{option}: ambiguous atom selection {res}/{name}; use a unique CHAIN:RESSEQ/ATOM")
+        return matches[0].line_idx if matches else None
 
-    Returns a report dict::
+    by_res = {}
+    residue_ids = {}
+    for atom in atoms:
+        residue_ids[atom.line_idx] = atom.residue_key
+        by_res.setdefault(atom.residue_key, []).append(atom.line_idx)
 
-      {"n_form": <int>, "n_break": <int>, "n_drop": <int>,
-       "n_rename": <int>, "translation_per_form": [(t.x, t.y, t.z), ...]}
+    def xyz(line):
+        return np.array([float(line[i:i + 8]) for i in (30, 38, 46)])
 
-    No CONECT, no Hs added, no implicit bond perception. The caller is
-    responsible for asserting chemical validity of the spec (this is the
-    "curated" path -- it intentionally bypasses the automatic
-    chemistry-check that ``reconcile_moves_with_oracle`` provides).
-
-    Designed to be the in-skill canonical answer when D-P3 refuses
-    (multi-step / multi-fragment-byproduct reactions): the agent writes
-    a spec JSON; the script applies it deterministically.
-    """
-    raw = Path(ref_pdb).read_text().splitlines()
-
-    # Index atoms by (resname, atom_name) -> list of line-indices.
-    # Legacy two-field selectors are accepted only when unique. Residue
-    # translations use the complete PDB residue identity, never resname alone.
-    by_key: dict[tuple[str, str], int] = {}
-    ambiguous: set[tuple[str, str]] = set()
-    for i, ln in enumerate(raw):
-        if not ln.startswith(("ATOM", "HETATM")):
-            continue
-        res = ln[17:20].strip()
-        name = ln[12:16].strip()
-        key = (res, name)
-        if key in by_key or ln[16:17] not in ("", " "):
-            ambiguous.add(key)
-        by_key[key] = i
-
-    def resolve(res: str, name: str) -> int | None:
-        if (res, name) in ambiguous:
-            raise ValueError(f"ambiguous atom selection: {res}/{name}")
-        return by_key.get((res, name))
-
-    # Index ALL line-indices per residue for rigid-translate (form_bond).
-    by_res: dict[tuple[str, str, str], list[int]] = {}
-    residue_ids: dict[int, tuple[str, str, str]] = {}
-    for i, ln in enumerate(raw):
-        if not ln.startswith(("ATOM", "HETATM")):
-            continue
-        residue_ids[i] = (ln[21:22], ln[22:27], ln[17:20])
-        by_res.setdefault(residue_ids[i], []).append(i)
-
-    def _xyz(idx: int) -> np.ndarray:
-        ln = raw[idx]
-        return np.array(
-            [float(ln[30:38]), float(ln[38:46]), float(ln[46:54])]
-        )
-
-    def _set_xyz(ln: str, x: float, y: float, z: float) -> str:
-        return ln[:30] + f"{x:8.3f}{y:8.3f}{z:8.3f}" + ln[54:]
+    def set_xyz(line, coords):
+        return line[:30] + "".join(f"{v:8.3f}" for v in coords) + line[54:]
 
     report: dict = {
         "n_form": 0, "n_break": len(break_bonds or []),
@@ -939,18 +776,22 @@ def project_curated(
     }
     new_raw = list(raw)
     targets: list[tuple[int, int, float]] = []
+    broken = set()
     for r1, a1, r2, a2 in break_bonds or []:
-        if resolve(r1, a1) is None or resolve(r2, a2) is None:
-            report["warnings"].append(f"break_bond: atom not found ({r1}/{a1} or {r2}/{a2})")
+        i1, i2 = resolve(r1, a1, "break_bonds"), resolve(r2, a2, "break_bonds")
+        if i1 is None or i2 is None:
+            report["warnings"].append(f"break_bonds: use existing CHAIN:RESSEQ/ATOM ({r1}/{a1}, {r2}/{a2})")
+        else:
+            broken.add(frozenset((i1, i2)))
 
     # 1. Apply form_bonds (rigid translation of resname1 residues so
     #    atom1 lands at distance `length` from atom2). Sequential.
     for r1, a1, r2, a2, length in form_bonds or []:
-        i1 = resolve(r1, a1)
-        i2 = resolve(r2, a2)
+        i1 = resolve(r1, a1, "form_bonds")
+        i2 = resolve(r2, a2, "form_bonds")
         if i1 is None or i2 is None:
             report["warnings"].append(
-                f"form_bond: atom not found "
+                f"form_bonds: use existing CHAIN:RESSEQ/ATOM "
                 f"({r1}/{a1} or {r2}/{a2}); skipping"
             )
             continue
@@ -961,8 +802,7 @@ def project_curated(
         # Update coords from new_raw (so a previous translation is
         # reflected before computing the next).
         ln1, ln2 = new_raw[i1], new_raw[i2]
-        x1 = np.array([float(ln1[30:38]), float(ln1[38:46]), float(ln1[46:54])])
-        x2 = np.array([float(ln2[30:38]), float(ln2[38:46]), float(ln2[46:54])])
+        x1, x2 = xyz(ln1), xyz(ln2)
         direction = x1 - x2
         norm = float(np.linalg.norm(direction))
         if norm < 1e-6:
@@ -974,13 +814,7 @@ def project_curated(
         translation = target_x1 - x1
         # Apply translation only to the selected residue instance.
         for j in by_res[residue_ids[i1]]:
-            xj = np.array([
-                float(new_raw[j][30:38]),
-                float(new_raw[j][38:46]),
-                float(new_raw[j][46:54]),
-            ])
-            nx, ny, nz = xj + translation
-            new_raw[j] = _set_xyz(new_raw[j], float(nx), float(ny), float(nz))
+            new_raw[j] = set_xyz(new_raw[j], xyz(new_raw[j]) + translation)
         report["translation_per_form"].append(
             tuple(float(c) for c in translation)
         )
@@ -989,54 +823,91 @@ def project_curated(
 
     # 2. Rename atoms (resname / atom_name rewriting on existing lines).
     for old_res, old_name, new_res, new_name in rename_atoms or []:
-        i = resolve(old_res, old_name)
+        i = resolve(old_res, old_name, "rename_atoms")
         if i is None:
             report["warnings"].append(
-                f"rename: atom not found ({old_res}/{old_name}); skipping"
+                f"rename_atoms: use an existing CHAIN:RESSEQ/ATOM ({old_res}/{old_name})"
             )
             continue
         ln = new_raw[i]
         # Atom name column is [12:16], resname is [17:20].
-        nm = f"{new_name:<4s}"[:4]
-        rn = f"{new_res:>3s}"[:3]
+        if not (0 < len(new_name) <= 4 and 0 < len(new_res) <= 3):
+            raise ValueError("rename_atoms: use at most four characters for the atom and three for the residue name")
+        nm = _fmt_atom_name(new_name, ln[76:78].strip())
+        rn = f"{new_res:>3s}"
         new_raw[i] = ln[:12] + nm + ln[16:17] + rn + ln[20:]
         report["n_rename"] += 1
 
-    # 3. Drop byproduct atoms (remove lines entirely).
+    renamed = [replace(a, resname=new_raw[a.line_idx][17:20].strip(),
+                       name=new_raw[a.line_idx][12:16].strip()) for a in atoms]
     drop_line_idx: set[int] = set()
     for res, name in drop_atoms or []:
-        # Re-resolve after rename: by_key may be stale, so re-scan.
-        matches = [i for i, ln in enumerate(new_raw)
-                   if ln.startswith(("ATOM", "HETATM"))
-                   and ln[17:20].strip() == res and ln[12:16].strip() == name]
-        if len(matches) > 1 or (res, name) in ambiguous:
-            raise ValueError(f"ambiguous atom selection: {res}/{name}")
-        if matches and matches[0] not in drop_line_idx:
-            drop_line_idx.add(matches[0])
-            report["n_drop"] += 1
+        i = resolve(res, name, "drop_atoms", renamed)
+        if i is not None:
+            drop_line_idx.add(i)
         else:
-            report["warnings"].append(
-                f"drop: atom not found ({res}/{name}); skipping"
-            )
-    if strict and report["warnings"]:
-        raise ValueError("incomplete curated projection: " + "; ".join(report["warnings"]))
+            report["warnings"].append(f"drop_atoms: use an existing CHAIN:RESSEQ/ATOM ({res}/{name})")
+    report["n_drop"] = len(drop_line_idx)
     for i1, i2, length in targets:
         if i1 in drop_line_idx or i2 in drop_line_idx:
-            raise ValueError("form_bond distance endpoint is also dropped")
-        xyz = lambda i: np.array([float(new_raw[i][s:s+8]) for s in (30, 38, 46)])
-        distance = float(np.linalg.norm(xyz(i1) - xyz(i2)))
-        # PDB rounds each coordinate to 0.001 A: the difference of two
-        # rounded coordinates has at most sqrt(3)*0.001 A norm error.
+            raise ValueError("form_bonds: keep both distance endpoints in the output")
+        distance = float(np.linalg.norm(xyz(new_raw[i1]) - xyz(new_raw[i2])))
         if not np.isclose(distance, length, rtol=0, atol=np.sqrt(3) * 0.001):
             raise ValueError(f"final form_bond distance {distance} differs from requested {length}")
-    new_raw = [ln for i, ln in enumerate(new_raw)
-               if i not in drop_line_idx and not ln.startswith("CONECT")]
+    if strict and report["warnings"]:
+        raise ValueError("incomplete curated projection: " + "; ".join(report["warnings"]))
+    new_raw = _update_connections(raw, new_raw, drop_line_idx, broken)
     report["status"] = "partial_diagnostic" if report["warnings"] else "diagnostic_geometry"
 
     # 4. Emit.
     Path(out_pdb).write_text("\n".join(new_raw) + "\n")
     report["out_pdb"] = str(out_pdb)
     return report
+
+
+def _update_connections(raw, updated, dropped, broken):
+    """Keep surviving connections and rewrite atom identities after a rename."""
+    def key(field):
+        return field[:4].strip(), field[4:5], field[5:8].strip(), field.ljust(15)[9:15]
+
+    atoms = {key(line[12:27]): i for i, line in enumerate(raw)
+             if line.startswith(("ATOM", "HETATM"))}
+    serials = {raw[i][6:11]: i for i in atoms.values()}
+
+    def keep(a, b):
+        return a not in dropped and b not in dropped and frozenset((a, b)) not in broken
+
+    result = []
+    for i, line in enumerate(updated):
+        if i in dropped:
+            continue
+        if line.startswith("CONECT"):
+            source = serials.get(line[6:11])
+            neighbors = [line[j:j + 5] for j in range(11, len(line), 5)
+                         if line[j:j + 5].strip() and keep(source, serials.get(line[j:j + 5]))]
+            if neighbors:
+                result.append(line[:11] + "".join(neighbors))
+            continue
+        if line.startswith("LINK"):
+            a, b = line[12:27], line[42:57]
+        elif line.startswith("SSBOND"):
+            a = " SG  " + line[11:14] + " " + line[15:16] + line[17:22]
+            b = " SG  " + line[25:28] + " " + line[29:30] + line[31:36]
+        else:
+            result.append(line)
+            continue
+        j, k = atoms.get(key(a)), atoms.get(key(b))
+        if not keep(j, k):
+            continue
+        new_a = updated[j][12:27] if j is not None else a
+        new_b = updated[k][12:27] if k is not None else b
+        if key(new_a) == key(a) and key(new_b) == key(b):
+            result.append(line)
+        elif line.startswith("SSBOND") and key(new_a)[0] == key(new_b)[0] == "SG":
+            result.append(line[:11] + new_a[5:8] + line[14:25] + new_b[5:8] + line[28:])
+        else:
+            result.append("LINK        " + new_a + " " * 15 + new_b + "  " + line[59:])
+    return result
 
 
 def project_state(
@@ -1055,12 +926,9 @@ def project_state(
     retains partial diagnostic projections; strict callers require all move
     endpoints and named neighbours to resolve before writing any output.
     """
-    _, raw = _parse_pdb(ref_pdb)
-    xyz_by_line: dict[int, tuple[float, float, float]] = {}
-    by_line = {}  # line_idx -> xyz, from a fresh parse for centre/neighbour coords
-    pa_list, _ = _parse_pdb(ref_pdb)
-    for pa in pa_list:
-        by_line[pa.line_idx] = pa.xyz
+    atoms, raw = _parse_pdb(ref_pdb)
+    xyz_by_line: dict[int, np.ndarray] = {}
+    by_line = {a.line_idx: np.array(a.xyz) for a in atoms}
 
     required = {n for mv in moves for n in
                 (mv.moved_map, mv.center_map, *mv.occupied_maps, *mv.old_partner_maps)}
@@ -1072,6 +940,8 @@ def project_state(
     report = {"moves": [], "skipped": [], "unresolved_maps": unresolved,
               "chemical_validation": "unassessed",
               "status": "partial_diagnostic" if unresolved else "diagnostic_geometry"}
+    moves_by_atom = {move.moved_map: move for move in moves}
+    valid = {}
     for mv in moves:
         moved = map_to_pdb.get(mv.moved_map)
         center = map_to_pdb.get(mv.center_map)
@@ -1081,33 +951,25 @@ def project_state(
                  "reason": "map id not resolved to a PDB atom"}
             )
             continue
-        occ = [map_to_pdb[o].xyz for o in mv.occupied_maps if o in map_to_pdb]
-        # A-P2: breaking-partner R-positions (those the moved atom
-        # dissociates from) feed the anti-overshoot guard inside place_atom.
-        # `old_partner_maps` is the AAM-map ids of atoms the moved atom
-        # broke a bond with; resolve through map_to_pdb (silently skip
-        # unresolved ones — guard activation is best-effort, never blocks
-        # placement).
-        broken_xyz = [
-            np.array(map_to_pdb[o].xyz)
-            for o in getattr(mv, "old_partner_maps", ())
-            if o in map_to_pdb
-        ]
-        new_xyz = place_atom(
-            np.array(center.xyz), [np.array(o) for o in occ], mv.bond_length,
-            approach_xyz=np.array(by_line[moved.line_idx]),
-            breaking_partner_xyzs=broken_xyz or None,
-        )
-        old = np.array(by_line[moved.line_idx])
-        xyz_by_line[moved.line_idx] = tuple(float(c) for c in new_xyz)
-        report["moves"].append({
-            "moved_map": mv.moved_map, "center_map": mv.center_map,
-            "atom": f"{moved.resname}/{moved.name}",
-            "center": f"{center.resname}/{center.name}",
-            "n_occupied": len(occ),
-            "bond_length": round(mv.bond_length, 3),
-            "displacement_a": round(float(np.linalg.norm(new_xyz - old)), 3),
-        })
+        valid[mv.moved_map, mv.center_map] = mv
+        reverse = moves_by_atom.get(mv.center_map)
+        if reverse is not None and reverse.center_map == mv.moved_map:
+            if moved.line_idx in xyz_by_line:
+                continue
+            # Place the pair together around its original midpoint.
+            delta = by_line[moved.line_idx] - by_line[center.line_idx]
+            norm = np.linalg.norm(delta)
+            axis = delta / norm if norm else np.array([1.0, 0.0, 0.0])
+            midpoint = (by_line[moved.line_idx] + by_line[center.line_idx]) / 2
+            xyz_by_line[moved.line_idx] = midpoint + axis * mv.bond_length / 2
+            xyz_by_line[center.line_idx] = midpoint - axis * mv.bond_length / 2
+        else:
+            occ = [by_line[map_to_pdb[o].line_idx] for o in mv.occupied_maps if o in map_to_pdb]
+            broken = [by_line[map_to_pdb[o].line_idx] for o in mv.old_partner_maps if o in map_to_pdb]
+            xyz_by_line[moved.line_idx] = place_atom(
+                xyz_by_line.get(center.line_idx, by_line[center.line_idx]), occ, mv.bond_length,
+                approach_xyz=by_line[moved.line_idx], breaking_partner_xyzs=broken or None,
+            )
 
     out_lines = []
     for i, line in enumerate(raw):
@@ -1118,8 +980,33 @@ def project_state(
             )
         else:
             out_lines.append(line if not line.startswith("CONECT") else None)
-    out_lines = [ln for ln in out_lines if ln is not None]
-    Path(out_pdb).write_text("\n".join(out_lines) + "\n")
+    warnings = []
+    for (m, c), move in valid.items():
+        moved, center = map_to_pdb[m], map_to_pdb[c]
+        # Read the emitted coordinate fields to include PDB rounding.
+        def point(atom):
+            line = out_lines[atom.line_idx]
+            return np.array([float(line[i:i + 8]) for i in (30, 38, 46)])
+
+        final_xyz = point(moved)
+        distance = float(np.linalg.norm(final_xyz - point(center)))
+        if not np.isfinite(distance) or abs(distance - move.bond_length) > 0.1:
+            warnings.append(f"forming bond {m}-{c}: expected {move.bond_length:.3f} A, got {distance:.3f} A")
+        report["moves"].append({
+            "moved_map": m, "center_map": c,
+            "atom": f"{moved.resname}/{moved.name}", "center": f"{center.resname}/{center.name}",
+            "n_occupied": sum(o in map_to_pdb for o in move.occupied_maps),
+            "bond_length": round(move.bond_length, 3), "final_distance_a": round(distance, 3),
+            "displacement_a": round(float(np.linalg.norm(final_xyz - by_line[moved.line_idx])), 3),
+        })
+    if warnings:
+        if strict:
+            raise ValueError("; ".join(warnings))
+        report.update(status="partial_diagnostic", warnings=warnings)
+        for warning in warnings:
+            log.warning("%s", warning)
+
+    Path(out_pdb).write_text("\n".join(line for line in out_lines if line is not None) + "\n")
     report["out_pdb"] = str(out_pdb)
     report["n_moved"] = len(report["moves"])
     return report
@@ -1143,17 +1030,11 @@ def reconcile_moves_with_oracle(
     oracle_a_pdb: Path,
     oracle_b_pdb: Path,
 ) -> OracleReconciliation:
-    """Keep only moves whose forming bond is a real reaction event.
+    """Keep only the moves whose new bond also forms between the two reference structures.
 
-    An atom-mapper (even a unanimous 3-backend ensemble) minimises graph
-    edits, not chemistry: on a poly-methyl substrate it "explains" an added
-    cofactor methyl by reshuffling existing methyls, fabricating a 1,2-shift
-    that the QM/MM oracle does not contain. We treat the oracle's heavy-atom
-    forming set (resname, canonical-name keyed, same convention as the Level1
-    metric) as ground truth and drop every derived move whose forming bond is
-    not in it. A true forming bond that *no* kept move reproduces is reported
-    in ``uncovered_oracle_bonds`` (loudly — the projection would miss a real
-    reaction step, never silently pass).
+    A mapper minimizes the number of changed bonds and can shift similar groups inside
+    a molecule instead of moving the right one. Reference bonds that no move
+    reproduces are listed in ``uncovered_oracle_bonds``.
     """
     from ..validation.qmmm_oracle import (
         infer_reaction_center,
@@ -1195,8 +1076,7 @@ def reconcile_moves_with_oracle(
             dropped.append({
                 "moved_map": mv.moved_map, "center_map": mv.center_map,
                 "forming": sorted(tuple(x) for x in pair),
-                "reason": "forming bond absent from QM/MM oracle reaction "
-                          "centre — spurious atom-mapper artefact",
+                "reason": "this bond does not form between the reference structures",
             })
 
     uncovered = [
@@ -1215,11 +1095,7 @@ def reconcile_moves_with_oracle(
 
 
 # ---------------------------------------------------------------------------
-# Canonicalise a docked ligand: generic UNL/element names -> proper resname
-# + atom names. Generalises phase16 build_rp_pair RCSB rename (no per-ligand
-# hard-coded dict): the name authority is a reference PDB (CCD template or
-# QM/MM oracle) whose atom names transfer through an SDF graph bridge; the
-# deterministic element-index scheme is the no-reference fallback.
+# Names of a docked ligand: from a reference PDB, or element and number
 # ---------------------------------------------------------------------------
 
 def _fmt_atom_name(name: str, elem: str) -> str:
@@ -1312,19 +1188,14 @@ def canonicalize_ligand_names(
 
 
 # ---------------------------------------------------------------------------
-# Robust per-residue ligand extraction from a QM/MM oracle PDB.
-# sanitize=True / removeHs=True collapse on TS-distorted QM/MM geometry
-# (degenerate 1-atom mol); the working recipe is sanitize=False +
-# proximityBonding, then rdDetermineBonds for orders, then strip H. This is
-# the generalization unlock: non-bezA systems have no curated SDF, only the
-# oracle stationary-point PDBs.
-# ---------------------------------------------------------------------------
-# Implementation: OpenBabel 3D->SMILES per residue (fast, robust on metals /
-# charged cofactors / TS-distorted geometry). rdkit DetermineBondOrders with a
-# charge sweep HANGS on large charged cofactors (SAM/PLP) — TRIED_REJECTED.
-# ---------------------------------------------------------------------------
+# Open Babel assigns bonds for multi-atom residues from their coordinates.
 
-_METALS = frozenset({"MG", "ZN", "FE", "MN", "CA", "NA", "K", "CU", "NI", "CO"})
+_ION_CHARGES = {
+    **dict.fromkeys(("LI", "NA", "K", "RB", "CS", "AG"), 1),
+    **dict.fromkeys(("BE", "MG", "CA", "SR", "BA", "MN", "FE", "CO", "NI", "CU", "ZN", "CD", "HG"), 2),
+    **dict.fromkeys(("AL", "GA"), 3),
+    **dict.fromkeys(("F", "CL", "BR", "I"), -1),
+}
 
 
 def extract_ligand_from_pdb(
@@ -1334,31 +1205,49 @@ def extract_ligand_from_pdb(
     want_smiles: bool = True,
     obabel_timeout_s: int = 25,
 ) -> tuple[str | None, int, str]:
-    """Return ``(smiles_or_None, n_heavy, status)`` for one residue of a
-    QM/MM oracle PDB.
-
-    OpenBabel converts the residue's 3D block to SMILES (fast, handles
-    charged / metal / TS-distorted ligands where rdkit DetermineBondOrders
-    hangs). Single-atom metals short-circuit to their element. ``status`` is
-    one of ``ok`` / ``metal`` / ``empty`` / ``timeout`` / ``no_obabel``.
-    """
+    """Extract SMILES and a heavy-atom count from one residue."""
+    import re
     import shutil
     import subprocess
     import tempfile
 
-    lines = [
-        ln for ln in Path(pdb_path).read_text().splitlines()
-        if ln.startswith(("ATOM", "HETATM")) and ln[17:20].strip() == resname
-    ]
-    if not lines:
+    import gemmi
+
+    from ..validation.qmmm_oracle import WATER_RESNAMES
+
+    atoms, raw = _parse_pdb(pdb_path)
+    rows = _residue_rows(atoms, resname)
+    if not rows:
         return None, 0, "empty"
-    n_heavy = sum(
-        1 for ln in lines
-        if (ln[76:78].strip() or ln[12:16].strip()[:1]).strip().upper() != "H"
-    )
-    if len(lines) == 1 or resname.upper().rstrip("0123456789+-") in _METALS:
-        el = (lines[0][76:78].strip() or lines[0][12:16].strip()[:2]).strip()
-        return f"[{el.capitalize()}]", n_heavy, "metal"
+    if len({a.residue_key for a in rows}) > 1:
+        raise ValueError(f"residue {resname} occurs more than once; use CHAIN:RESSEQ")
+    lines = [raw[a.line_idx] for a in rows]
+    n_heavy = sum(a.elem not in {"H", "D", "T"} for a in rows)
+    if len(rows) == 1:
+        atom = rows[0]
+        if atom.elem == "O" and atom.resname in WATER_RESNAMES:
+            return ("O" if want_smiles else None), n_heavy, "ok"
+        el = atom.elem
+        res = atom.resname.upper()
+        ion_name = res.rstrip("0123456789+-")
+        if not lines[0][76:78].strip() and ion_name in _ION_CHARGES:
+            el = ion_name
+        field = lines[0][78:80].strip()
+        if field:
+            if not re.fullmatch(r"[0-9][+-]", field):
+                raise ValueError("write the formal charge in PDB columns 79–80, such as 2+")
+            charge = int(field[0]) * (1 if field[1] == "+" else -1)
+        elif res.startswith(el) and re.fullmatch(r"[0-9][+-]", res[len(el):]):
+            charge = int(res[len(el)]) * (1 if res[-1] == "+" else -1)
+        elif ion_name == el:
+            charge = _ION_CHARGES.get(el, 0)
+        else:
+            charge = 0
+        suffix = f"{charge:+d}" if charge else ""
+        isotope = {"D": "2", "T": "3"}.get(el, "")
+        symbol = "H" if isotope else el.capitalize()
+        status = "metal" if gemmi.Element(el).is_metal else "ok"
+        return (f"[{isotope}{symbol}{suffix}]" if want_smiles else None), n_heavy, status
 
     obabel = shutil.which("obabel")
     if obabel is None:
@@ -1434,7 +1323,7 @@ def _obabel_smiles_to_rdkit_valid(smi: str) -> str | None:
     # to return `""` which the caller stamped status="ok" — a silent-
     # success-on-empty path that fed an empty SMILES to RXNMapper. A
     # legitimate 1-heavy-atom ligand is already short-circuited upstream
-    # in extract_ligand_from_pdb (metals via _METALS / len(lines)==1), so
+    # in extract_ligand_from_pdb, so
     # returning None here is correct: it is not a reaction participant.
     keep = [
         f for f in frags
@@ -1451,12 +1340,7 @@ def _obabel_smiles_to_rdkit_valid(smi: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Oracle-direct move derivation. For QM/MM oracle systems atom identity is
-# preserved across R/P, so infer_reaction_center IS the ground-truth move
-# set — the auto-map / RXNMapper proposer is redundant and RC3-limited
-# there. This path builds AtomMoves straight from the oracle geometry,
-# generalising the canonical projection to every oracle system / reaction
-# type with no SMILES extraction or token limit.
+# Moves from two reference structures, whose atoms correspond one to one
 # ---------------------------------------------------------------------------
 
 def moves_from_oracle(
@@ -1518,13 +1402,7 @@ def moves_from_oracle(
         )
         em = A.atoms[m].element.strip() or "C"
         eb = A.atoms[b].element.strip() or "C"
-        # A-P3: prefer the oracle-measured product forming-bond distance
-        # over the covalent-radius ideal. For carbonyl-forming / acyl-
-        # hydrolysis chemistry the ideal (single-bond) systematically
-        # overshoots the true partial-double-bond length (VIM1 nascent
-        # C-O: 1.43 ideal vs 1.34 oracle). Clamp to [0.9, 2.2] A to
-        # reject TS-distorted artefacts -> fall back to ideal. The
-        # heuristic auto-map path (derive_atom_moves) is unchanged.
+        # the bond length of the reference, unless it is that of a transition state
         d_oracle = float(_np.linalg.norm(bcoords[b] - bcoords[m]))
         if 0.9 <= d_oracle <= 2.2:
             blen = d_oracle
@@ -1550,36 +1428,10 @@ def moves_from_oracle(
 
 
 # ---------------------------------------------------------------------------
-# Post-dock metal-ion placement. AF3/Boltz receptors are metal-free; the
-# catalytic metal (Mg/Zn/Ca, mono- or multi-nuclear) must be placed back
-# before downstream QM/MM. Position is anchored on the DOCKED complex's own
-# chemistry (substrate phosphate/carboxyl O + active-site donor side chains)
-# — NOT a cross-structure CA-transfer (sequential-CA superposition between an
-# AF3 model and a QM/MM/crystal source is unreliable: bezA mis-placed Mg by
-# 20 A that way). The supplied source (template / holo / homologue /
-# analogue / literature) provides only the *coordination identity* — which
-# (resname, atom-name) donors and how many metals / which element — and the
-# coordinates are recomputed from the docked complex (frame-correct, since
-# the docked substrate is already correctly placed). No UFF / relax here:
-# first-shell relaxation is the downstream pre-opt's job (PairZyme scope
-# = initial structure only).
-# ---------------------------------------------------------------------------
-
-_METAL_ELEMENTS = frozenset({
-    "MG", "ZN", "CA", "MN", "FE", "NA", "K", "CU", "NI", "CO",
-})
-
+# Place metals from donor coordinates in the docked complex.
 
 def _canon(name: str) -> str:
     return name.strip().replace("*", "'").upper()
-
-_AA_RES = frozenset({
-    "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS",
-    "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP",
-    "TYR", "VAL", "HID", "HIE", "HIP", "HSD", "HSE", "HSP", "CYX",
-    "CYM", "ASH", "GLH", "LYN", "ACE", "NME", "NHE",
-})
-
 
 def place_metals(
     complex_pdb: Path,
@@ -1590,85 +1442,61 @@ def place_metals(
     shell_cutoff_aa: float = 2.8,
     cluster_tol_aa: float = 3.0,
 ) -> dict:
-    """Append catalytic metal ion(s) to a metal-free docked complex.
+    """Position each metal at the centroid of its specified or inferred donors."""
+    import gemmi
 
-    Coordination *identity* comes from one of (frame-independent):
-      * ``metal_source_pdb`` — a metal-bound PDB (holo / homologue /
-        analogue / QM-MM oracle); each metal's first-shell donors within
-        ``shell_cutoff_aa`` are read.
-      * ``spec`` — an explicit list, e.g. derived by the agent from a
-        SUPPLIED reference (literature):
-        ``[{"element":"MG","name":"MG","resname":"MG",
-            "donor_atoms":[["GPP","O1B"],["GPP","O2A"],["ASP","OD1"]]}]``
-
-    Position = centroid, in the docked ``complex_pdb`` frame, of the
-    substrate/cofactor donors (unique resname → reliable anchor); protein
-    side-chain donors only *spatially* refine within 3.5 A of that seed
-    (their (resname,atom) identity is non-unique — global match mis-placed
-    bezA Mg by 18 A; cross-structure CA transfer mis-placed it by 20 A —
-    both forbidden). One donor set per metal (multi-nuclear). No relax
-    (downstream pre-opt's job). Returns a per-metal report.
-    """
-    import numpy as np
+    from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES
+    from ..validation.structure_io import decode_pdb_number, encode_pdb_number
 
     cx_atoms, cx_raw = _parse_pdb(complex_pdb)
     cx_donor: dict[tuple[str, str], list] = {}
     for a in cx_atoms:
-        if a.elem.strip().upper() in ("O", "N", "S") and a.resname not in (
-            "HOH", "WAT",
-        ):
+        if a.elem.strip().upper() in ("O", "N", "S") and a.resname not in WATER_RESNAMES:
             cx_donor.setdefault(
                 (a.resname.strip(), _canon(a.name)), []).append(np.array(a.xyz))
 
-    # jobs = [(element, name, resname, sub_ids[(resn,canon)], n_prot_donors)]
-    jobs: list[tuple] = []
+    jobs = []
     if spec is not None:
-        for e in spec:
-            # E-P3: validate spec entry up-front. Without these checks an
-            # agent-supplied spec with a missing/typo `element` silently
-            # emits HETATM with a blank 2-char element field (invalid PDB)
-            # and `status="unresolved"`, and a spec with no donors silently
-            # produces no anchor and falls through. Both are
-            # honest-error-not-silent-pass conditions.
-            el = e.get("element", "").strip().upper()
-            if el not in _METAL_ELEMENTS:
-                raise ValueError(
-                    f"place_metals: spec entry element {el!r} not in the "
-                    f"supported metal set {sorted(_METAL_ELEMENTS)}"
-                )
-            if not e.get("donor_atoms"):
-                raise ValueError(
-                    f"place_metals: spec metal {el!r} has no donor_atoms; "
-                    "supply >=1 substrate/cofactor coordinating atom "
-                    "(see SKILL.md `pairzyme-metal-placement`)"
-                )
-            sub, npr = [], 0
-            for rn, an in e["donor_atoms"]:
-                if rn.strip() in _AA_RES:
-                    npr += 1
-                elif rn.strip() not in ("HOH", "WAT"):
-                    sub.append((rn.strip(), _canon(an)))
-            jobs.append((el, e.get("name", el).strip() or el,
-                         e.get("resname", el).strip() or el, sub, npr))
+        for entry in spec:
+            el = entry.get("element", "").strip().upper()
+            if not gemmi.Element(el).is_metal or gemmi.Element(el).name.upper() != el:
+                raise ValueError("--metal-spec: element must be a symbol from the supported metal set")
+            if not entry.get("donor_atoms"):
+                raise ValueError("--metal-spec: no donor_atoms; give [[CHAIN:RESSEQ, ATOM], ...]")
+            donors = {}
+            for res, name in entry["donor_atoms"]:
+                matches = [a for a in _residue_rows(cx_atoms, res.strip()) if _canon(a.name) == _canon(name)]
+                if len(matches) != 1:
+                    raise ValueError(
+                        f"--metal-spec donor_atoms: {res}/{name} has {len(matches)} matches; "
+                        "use an existing CHAIN:RESSEQ and atom name"
+                    )
+                atom = matches[0]
+                if atom.line_idx in donors:
+                    raise ValueError(f"--metal-spec donor_atoms: list {res}/{name} only once")
+                donors[atom.line_idx] = atom
+            name = entry.get("name", el).strip() or el
+            resname = entry.get("resname", el).strip() or el
+            if len(name) > 4 or len(resname) > 3:
+                raise ValueError("--metal-spec: use at most four characters for name and three for resname")
+            jobs.append((el, name, resname, list(donors.values()), 0))
     else:
         if metal_source_pdb is None:
             raise ValueError("place_metals: give metal_source_pdb or spec")
         s_atoms, _ = _parse_pdb(metal_source_pdb)
         s_xyz = {i: np.array(a.xyz) for i, a in enumerate(s_atoms)}
         for i, m in enumerate(s_atoms):
-            if not (m.elem.strip().upper() in _METAL_ELEMENTS
-                    or m.resname.strip().upper().rstrip("0123456789+-")
-                    in _METAL_ELEMENTS):
+            if not gemmi.Element(m.elem).is_metal:
                 continue
             sub, npr = [], 0
             for j, b in enumerate(s_atoms):
                 if j == i or b.elem.strip().upper() not in ("O", "N", "S"):
                     continue
-                if b.resname in ("HOH", "WAT"):
+                if b.resname in WATER_RESNAMES:
                     continue
                 if float(np.linalg.norm(s_xyz[j] - s_xyz[i])) > shell_cutoff_aa:
                     continue
-                if b.resname.strip() in _AA_RES:
+                if b.resname.strip() in STANDARD_AMINO_ACIDS:
                     npr += 1
                 else:
                     sub.append((b.resname.strip(), _canon(b.name)))
@@ -1681,35 +1509,44 @@ def place_metals(
 
     report = {"placed": 0, "metals": []}
     new_lines: list[str] = []
-    serial = max((int(ln[6:11]) for ln in cx_raw
-                  if ln.startswith(("ATOM", "HETATM")) and ln[6:11].strip()),
-                 default=0)
+    serial = max((decode_pdb_number(cx_raw[a.line_idx][6:11]) for a in cx_atoms), default=0)
+
+    occupied = {a.residue_key for a in cx_atoms}
+    residue_number = 1
     for el, nm, resn, sub_ids, n_prot in jobs:
-        anchor, matched = [], []
-        for key in sub_ids:
-            cand = cx_donor.get(key)
-            if not cand:
-                continue
-            ref = np.mean(anchor, axis=0) if anchor else cand[0]
-            anchor.append(min(cand, key=lambda c: float(np.linalg.norm(c - ref))))
-            matched.append(f"{key[0]}/{key[1]}")
-        if not anchor:
-            status, pos, consistency = "unresolved", None, None
+        if spec is not None:
+            anchor = [np.array(a.xyz) for a in sub_ids]
+            matched = [f"{a.chain.strip()}:{a.resseq}{a.icode}/{a.name}" for a in sub_ids]
+            n_prot = sum(a.resname in STANDARD_AMINO_ACIDS for a in sub_ids)
+            n_substrate = len(anchor) - n_prot
+            status, pos, consistency = "ok", np.mean(anchor, axis=0), 0.0
         else:
-            pos0 = np.mean(anchor, axis=0)
-            near_prot = [
-                np.array(a.xyz) for a in cx_atoms
-                if a.resname.strip() in _AA_RES
-                and a.elem.strip().upper() in ("O", "N", "S")
-                and float(np.linalg.norm(np.array(a.xyz) - pos0)) <= 3.5
-            ]
-            pos = np.mean(anchor + near_prot, axis=0)
-            consistency = float(np.linalg.norm(pos - pos0))
-            status = "ok" if consistency <= cluster_tol_aa else "uncertain"
+            n_substrate = len(sub_ids)
+            anchor, matched = [], []
+            for key in sub_ids:
+                cand = cx_donor.get(key)
+                if not cand:
+                    continue
+                ref = np.mean(anchor, axis=0) if anchor else cand[0]
+                anchor.append(min(cand, key=lambda c: float(np.linalg.norm(c - ref))))
+                matched.append(f"{key[0]}/{key[1]}")
+            if not anchor:
+                status, pos, consistency = "unresolved", None, None
+            else:
+                pos0 = np.mean(anchor, axis=0)
+                near_prot = [
+                    np.array(a.xyz) for a in cx_atoms
+                    if a.resname in STANDARD_AMINO_ACIDS
+                    and a.elem in ("O", "N", "S")
+                    and float(np.linalg.norm(np.array(a.xyz) - pos0)) <= 3.5
+                ]
+                pos = np.mean(anchor + near_prot, axis=0)
+                consistency = float(np.linalg.norm(pos - pos0))
+                status = "ok" if consistency <= cluster_tol_aa else "uncertain"
         serial += 1
         entry = {
             "resname": resn, "name": nm,
-            "n_substrate_donors": len(sub_ids),
+            "n_substrate_donors": n_substrate,
             "n_anchored": len(matched),
             "prot_donors_in_spec_or_shell": n_prot,
             "anchored": matched[:8],
@@ -1719,10 +1556,13 @@ def place_metals(
         }
         if pos is not None:
             x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
+            while ("M", residue_number, "") in occupied:
+                residue_number += 1
             new_lines.append(
-                f"HETATM{serial:>5} {nm:<4} {resn:<3} M{serial % 10000:>4}"
+                f"HETATM{encode_pdb_number(serial, 5)} {nm:<4} {resn:<3} M{encode_pdb_number(residue_number, 4)}"
                 f"    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {el:>2}"
             )
+            residue_number += 1
             entry["xyz"] = [round(x, 3), round(y, 3), round(z, 3)]
             report["placed"] += 1
         report["metals"].append(entry)

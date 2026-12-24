@@ -1,21 +1,13 @@
-"""Coupled-multistate docking — template-initialized EnzyDock-inspired flow.
+"""Complexes of all states for one reacting molecule per state.
 
-See ``plan/coupled_dock_v3.md`` for the full design. The MVP supports:
+gnina docks the seed state. Every other state is laid on the pose through the
+atoms that the atom map has in common, scored without moving it, and merged
+with its receptor. Nothing pulls the states together afterwards: the RMSD of
+the common atoms (``mcs_rmsd_pocket``) is reported, and tells how well the
+other state fits in the same place.
 
-- shared-receptor mode (``--state-specific-receptor`` lives in
-  ``docking/receptor_align.py`` as a NotImplementedError stub).
-- ``static-merge`` multifragment policy: byproducts (CO2 / H2O / PPi etc.)
-  are merged into the receptor PDB as HETATM, only the main ligand fragment
-  is passed to gnina. ``independent`` / ``multi-root`` are post-MVP.
-- ``--no-bidirectional`` (single seed state) and ``--bidirectional`` ON
-  (run once per state in the topology, pick the best by total score).
-- No UFF active-site relax (``--uff-relax-clash`` raises NotImplementedError
-  in M1; the v3.1 step 8 wires in ``openbabel.OBForceField``).
-
-The "drift-as-signal" philosophy means we do NOT impose a hard MCS restraint
-during gnina minimization. ConstrainedEmbed seeds the MCS atoms at the
-template coordinates; gnina --minimize is then free to drift. The
-``mcs_rmsd_pocket_frame`` value reported per candidate is the signal.
+Molecules that do not react (``byproducts``) are part of the receptor. States
+with several molecules are built by `docking.assembly`.
 """
 
 from __future__ import annotations
@@ -66,6 +58,28 @@ class CoupledCandidate:
     status: str
     # per-state complex PDB paths (receptor + top pose merged)
     complex_pdb_by_state: dict[str, Path] = field(default_factory=dict)
+    # with a relaxation: whether UFF could be used for each state
+    relaxed_by_state: dict[str, bool] = field(default_factory=dict)
+    # with the tether search: distance of the two reacting atoms
+    reactive_distance_by_state: dict[str, float] = field(default_factory=dict)
+    cofactor_chain_by_state: dict[str, str] = field(default_factory=dict)
+
+    def record(self) -> dict:
+        out = {
+            "seed_state": self.seed_state,
+            "affinity_by_state": self.affinity_by_state,
+            "mcs_rmsd_pocket": self.mcs_rmsd_pocket,
+            "mcs_rmsd_intrinsic": self.mcs_rmsd_intrinsic,
+            "clash_count": self.clash_count,
+            "status": self.status,
+            "complex_pdb_by_state": {s: str(p) for s, p in self.complex_pdb_by_state.items()},
+            "total_score": score_total(self.affinity_by_state),
+        }
+        if self.relaxed_by_state:
+            out["relaxed"] = self.relaxed_by_state
+        if self.reactive_distance_by_state:
+            out["reactive_distance_aa"] = self.reactive_distance_by_state
+        return out
 
 
 @dataclass(frozen=True)
@@ -77,11 +91,52 @@ class CoupledResult:
     candidates: list[CoupledCandidate]  # sorted: best first
     final_candidate: CoupledCandidate | None
     summary_json: Path
+    ligand_chain: str = "X"
+    failed: list[str] = field(default_factory=list)      # poses that gave no candidate, with the reason
+
+    @classmethod
+    def write(cls, spec: "CoupledRunSpec", candidates: list[CoupledCandidate], chain: str, *, order: str,
+              failed: list[str] = ()) -> "CoupledResult":
+        """Write ``summary.json`` and the ``final_candidate_<state>_complex.pdb`` of the first candidate."""
+        final = candidates[0] if candidates else None
+        summary_path = spec.out_dir / "summary.json"
+        summary_path.write_text(json.dumps({
+            "status": "success" if final else "no_candidates",
+            "case": spec.case,
+            "states": spec.states,
+            "seed_state": spec.seed_state,
+            "ligand_chain": chain,
+            "candidate_order": order,
+            "candidates": [{"rank": i, **c.record()} for i, c in enumerate(candidates, start=1)],
+            "final_candidate": final and final.record(),
+            "failed": list(failed),
+        }, indent=2) + "\n")
+        for state, path in (final.complex_pdb_by_state if final else {}).items():
+            shutil.copyfile(path, spec.out_dir / f"final_candidate_{state}_complex.pdb")
+        return cls(spec.case, spec.states, candidates, final, summary_path, chain, list(failed))
 
 
 # ---------------------------------------------------------------------------
-# AAM <-> atom_idx bridges (per plan §1.1)
+# Atom map numbers -> rows of the SDF files
 # ---------------------------------------------------------------------------
+
+
+def molecule_in_smiles(smiles: str, mol, label: str):
+    """The molecule of a (multi-molecule) mapped SMILES that ``mol`` is."""
+    from rdkit import Chem
+
+    whole = Chem.MolFromSmiles(smiles)
+    if whole is None:
+        raise ValueError(f"cannot parse the mapped SMILES {smiles}")
+    parts = Chem.GetMolFrags(whole, asMols=True)
+    if len(parts) == 1:
+        return whole
+    heavy = Chem.RemoveHs(mol)
+    fits = [p for p in parts if p.GetNumAtoms() == heavy.GetNumAtoms() and heavy.HasSubstructMatch(p)]
+    if len(fits) != 1:
+        raise ValueError(f"{label} is {'not a molecule' if not fits else 'several molecules'} of the mapped SMILES "
+                         f"{smiles}; list every molecule under `states:`")
+    return fits[0]
 
 
 def aam_map_to_atom_pairs(
@@ -143,21 +198,11 @@ def build_core_from_state_side(
 ) -> tuple["Mol", list[tuple[int, int]], list[tuple[float, float, float]]]:
     """Build the template Mol (``core``) for ConstrainedEmbed.
 
-    ``other_mol`` is the SDF Mol of the state we are about to
-    ConstrainedEmbed (= S_other in plan §1.2). We extract the heavy-atom
-    subgraph at the indices listed in ``atom_pairs[:][1]`` and stamp the
-    matching seed-pose coordinates onto the kept atoms.
+    ``other_mol`` is the molecule of the state to place. The core has the atoms
+    listed in ``atom_pairs[:][1]``, at the positions of the seed pose.
 
-    Returns ``(core, filtered_pairs, filtered_seed_coords)``. The filtered
-    pairs / coords are a subset of the inputs: when the kept atom set is
-    not connected (= the reaction broke connectivity of the MCS), we apply
-    plan §1.9's static-merge policy by retaining the **largest connected
-    component** and dropping the smaller ones. This is the normal case for
-    aldol-like reactions where the AAM-mapped CH3 / OH of the seed state
-    end up isolated in the product state.
-
-    The RDKit ``coordMap`` fallback the v2 plan considered does not work
-    on multi-fragment Mols (Council Skeptic S1), so we never go that route.
+    Returns ``(core, filtered_pairs, filtered_seed_coords)``. If the reaction
+    breaks the common atoms into several pieces, the largest piece is kept.
     """
     from rdkit import Chem
     from rdkit.Geometry import Point3D
@@ -197,15 +242,11 @@ def build_core_from_state_side(
 
     frags = Chem.GetMolFrags(core, asMols=False)
     if len(frags) > 1:
-        # Largest connected component (= the reactive backbone in plan §1.9
-        # static-merge terms). Smaller components are isolated terminal
-        # atoms whose neighbour was reaction-side-only — we discard them.
         largest_new = max(frags, key=len)
         largest_old = {new_to_old[i] for i in largest_new}
         log.warning(
-            "build_core_from_state_side: %d disconnected components in MCS "
-            "template; keeping largest (%d atoms) and dropping %d atoms in "
-            "smaller components (plan §1.9 static-merge applied to MCS atoms).",
+            "the common atoms form %d pieces; the largest (%d atoms) places the molecule, "
+            "%d atoms of the others are not used",
             len(frags),
             len(largest_new),
             len(keep_set) - len(largest_old),
@@ -222,12 +263,7 @@ def build_core_from_state_side(
             filtered_pairs.append((ia, ib))
             filtered_coords.append(xyz)
 
-    # RWMol-via-RemoveAtom inherits the original SDF conformer; without
-    # ``RemoveAllConformers`` first, ``AddConformer`` becomes the *second*
-    # conformer and ``GetConformer()`` still returns the SDF one — which is
-    # how ConstrainedEmbed ended up using SDF coords instead of the
-    # seed-pose coords, drifting the non-seed state ~10 Å away in the bezA
-    # smoke (user-reported "R/P 全然一致してない", 2026-05-11).
+    # the copy still has the conformer of the SDF, and GetConformer() would return that one
     core.RemoveAllConformers()
     conf = Chem.Conformer(core.GetNumAtoms())
     for (_, sdf_b_row), xyz in zip(filtered_pairs, filtered_coords, strict=True):
@@ -246,25 +282,13 @@ def constrained_embed(
     atom_pairs: list[tuple[int, int]] | None = None,
     seed_pair_xyz: list[tuple[float, float, float]] | None = None,
 ) -> "Mol":
-    """Place ``state_mol`` so its MCS atoms best-fit ``seed_pair_xyz``.
+    """Place ``state_mol`` so that its common atoms best fit ``seed_pair_xyz``.
 
-    Two paths:
+    With ``atom_pairs`` and ``seed_pair_xyz`` the whole molecule is moved as a
+    rigid body (least-squares fit), so its bond lengths and angles stay intact.
+    Without them RDKit's ``ConstrainedEmbed`` is used on ``core``.
 
-    1. **Rigid Kabsch (default, robust)** — when ``atom_pairs`` and
-       ``seed_pair_xyz`` are given. Computes the rigid (rotation,
-       translation) that takes the SDF-side MCS atom coords (from
-       ``state_mol``'s current conformer) onto ``seed_pair_xyz``, then
-       applies it to every atom in ``state_mol``. This is what we use in
-       production: ConstrainedEmbed's distance-smoothing fails when MCS
-       is large (~19 atoms in bezA) and the seed-pose geometry imposes
-       distance constraints incompatible with ``state_mol``'s intrinsic
-       bond lengths / angles.
-    2. **AllChem.ConstrainedEmbed fallback** — when the rigid path is
-       unavailable (no atom_pairs supplied). The classic
-       ``useTethers=True`` route, kept for unit-test compatibility.
-
-    ``state_mol`` MUST be single-fragment with explicit Hs (we assert
-    this so the failure surfaces at the PairZyme API boundary).
+    ``state_mol`` must be one molecule with explicit hydrogens.
     """
     from rdkit import Chem
     from rdkit.Chem import AllChem
@@ -272,10 +296,9 @@ def constrained_embed(
 
     if len(Chem.GetMolFrags(state_mol)) > 1:
         raise ValueError(
-            "constrained_embed: state_mol is multi-fragment; use the "
-            "static-merge policy and call this helper on the main fragment only."
+            "constrained_embed: the state has several molecules; list them in the YAML instead"
         )
-    if not any(a.GetSymbol() == "H" for a in state_mol.GetAtoms()):
+    if Chem.AddHs(state_mol).GetNumAtoms() != state_mol.GetNumAtoms():
         raise ValueError(
             "constrained_embed: state_mol has no explicit Hs. Call "
             "Chem.AddHs(mol, addCoords=True) before invoking this helper."
@@ -302,16 +325,22 @@ def constrained_embed(
         s_mcs = np.asarray(seed_pair_xyz, dtype=float)
         p_centroid = p_mcs.mean(axis=0)
         s_centroid = s_mcs.mean(axis=0)
-        if len(atom_pairs) < 3:
-            # Under-determined: just translate centroids onto each other
-            # (rotation is not uniquely defined for < 3 points). The MCS
-            # RMSD that results is the spread of the under-determined pair.
+        if len(atom_pairs) == 1:
             rot = np.eye(3)
-            log.warning(
-                "constrained_embed (rigid Kabsch): only %d MCS pairs; "
-                "translation only, no rotation (under-determined).",
-                len(atom_pairs),
-            )
+            log.warning("only one common atom: its place is kept, the orientation is not determined")
+        elif len(atom_pairs) == 2:
+            # one direction is known: turn it by the smallest angle; the turn around it stays as it is
+            a = (p_mcs[1] - p_mcs[0]) / np.linalg.norm(p_mcs[1] - p_mcs[0])
+            b = (s_mcs[1] - s_mcs[0]) / np.linalg.norm(s_mcs[1] - s_mcs[0])
+            v, c = np.cross(a, b), float(a @ b)
+            if c < -0.999999:
+                axis = np.cross(a, [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 1.0, 0.0])
+                axis /= np.linalg.norm(axis)
+                rot = 2 * np.outer(axis, axis) - np.eye(3)
+            else:
+                k = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+                rot = np.eye(3) + k + k @ k / (1 + c)
+            log.warning("only two common atoms: the turn around their axis is not determined")
         else:
             p_c = p_mcs - p_centroid
             s_c = s_mcs - s_centroid
@@ -328,14 +357,8 @@ def constrained_embed(
             residual,
         )
         state_mol.SetProp("EmbedRMS", str(residual))
-        # Apply the rigid Kabsch transform to every atom — this is the
-        # final placement. We intentionally do NOT snap MCS atoms to the
-        # seed coordinates afterwards: that would force P's bond lengths
-        # and angles to take the R-gnina-pose values exactly, which
-        # collapses the ligand geometry whenever R adopted a twisted
-        # conformer that P's intrinsic skeleton can't reproduce. The
-        # residual we accept here is the "drift-as-signal" (plan §1)
-        # report of how much R and P diverge inside the same pocket.
+        # The common atoms are not snapped to the seed positions: that would force the bond lengths
+        # and angles of the other state on them. The remaining RMSD is reported.
         for i in range(state_mol.GetNumAtoms()):
             old = conf.GetAtomPosition(i)
             v = np.array([old.x, old.y, old.z]) - p_centroid
@@ -528,7 +551,7 @@ def status_from_rmsd_and_clash(
 
 
 # ---------------------------------------------------------------------------
-# Multifragment static-merge policy (plan §1.9)
+# Molecules that do not react
 # ---------------------------------------------------------------------------
 
 
@@ -549,36 +572,37 @@ def merge_static_byproducts(
     """
     from rdkit import Chem
 
-    receptor_lines: list[str] = []
-    max_resseq = 0
-    max_serial = 0
-    with open(receptor_pdb) as rf:
-        for line in rf:
-            if line.startswith(("ATOM", "HETATM", "TER", "LINK", "SSBOND", "CONECT")):
-                receptor_lines.append(line)
-            if line.startswith(("ATOM", "HETATM")):
-                try:
-                    max_resseq = max(max_resseq, int(line[22:26]))
-                    max_serial = max(max_serial, int(line[6:11]))
-                except ValueError:
-                    pass
+    from ..validation.structure_io import read_as_pdb_text
+    from .merge import free_chain, last_serial, receptor_records
 
-    next_resseq = start_resseq if start_resseq is not None else max_resseq + 1
+    text = read_as_pdb_text(receptor_pdb)
+    receptor_lines = receptor_records(text)
+    max_serial = last_serial(receptor_lines)
+    chain_id = free_chain([text], prefer=chain_id, avoid="X")
+    next_resseq = start_resseq if start_resseq is not None else 1
     new_lines: list[str] = []
     serial = max_serial + 1
     for sdf in byproduct_sdfs:
         mol = Chem.SDMolSupplier(str(sdf), removeHs=False)[0]
-        if mol is None or mol.GetNumConformers() == 0:
-            log.warning("merge_static_byproducts: skipped %s (no conformer)", sdf)
-            continue
+        if mol is None or mol.GetNumConformers() == 0 or not mol.GetConformer().Is3D():
+            raise ValueError(f"{sdf} has no 3D structure; a molecule that stays in the receptor needs its position")
+        given = mol.GetProp("ATOM_NAMES").split() if mol.HasProp("ATOM_NAMES") else []
+        if len(given) == mol.GetNumAtoms():
+            for atom, name in zip(mol.GetAtoms(), given):
+                atom.SetProp("name", name if name != "-" else "")
         mol = Chem.RemoveHs(mol)
-        resname = sdf.stem[:3].upper() or "BPR"
+        names = [a.GetProp("name") if a.HasProp("name") else "" for a in mol.GetAtoms()]
+        resname = mol.GetProp("RESNAME") if mol.HasProp("RESNAME") else sdf.stem[:3].upper() or "BPR"
         if serial + mol.GetNumAtoms() - 1 > 99999 or next_resseq > 9999:
             raise ValueError("merge_static_byproducts: PDB serial/residue field overflow")
         offset = serial - 1
         for line in Chem.MolToPDBBlock(mol, flavor=4).splitlines():
             if line.startswith(("ATOM", "HETATM")):
                 padded = line.ljust(80)
+                name = names[int(line[6:11]) - 1]
+                if name:
+                    wide = len(padded[76:78].strip()) == 2 or len(name) == 4
+                    padded = padded[:12] + (f"{name:<4s}" if wide else f" {name:<3s}") + padded[16:]
                 new_lines.append(
                     "HETATM" + f"{int(line[6:11]) + offset:5d}" + padded[11:17]
                     + f"{resname:<3s} {chain_id}{next_resseq:4d}" + padded[26:] + "\n"
@@ -605,12 +629,7 @@ def merge_static_byproducts(
 
 
 def score_total(affinity_by_state: dict[str, float]) -> float:
-    """Sum of per-state top-pose affinities.
-
-    The v3 design (plan §1.8) drops the λ · mcs_rmsd term that v1 / v2 had,
-    because the drift-as-signal philosophy treats mcs_rmsd_pocket as a
-    REPORT, not a penalty. So total_score = Σ affinity over states.
-    """
+    """Sum of the affinities of all states."""
     return float(sum(affinity_by_state.values()))
 
 
@@ -621,23 +640,17 @@ def score_total(affinity_by_state: dict[str, float]) -> float:
 
 @dataclass(frozen=True)
 class CoupledRunSpec:
-    """Inputs for one ``run_coupled`` invocation.
-
-    Built by ``cli.py::build --coupled`` from the loaded coupled-mode yaml.
-    Kept as a thin, frozen value type so unit tests can monkeypatch
-    ``run_gnina`` without faking a full Click context.
-    """
+    """Inputs of one ``run_coupled`` call; `docking.build` fills them from the YAML."""
 
     case: str
     states: list[str]               # e.g. ["R", "P"] (3-state: ["R", "IM", "P"])
-    seed_state: str                  # the topological seed (= shared with bidirectional=True)
-    state_sdf: dict[str, Path]       # state -> ligand SDF (single fragment after static-merge)
+    seed_state: str                  # the state that is docked; the others are placed from it
+    state_sdf: dict[str, Path]       # state -> ligand SDF (one molecule)
     state_aam_smiles_mol: dict[str, object]  # state -> AAM-tagged RDKit Mol
     receptor_pdb: Path
     pocket_center: tuple[float, float, float]
     pocket_size: tuple[float, float, float]
     out_dir: Path
-    bidirectional: bool = False
     top_seed: int = DEFAULT_COUPLED_TOP_SEED
     num_modes: int = DEFAULT_GNINA_NUM_MODES
     exhaustiveness: int = DEFAULT_GNINA_EXHAUSTIVENESS
@@ -645,64 +658,82 @@ class CoupledRunSpec:
     seed: int = 42
     ligand_resname: str = "UNL"
     symmetry_strategy: str = "auto"
-    # NEB UFF is disabled by default after 2026-05-11 PDCA verify caught
-    # bond-length compression (P-side bonds 0.77-0.97 Å) caused by the
-    # hardcoded obabel constraint spring k = 50000 kcal/(mol·Å²) + 300
-    # ConjugateGradients steps occasionally overshooting and compressing
-    # ligand bonds. UFF-off baseline (rigid Kabsch + gnina score_only)
-    # gives clean structures (min heavy-heavy distance 1.2-1.35 Å) at
-    # the cost of slightly higher clash counts (bezA P 12 vs 9).
-    pocket_uff_relax: bool = False  # plan §1.10 active-site UFF relax (P-only)
-    neb_uff_relax: bool = False  # NEB-like dual UFF (R+P simultaneous with inter-state harmonic restraint)
-    # Optional per-state receptor override: when supplied, run_coupled uses
-    # receptor_pdb_by_state[state] instead of spec.receptor_pdb for that state.
-    # Caller is responsible for putting both receptors into the SAME coordinate
-    # frame (= use docking.receptor_align.align_protein_backbone +
-    # apply_transform_to_pdb to bring P-receptor onto R-receptor's frame first).
+    relax: bool = False                  # UFF relaxation of the ligand and the side chains around it
+    relax_inner_radius_aa: float = 8.0   # side chains with an atom this close to the ligand are free
+    relax_outer_radius_aa: float = 12.0  # residues farther away are not part of the relaxation
+    ligand_chain: str = "X"
+    # One receptor per state instead of receptor_pdb. They must be superposed.
     receptor_pdb_by_state: dict[str, Path] | None = None
-    map_json_path: Path | None = None  # consumed by NEB for bond-change classification
-    neb_inner_radius_aa: float = 8.0   # inner free shell (residues with any atom within → side chain free)
-    neb_outer_radius_aa: float = 12.0  # outer extraction cutoff (residues beyond are dropped from mega-PDB)
-    neb_restrain_all_mcs: bool = True  # if False, exclude reactive-center atoms from MCS restraint (= reactive region free)
-    # NEB inter-state restraint strength (kcal/(mol·Å²)). Used by the
-    # forthcoming RDKit-backed NEB pass for MCS-pair distance restraints.
-    # Default 1.0 = mild "若干聞く" (user 2026-05-13). The current OpenBabel
-    # backend hardcodes k=50000 in AddDistanceConstraint and ignores this
-    # value; protein side-chain twin restraint is benign because R/P start at
-    # identical coords. Pending RDKit refactor for full honoring.
-    neb_restraint_k: float = 1.0
-    # Byproduct SDFs to be merged into the receptor for each state's gnina
-    # run (= the static-merge policy; main fragment alone goes into the
-    # ligand PDBQT, byproducts ride on the receptor).
+    map_json_path: Path | None = None
+    # Molecules that do not react and are not in the receptor file; they are added to it.
     byproduct_sdfs_by_state: dict[str, list[Path]] = field(default_factory=dict)
-    # Variant E (REC-2 from lit-review 2026-05-12) — post-dock pose
-    # re-ranker. When "reactive_distance", after the standard (clash, mcs,
-    # aff) sort, the AAM-derived reactive-atom distance is computed per
-    # candidate and the lowest reactive_d candidate wins ties. Set to
-    # "default" (current behaviour) or "reactive_distance" (re-rank by
-    # reactive_d as the PRIMARY key, before clash/mcs/aff). This is a heuristic.
+    # "default": fewest clashes, then smallest RMSD of the common atoms, then affinity.
+    # "reactive_distance": shortest distances of the bonds that form or break first.
     pose_selector: str = "default"
-    # Variant L4 (PHASE 11) — gnina ``--user_grid`` bias on the cofactor
-    # reactive atom. When set, run_coupled builds an AutoDock-format
-    # Gaussian map per-state (centred on the resolved cofactor atom in the
-    # per-state receptor) and forwards ``--user_grid`` + ``--user_grid_lambda``
-    # to the seed dock. None / disabled → identical behaviour to PHASE 10.
-    bias_grid: object | None = None  # docking.grid_bias.BiasGridSpec | None
-    # Variant L5 (PHASE 11) — multi-pass seed-dock + NAC filter. When set
-    # and ``multipass.enabled``, step 2 (seed gnina) runs ``n_seeds`` times
-    # with distinct ``--seed`` values; harvested poses are filtered by
-    # cofactor reactive-atom distance and rewritten as a synthetic gnina
-    # output PDBQT that ``top_seed`` then reads unchanged.
-    multipass: object | None = None  # docking.multipass_seed.MultipassSpec
+    bias_grid: object | None = None      # docking.grid_bias.BiasGridSpec
+    multipass: object | None = None      # docking.multipass_seed.MultipassSpec
+
+
+def prepare_receptors(
+    states: list[str],
+    receptor_by_state: dict[str, Path],
+    byproducts_by_state: dict[str, list[Path]],
+    out_dir: Path,
+) -> tuple[dict[str, Path], dict[str, Path]]:
+    """``receptor_<state>.pdb`` (with the added molecules) and its PDBQT for gnina."""
+    from ..validation.structure_io import read_as_pdb_text, require_single_model
+    from .receptor_prep import receptor_pdb_to_pdbqt
+
+    pdb, pdbqt = {}, {}
+    for state in states:
+        pdb[state] = out_dir / f"receptor_{state}.pdb"
+        text = read_as_pdb_text(receptor_by_state[state])       # PDB or mmCIF
+        require_single_model(text, str(receptor_by_state[state]))
+        pdb[state].write_text(text)
+        if byproducts_by_state.get(state):
+            merge_static_byproducts(pdb[state], byproducts_by_state[state], pdb[state])
+        pdbqt[state] = out_dir / f"receptor_{state}.pdbqt"
+        receptor_pdb_to_pdbqt(pdb[state], pdbqt[state], strip=False)
+    return pdb, pdbqt
+
+
+def component_record(mol, mapped, complex_pdb: Path, chain: str, label: str) -> dict:
+    """One placed molecule: residue, SMILES, and atom names with their map numbers."""
+    from rdkit import Chem
+
+    from ..aam.mapping import bridge_smiles_to_sdf
+
+    lines = [ln for ln in Path(complex_pdb).read_text().splitlines()
+             if ln.startswith("HETATM") and ln[21:22] == chain and ln[76:78].strip() != "H"]
+    rows = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() != 1]
+    name = {row: ln[12:16].strip() for row, ln in zip(rows, lines, strict=True)}
+    try:
+        row_of = bridge_smiles_to_sdf(mapped, mol)
+    except ValueError:
+        row_of = {}             # a molecule that the mapped SMILES does not contain
+    atoms = sorted((mapped.GetAtomWithIdx(i).GetAtomMapNum(), name[row]) for i, row in row_of.items()
+                   if mapped.GetAtomWithIdx(i).GetAtomMapNum())
+    smiles = Chem.MolToSmiles(Chem.RemoveHs(mol))
+    return {"residue": f"{chain}:{int(lines[0][22:26])}", "resname": lines[0][17:20].strip(),
+            "smiles": smiles, "mapped_smiles": Chem.MolToSmiles(Chem.RemoveHs(mapped)) if atoms else smiles,
+            "source": label, "part_of_protein": False,
+            "atoms": [{"name": n, "map": m} for m, n in atoms]}
+
+
+def set_aside_previous_results(out_dir: Path, patterns: tuple[str, ...]) -> None:
+    """Move the results of an earlier build away, so that they cannot pass for this one."""
+    from uuid import uuid4
+
+    previous = [p for pattern in patterns for p in out_dir.glob(pattern)]
+    if previous:
+        archive = out_dir / "previous_results" / uuid4().hex
+        archive.mkdir(parents=True)
+        for old in previous:
+            old.rename(archive / old.name)
 
 
 def _multipass_order_key(idx_and_c):
-    """Rank key that keeps the multipass MODEL order (= combined score).
-
-    ``idx`` is the candidate's position in seed-pose order. Only the worst
-    per-state clash count can move a candidate down; MCS RMSD and affinity
-    are not used, so they cannot overturn the NAC-aware multipass order.
-    """
+    """Rank key that keeps the given order; only clashes move a candidate down."""
     idx, c = idx_and_c
     max_clash = max(c.clash_count.values()) if c.clash_count else 0
     return (max_clash, idx)
@@ -723,45 +754,24 @@ def run_coupled(
 
     from .gnina import parse_gnina_pdbqt, run_gnina as _real_run_gnina
     from .meeko_prep import write_mol_pdbqt
-    from .merge import merge_receptor_and_top_pose
-    from .receptor_prep import receptor_pdb_to_pdbqt
+    from .merge import free_chain, merge_receptor_and_top_pose
 
     if run_gnina_fn is None:
         run_gnina_fn = _real_run_gnina
 
     spec.out_dir.mkdir(parents=True, exist_ok=True)
-    # Preserve previous results, but remove their success shortcuts from this run.
-    previous = list(spec.out_dir.glob("final_candidate_*_complex.pdb"))
-    previous += list(spec.out_dir.glob("score_*_top*.pdbqt"))
-    previous += list(spec.out_dir.glob("dock_*_seed.pdbqt"))
-    if (spec.out_dir / "summary.json").exists():
-        previous.append(spec.out_dir / "summary.json")
-    if previous:
-        from uuid import uuid4
-        archive = spec.out_dir / "previous_results" / uuid4().hex
-        archive.mkdir(parents=True)
-        for old in previous:
-            old.rename(archive / old.name)
+    set_aside_previous_results(spec.out_dir, (
+        "final_candidate_*_complex.pdb", "score_*_top*.pdbqt", "dock_*_seed.pdbqt", "complex_*_top*.pdb", "summary.json"))
+    if spec.relax:
+        openbabel_module()          # say now, and not after the docking, that it is missing
 
-    # 1) Bake per-state receptor (with static-merge byproducts).
-    per_state_receptor_pdb: dict[str, Path] = {}
-    per_state_receptor_pdbqt: dict[str, Path] = {}
-    for state in spec.states:
-        rec = spec.out_dir / f"receptor_{state}.pdb"
-        # Per-state receptor override (= state-specific AF3 sample pool route).
-        if spec.receptor_pdb_by_state is not None and state in spec.receptor_pdb_by_state:
-            src_receptor = spec.receptor_pdb_by_state[state]
-        else:
-            src_receptor = spec.receptor_pdb
-        bps = spec.byproduct_sdfs_by_state.get(state, [])
-        if bps:
-            merge_static_byproducts(src_receptor, bps, rec)
-        else:
-            shutil.copyfile(src_receptor, rec)
-        per_state_receptor_pdb[state] = rec
-        rec_qt = spec.out_dir / f"receptor_{state}.pdbqt"
-        receptor_pdb_to_pdbqt(rec, rec_qt, strip=False)  # rec is already protein-merged
-        per_state_receptor_pdbqt[state] = rec_qt
+    # 1) receptors
+    receptors = spec.receptor_pdb_by_state or {state: spec.receptor_pdb for state in spec.states}
+    per_state_receptor_pdb, per_state_receptor_pdbqt = prepare_receptors(
+        spec.states, receptors, spec.byproduct_sdfs_by_state, spec.out_dir)
+    chain = free_chain([p.read_text() for p in per_state_receptor_pdb.values()], prefer=spec.ligand_chain)
+    if chain != spec.ligand_chain:
+        log.warning("the receptor has a chain %s; the ligand is written as chain %s", spec.ligand_chain, chain)
 
     # 2) Dock the seed state to get the anchor pose.
     seed_state = spec.seed_state
@@ -769,11 +779,6 @@ def run_coupled(
     seed_mol = _read_sdf_explicit_h(spec.state_sdf[seed_state])
     write_mol_pdbqt(seed_mol, seed_lig_pdbqt)
     seed_out = spec.out_dir / f"dock_{seed_state}_seed.pdbqt"
-    # Variant L4 (PHASE 11) — build a Gaussian bias map on the cofactor
-    # reactive atom in the seed-state receptor and forward via
-    # ``--user_grid`` so the score function pulls poses toward it. The
-    # map is rebuilt against the actual seed-state receptor (post static
-    # merge) so cofactor positions baked in by Variant C are honoured.
     seed_user_grid_args: list[str] = []
     if spec.bias_grid is not None:
         from .grid_bias import build_bias_grid, gnina_user_grid_args
@@ -787,15 +792,7 @@ def run_coupled(
         seed_user_grid_args = gnina_user_grid_args(
             bias_map_path, spec.bias_grid.user_grid_lambda
         )
-    # Variant L5 (PHASE 11): when ``spec.multipass.enabled``, replace the
-    # single seed-dock gnina call with N gnina invocations (varied
-    # ``--seed``), filter by cofactor NAC distance, and write the top-K
-    # survivors as the seed-dock output PDBQT.
-    multipass_active = (
-        getattr(spec, "multipass", None) is not None
-        and getattr(spec.multipass, "enabled", False)
-        and spec.map_json_path is not None
-    )
+    multipass_active = spec.multipass is not None and spec.multipass.enabled
     if multipass_active:
         from .multipass_seed import run_multipass_seed_dock
         run_multipass_seed_dock(
@@ -813,6 +810,7 @@ def run_coupled(
             run_gnina_fn=run_gnina_fn,
             out_dir=spec.out_dir / "_multipass",
             ligand_mol=seed_mol,
+            side=seed_state,
         )
     else:
         run_gnina_fn(
@@ -835,33 +833,47 @@ def run_coupled(
             f"run_coupled: gnina returned no poses for seed state {seed_state!r}"
         )
 
-    # 3) ConstrainedEmbed each non-seed state from the top seed pose.
+    # 3) Every kept pose of the seed state gives one candidate.
     candidates: list[CoupledCandidate] = []
+    failed: list[str] = []
     for top_idx in range(min(spec.top_seed, len(seed_poses))):
         seed_pose = seed_poses[top_idx]
         seed_pose_pdb = spec.out_dir / f"seed_{seed_state}_top{top_idx + 1}.pdb"
         _gnina_pose_block_to_pdb(
             seed_pose.pdbqt_block, seed_pose_pdb, spec.ligand_resname,
-            reference_mol=seed_mol, reference_pdbqt=seed_lig_pdbqt,
+            reference_mol=seed_mol, reference_pdbqt=seed_lig_pdbqt, chainid=chain,
         )
         # Build merged complex PDB for the seed pose.
         seed_complex_pdb = spec.out_dir / f"complex_{seed_state}_top{top_idx + 1}.pdb"
         merge_receptor_and_top_pose(
-            per_state_receptor_pdb[seed_state], seed_pose_pdb, seed_complex_pdb, spec.ligand_resname
+            per_state_receptor_pdb[seed_state], seed_pose_pdb, seed_complex_pdb, spec.ligand_resname, chain
         )
+        relaxed_states: dict[str, bool] = {}
+
+        def relaxed(state: str, path: Path) -> Path:
+            if not spec.relax:
+                return path
+            out = path.with_name(path.stem + "_relaxed.pdb")
+            if state != seed_state:
+                # start from the side chains of the seed state, so that the pockets do not differ without a reason
+                copy_moved_atoms(seed_docked_pdb, seed_complex_pdb, path, chain)
+            relaxed_states[state] = uff_relax_complex(
+                path, out, ligand_chain=chain,
+                inner_radius_aa=spec.relax_inner_radius_aa, outer_radius_aa=spec.relax_outer_radius_aa)
+            return out
+        seed_xyz = _sdf_row_coordinates(seed_mol, seed_pose_pdb, seed_pose_pdb, chain)
+        seed_docked_pdb = seed_complex_pdb
+        seed_complex_pdb = relaxed(seed_state, seed_docked_pdb)
 
         affinity_by_state: dict[str, float] = {seed_state: seed_pose.affinity}
         mcs_rmsd_pocket: dict[str, float] = {seed_state: 0.0}
         mcs_rmsd_intrinsic_d: dict[str, float] = {seed_state: 0.0}
         clash_by_state: dict[str, int] = {
-            seed_state: count_clashes(seed_complex_pdb)
+            seed_state: count_clashes(seed_complex_pdb, ligand_chain_id=chain)
         }
         complex_by_state: dict[str, Path] = {seed_state: seed_complex_pdb}
 
-        seed_xyz = _sdf_row_coordinates(seed_mol, seed_pose_pdb, seed_pose_pdb)
-
-        # For each non-seed state, build a core from the seed pose and
-        # ConstrainedEmbed the other-state Mol, then dock with --minimize.
+        # Place every other state on the common atoms of the seed pose, then score it.
         ok = True
         for other in spec.states:
             if other == seed_state:
@@ -891,21 +903,12 @@ def run_coupled(
                     atom_pairs=pairs,
                     seed_pair_xyz=seed_pair_xyz,
                 )
-                # UFF relax the embedded Mol with MCS atoms fixed so the
-                # non-MCS atoms (= reaction-specific decorations + Hs) can
-                # escape pocket clashes without dragging the MCS frame.
+                # Relax the atoms that are not common to both states; the common ones stay in place.
                 mcs_p_indices = [pb for _, pb in pairs]
                 embedded, _uff_energy = uff_relax_ligand_with_mcs_fixed(
                     embedded, mcs_p_indices
                 )
-                # Write the ConstrainedEmbed pose to PDBQT for gnina scoring.
-                # We use gnina --score_only (NOT --minimize) so the MCS atoms
-                # stay locked to the seed pose's pocket-frame coordinates;
-                # otherwise BFGS minimization happily walks the non-seed
-                # state into a different sub-pocket (= the 12 Å drift the
-                # user saw on bezA). The clash count we report on the
-                # embedded pose is the real signal that v3.1's UFF relax /
-                # state-specific receptor is needed.
+                # Score without minimization, which could move this state to another part of the pocket.
                 other_lig_pdbqt = (
                     spec.out_dir / f"ligand_{other}_top{top_idx + 1}.pdbqt"
                 )
@@ -933,10 +936,7 @@ def run_coupled(
                         f"gnina --score_only returned no poses for state {other!r}"
                     )
                 other_top_affinity = other_poses[0].affinity
-                # Emit the embedded pose (NOT gnina's output) as the canonical
-                # geometry. We render via RDKit so CONECT records survive and
-                # the column layout matches the obabel pipeline used by the
-                # seed-state writer.
+                # The complex takes the placed molecule, not gnina's output, so its bonds are kept.
                 other_pose_pdb = (
                     spec.out_dir / f"refined_{other}_top{top_idx + 1}.pdb"
                 )
@@ -944,7 +944,7 @@ def run_coupled(
                     embedded,
                     other_pose_pdb,
                     resname=spec.ligand_resname,
-                    chainid="X",
+                    chainid=chain,
                     resseq=1,
                 )
                 other_complex_pdb = (
@@ -955,85 +955,30 @@ def run_coupled(
                     other_pose_pdb,
                     other_complex_pdb,
                     spec.ligand_resname,
+                    chain,
                 )
-                # NEB-like dual UFF (R/P simultaneous) takes precedence
-                # over the P-only pocket UFF. Both fix the protein backbone;
-                # NEB additionally pairs R/P side-chain twin atoms and
-                # non-reactive MCS atom pairs with inter-state harmonic
-                # restraints so the R complex co-relaxes with the P complex.
-                if spec.neb_uff_relax:
-                    relaxed_R = (
-                        spec.out_dir / f"complex_{seed_state}_top{top_idx + 1}.neb.pdb"
-                    )
-                    relaxed_P = (
-                        spec.out_dir / f"complex_{other}_top{top_idx + 1}.neb.pdb"
-                    )
-                    if spec.map_json_path is not None:
-                        non_react, _react = _aam_reactive_pair_indices(
-                            pairs, spec.map_json_path
-                        )
-                    else:
-                        non_react = list(range(len(pairs)))
-                    uff_relax_pair_neb(
-                        per_state_receptor_pdb[other],
-                        seed_pose_pdb,
-                        other_pose_pdb,
-                        pairs,
-                        non_react,
-                        relaxed_R,
-                        relaxed_P,
-                        pocket_center=spec.pocket_center,
-                        pocket_radius_aa=spec.neb_inner_radius_aa,
-                        outer_radius_aa=spec.neb_outer_radius_aa,
-                        restrain_all_mcs=spec.neb_restrain_all_mcs,
-                        ligand_resname=spec.ligand_resname,
-                        restraint_k=spec.neb_restraint_k,
-                    )
-                    if relaxed_R.exists() and relaxed_P.exists():
-                        seed_complex_pdb = relaxed_R
-                        complex_by_state[seed_state] = seed_complex_pdb
-                        clash_by_state[seed_state] = count_clashes(seed_complex_pdb)
-                        other_complex_pdb = relaxed_P
-                elif spec.pocket_uff_relax:
-                    relaxed = (
-                        spec.out_dir / f"complex_{other}_top{top_idx + 1}.uff.pdb"
-                    )
-                    uff_relax_pocket_complex(other_complex_pdb, relaxed)
-                    if relaxed.exists():
-                        other_complex_pdb = relaxed
-
-                # Read the FINAL ligand coords from the (possibly UFF-relaxed)
-                # complex so mcs_rmsd / clash both reflect the same snapshot.
-                # For NEB, also refresh seed_xyz from the relaxed R complex.
-                if spec.neb_uff_relax:
-                    seed_xyz = _sdf_row_coordinates(seed_mol, seed_pose_pdb, seed_complex_pdb)
-                other_xyz = _sdf_row_coordinates(other_mol, other_pose_pdb, other_complex_pdb)
-                seed_pair = [seed_xyz[pa] for pa, _ in pairs]
+                other_complex_pdb = relaxed(other, other_complex_pdb)
+                # the relaxed complex, if any, gives the RMSD and the clashes
+                final_seed_xyz = _sdf_row_coordinates(seed_mol, seed_pose_pdb, seed_complex_pdb, chain)
+                other_xyz = _sdf_row_coordinates(other_mol, other_pose_pdb, other_complex_pdb, chain)
+                seed_pair = [final_seed_xyz[pa] for pa, _ in pairs]
                 other_pair = [other_xyz[pb] for _, pb in pairs]
                 affinity_by_state[other] = other_top_affinity
                 mcs_rmsd_pocket[other] = mcs_rmsd_pocket_frame(seed_pair, other_pair)
                 mcs_rmsd_intrinsic_d[other] = mcs_rmsd_intrinsic(seed_pair, other_pair)
-                clash_by_state[other] = count_clashes(other_complex_pdb)
+                clash_by_state[other] = count_clashes(other_complex_pdb, ligand_chain_id=chain)
                 complex_by_state[other] = other_complex_pdb
             except (ValueError, RuntimeError) as e:
-                log.warning(
-                    "run_coupled: top_idx=%d state=%s failed: %s",
-                    top_idx,
-                    other,
-                    e,
-                )
+                log.warning("pose %d, state %s: %s", top_idx + 1, other, e)
+                failed.append(f"pose {top_idx + 1}, state {other}: {e}")
                 ok = False
                 break
 
         if not ok:
             continue
 
-        # Compose candidate-level status from the worst non-seed state.
-        worst_state = max(
-            (s for s in spec.states if s != seed_state),
-            key=lambda s: (clash_by_state.get(s, 0), mcs_rmsd_pocket.get(s, 0.0)),
-            default=seed_state,
-        )
+        # the candidate is as good as its worst state, the seed state included
+        worst_state = max(spec.states, key=lambda s: (clash_by_state.get(s, 0), mcs_rmsd_pocket.get(s, 0.0)))
         candidates.append(
             CoupledCandidate(
                 seed_state=seed_state,
@@ -1046,25 +991,15 @@ def run_coupled(
                     clash_by_state.get(worst_state, 0),
                 ),
                 complex_pdb_by_state=complex_by_state,
+                relaxed_by_state=relaxed_states,
             )
         )
 
-    # 4) Sort candidates: prefer (clash == 0 across all states), then lowest
-    # max-state mcs_rmsd_pocket, then lowest sum_affinity. The user-facing
-    # final candidate should always be the most "physically compatible" R/P
-    # pair — picking only by affinity could promote a candidate with a
-    # negative R affinity but a clashing P pose.
-    # Variant E (pose_selector == "reactive_distance"): re-rank by AAM-
-    # derived reactive-atom distance. To avoid noise-level re-ordering
-    # (= orf2 negative result 2026-05-12: 5 candidates with reactive_d
-    # spread 0.57 Å picked the structurally worst one), Variant E v2
-    # is GUARDED: re-rank only fires when max(rd) - min(rd) > guard_gap
-    # (default 1.0 Å). If the gap is below threshold, reactive_d is used
-    # only as a tie-breaker AFTER default (clash, mcs, aff) keys.
-    # Falls back to default ordering for candidates whose reactive_d cannot
-    # be computed (no bond_changes / missing map / no docked atoms).
+    # 4) Rank: fewest clashes, then smallest RMSD of the common atoms, then the sum of the affinities.
+    # With pose_selector "reactive_distance" the distances of the reacting atoms come first, but only
+    # if they differ by more than 1 A between the candidates; smaller differences only break ties.
     reactive_d_by_candidate: dict[int, float] = {}
-    reactive_d_guard_gap = 1.0  # Å, min spread for primary re-rank
+    reactive_d_guard_gap = 1.0
     if spec.pose_selector == "reactive_distance" and spec.map_json_path is not None:
         from .reactive_distance import compute_reactive_distance
         import math as _math
@@ -1074,7 +1009,7 @@ def run_coupled(
             for state, pdb in c.complex_pdb_by_state.items():
                 try:
                     rd = compute_reactive_distance(
-                        pdb, spec.map_json_path, state,
+                        pdb, spec.map_json_path, state, ligand_chain=chain,
                     )
                 except Exception:
                     rd = {"n_pairs": 0, "mean": float("nan")}
@@ -1091,11 +1026,7 @@ def run_coupled(
         rd_spread = max(rd_values) - min(rd_values)
         use_rd_primary = rd_spread > reactive_d_guard_gap
 
-    # Multipass (L5) with the default selector: the synthetic PDBQT is
-    # already ordered by the multipass combined score (affinity + NAC
-    # distance term), and ``candidates`` follows that MODEL order. Keep it:
-    # only the physical clash screen may move a candidate down; MCS RMSD and
-    # affinity must not overturn the NAC-aware order.
+    # Several gnina runs: the poses already are in the order of affinity and reactive distance. Keep it.
     preserve_multipass_order = multipass_active and spec.pose_selector == "default"
 
     def _rank_key(idx_and_c):
@@ -1119,69 +1050,8 @@ def run_coupled(
     indexed = list(enumerate(candidates))
     indexed.sort(key=_rank_key)
     candidates = [c for _, c in indexed]
-    final = candidates[0] if candidates else None
-
-    # 5) Write summary.json.
-    summary_path = spec.out_dir / "summary.json"
-    summary = {
-        "status": "success" if final is not None else "no_candidates",
-        "case": spec.case,
-        "states": spec.states,
-        "seed_state": spec.seed_state,
-        "bidirectional": spec.bidirectional,
-        "candidate_order": (
-            "multipass_combined_score" if preserve_multipass_order else spec.pose_selector
-        ),
-        "candidates": [
-            {
-                "rank": i + 1,
-                "seed_state": c.seed_state,
-                "affinity_by_state": c.affinity_by_state,
-                "mcs_rmsd_pocket": c.mcs_rmsd_pocket,
-                "mcs_rmsd_intrinsic": c.mcs_rmsd_intrinsic,
-                "clash_count": c.clash_count,
-                "status": c.status,
-                "complex_pdb_by_state": {
-                    s: str(p) for s, p in c.complex_pdb_by_state.items()
-                },
-                "total_score": score_total(c.affinity_by_state),
-            }
-            for i, c in enumerate(candidates)
-        ],
-        "final_candidate": (
-            {
-                "seed_state": final.seed_state,
-                "affinity_by_state": final.affinity_by_state,
-                "mcs_rmsd_pocket": final.mcs_rmsd_pocket,
-                "mcs_rmsd_intrinsic": final.mcs_rmsd_intrinsic,
-                "clash_count": final.clash_count,
-                "status": final.status,
-                "complex_pdb_by_state": {
-                    s: str(p) for s, p in final.complex_pdb_by_state.items()
-                },
-                "total_score": score_total(final.affinity_by_state),
-            }
-            if final is not None
-            else None
-        ),
-    }
-    summary_path.write_text(json.dumps(summary, indent=2))
-
-    # 6) Write `final_candidate_<state>_complex.pdb` shallow-layout shortcuts
-    # so the user does not have to dig into raw_output/ for the headline
-    # result.
-    if final is not None:
-        for state, path in final.complex_pdb_by_state.items():
-            shortcut = spec.out_dir / f"final_candidate_{state}_complex.pdb"
-            shutil.copyfile(path, shortcut)
-
-    return CoupledResult(
-        case=spec.case,
-        states=spec.states,
-        candidates=candidates,
-        final_candidate=final,
-        summary_json=summary_path,
-    )
+    return CoupledResult.write(spec, candidates, chain, order=(
+        "multipass_combined_score" if preserve_multipass_order else spec.pose_selector), failed=failed)
 
 
 # ---------------------------------------------------------------------------
@@ -1325,7 +1195,7 @@ def _pdbqt_coordinates_by_source(reference_mol, input_block: str, pose_block: st
     return coordinates
 
 
-def _sdf_row_coordinates(source_mol, template_pdb: Path, complex_pdb: Path):
+def _sdf_row_coordinates(source_mol, template_pdb: Path, complex_pdb: Path, ligand_chain: str = "X"):
     """Resolve final ligand coordinates by the names written from source rows."""
     template = [ln for ln in template_pdb.read_text().splitlines()
                 if ln.startswith(("ATOM", "HETATM")) and ln[76:78].strip() != "H"]
@@ -1334,7 +1204,7 @@ def _sdf_row_coordinates(source_mol, template_pdb: Path, complex_pdb: Path):
         raise ValueError("ligand PDB and SDF have different heavy-atom counts")
     final = {}
     for ln in complex_pdb.read_text().splitlines():
-        if ln.startswith(("ATOM", "HETATM")) and ln[21:22] == "X" and ln[76:78].strip() != "H":
+        if ln.startswith(("ATOM", "HETATM")) and ln[21:22] == ligand_chain and ln[76:78].strip() != "H":
             key = (ln[12:16], ln[76:78])
             if key in final:
                 raise ValueError("ambiguous ligand atom names in final complex")
@@ -1401,7 +1271,9 @@ def _gnina_pose_block_to_pdb(
             f.write(pdbqt_block)
             if "ENDMDL" not in pdbqt_block:
                 f.write("ENDMDL\n")
-        cmd = ["obabel", str(pdbqt_path), "-O", str(raw_pdb_path)]
+        from .gnina import obabel
+
+        cmd = [obabel(), str(pdbqt_path), "-O", str(raw_pdb_path)]
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if proc.returncode != 0 or not raw_pdb_path.exists():
             raise RuntimeError(
@@ -1438,683 +1310,114 @@ def _gnina_pose_block_to_pdb(
 _BACKBONE_NAMES = frozenset({"N", "CA", "C", "O", "OXT", "H", "HA", "H1", "H2", "H3"})
 
 
-def _heavy_xyz_from_pdb_text(
-    pdb_text: str,
-    *,
-    chain_filter: set[str] | None = None,
-    resname_filter: set[str] | None = None,
-) -> list[tuple[float, float, float]]:
-    """Return heavy-atom (x, y, z) tuples from a PDB text.
-
-    ``chain_filter`` / ``resname_filter`` (if set) restrict the returned atoms.
-    Hydrogens (element H, or atom-name starting with H) are skipped.
-    """
-    out: list[tuple[float, float, float]] = []
-    for line in pdb_text.splitlines():
-        if not (line.startswith("ATOM") or line.startswith("HETATM")):
-            continue
-        elem = line[76:78].strip().upper() or line[12:16].strip()[0:1].upper()
-        if elem == "H":
-            continue
-        if line[12:16].strip().startswith("H"):
-            continue
-        if chain_filter is not None and line[21:22] not in chain_filter:
-            continue
-        if resname_filter is not None and line[17:20].strip() not in resname_filter:
-            continue
-        try:
-            x = float(line[30:38]); y = float(line[38:46]); z = float(line[46:54])
-        except ValueError:
-            continue
-        out.append((x, y, z))
-    return out
-
-
-def _min_dist2_to_set(x: float, y: float, z: float,
-                     points: list[tuple[float, float, float]]) -> float:
-    """Return the squared min distance from (x, y, z) to any point in ``points``."""
-    if not points:
-        return float("inf")
-    best = float("inf")
-    for (px, py, pz) in points:
-        d2 = (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2
-        if d2 < best:
-            best = d2
-    return best
-
-
-def _chain_renumber_pdb_lines(
-    pdb_text: str,
-    *,
-    new_chain: str,
-    serial_offset: int = 0,
-    accept_record: callable = lambda line: True,
-) -> tuple[list[str], int]:
-    """Re-emit ATOM/HETATM lines with a new chain id + shifted serial.
-
-    Returns ``(lines, max_serial_after_shift)``. Lines that don't pass
-    ``accept_record`` are dropped. CONECT records are NOT processed here
-    (the NEB UFF caller rebuilds CONECT from obabel bond perception).
-    """
-    out: list[str] = []
-    max_serial = serial_offset
-    for line in pdb_text.splitlines():
-        if not (line.startswith("ATOM") or line.startswith("HETATM")):
-            continue
-        if not accept_record(line):
-            continue
-        try:
-            old_serial = int(line[6:11])
-        except ValueError:
-            continue
-        new_serial = old_serial + serial_offset
-        padded = line.ljust(80)
-        rewritten = (
-            padded[:6]
-            + f"{new_serial:>5d}"
-            + padded[11:21]
-            + new_chain
-            + padded[22:]
-        )
-        out.append(rewritten.rstrip() + "\n")
-        if new_serial > max_serial:
-            max_serial = new_serial
-    return out, max_serial
-
-
-def _chains_in_pdb(pdb_text: str) -> list[str]:
-    """Return the ordered list of unique chain ids in a PDB text."""
-    seen: list[str] = []
-    for line in pdb_text.splitlines():
-        if line.startswith(("ATOM", "HETATM")):
-            ch = line[21:22]
-            if ch.strip() and ch not in seen:
-                seen.append(ch)
-    return seen
-
-
-def _pick_free_chain(used: set[str]) -> str:
-    """Return first ASCII chain id NOT in ``used``. Walks A-Z then a-z then 0-9."""
-    for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789":
-        if c not in used:
-            return c
-    raise RuntimeError("ran out of PDB chain ids")
-
-
-def _build_chain_map(orig_chains: list[str], used: set[str]) -> dict[str, str]:
-    """Remap every original chain to a fresh chain id disjoint from ``used``."""
-    out: dict[str, str] = {}
-    used = set(used)
-    for c in orig_chains:
-        new = _pick_free_chain(used)
-        used.add(new)
-        out[c] = new
-    return out
-
-
-def uff_relax_pair_neb(
-    receptor_pdb: Path,
-    r_pose_pdb: Path,
-    p_pose_pdb: Path,
-    atom_pairs: list[tuple[int, int]],
-    non_reactive_pair_indices: list[int],
-    out_r_complex_pdb: Path,
-    out_p_complex_pdb: Path,
-    *,
-    pocket_center: tuple[float, float, float] | None = None,
-    pocket_radius_aa: float = 8.0,
-    outer_radius_aa: float | None = None,
-    restrain_all_mcs: bool = True,
-    ligand_resname: str = "UNL",
-    max_iters: int = 300,
-    spring_target_dist: float = 0.0,
-    restraint_k: float = 1.0,
-) -> tuple[Path, Path]:
-    """NEB-like dual UFF relax of R/P endpoints with inter-state restraints.
-
-    ``restraint_k`` (kcal/(mol·Å²)) records the requested spring constant
-    for inter-state distance restraints. The current OpenBabel UFF backend
-    hardcodes the per-constraint k=50000 in ``AddDistanceConstraint`` and
-    ignores this value; protein side-chain twin restraint is benign because
-    R/P start at identical coords. Ligand MCS-pair inter-state restraint is
-    DISABLED on the OBabel backend for this reason — see commit history for
-    2026-05-11 bond-compression incident on bezA / cqsB. RDKit-backed UFF
-    refactor (planned next iteration) will honor restraint_k via
-    ``ff.UFFAddDistanceConstraint(..., forceConstant=k)``.
-
-    Builds a mega-PDB carrying two receptor copies (chain A = R, chain B = P)
-    plus the two ligands (chain X = R, chain Y = P), then runs OpenBabel UFF
-    with:
-
-      - every protein backbone atom (chains A and B) fixed
-      - distance constraints (target = ``spring_target_dist``) between:
-          (a) every chain-A side-chain heavy atom and its chain-B twin
-              (= "same residue, same atom name" → R/P side chains move
-              together, the user's NEB analogue)
-          (b) every "non-reactive" MCS atom pair listed in
-              ``non_reactive_pair_indices`` (= R ligand atom in chain X
-              and its P counterpart in chain Y → bond-graph-distant atoms
-              stay aligned)
-
-    Reactive-center MCS atoms (i.e., pairs NOT listed in
-    ``non_reactive_pair_indices``) are intentionally left unrestrained
-    so the bond-change region can move freely.
-
-    Returns the two relaxed complex PDB paths. Falls back to a no-op
-    copy when obabel UFF fails (no force-field parameters for some
-    residue, mega-PDB too big, etc.).
-    """
+def openbabel_module():
+    """The Open Babel Python module, which the relaxation with UFF needs."""
     try:
-        from openbabel import openbabel as ob
-    except ImportError:
-        log.warning("uff_relax_pair_neb: openbabel not installed; skipping")
-        out_r_complex_pdb.write_text(r_pose_pdb.read_text())
-        out_p_complex_pdb.write_text(p_pose_pdb.read_text())
-        return out_r_complex_pdb, out_p_complex_pdb
-
-    receptor_text_full = receptor_pdb.read_text()
-    r_pose_text = r_pose_pdb.read_text()
-    p_pose_text = p_pose_pdb.read_text()
-
-    # ------------------------------------------------------------------
-    # Pocket extraction: residue is kept iff its closest heavy atom is within
-    # ``outer_radius`` of ANY ligand heavy atom (R or P pose, union). Single
-    # 3D ``pocket_center`` is not used for the distance basis — long ligands
-    # (e.g. GPP, 14 Å end-to-end) get partially dropped if a single point is
-    # used. ``pocket_center`` is retained only as a fallback when neither
-    # pose PDB has ligand atoms (which should not happen in practice).
-    # Within kept residues, atoms inside ``pocket_radius_aa`` of any ligand
-    # heavy atom are FREE during UFF (= inner shell); atoms in
-    # ``(pocket_radius_aa, outer_radius]`` act as FIXED boundary anchors.
-    # ------------------------------------------------------------------
-    outer_radius = outer_radius_aa if outer_radius_aa is not None else pocket_radius_aa + 4.0
-    ligand_coords = (
-        _heavy_xyz_from_pdb_text(r_pose_text)
-        + _heavy_xyz_from_pdb_text(p_pose_text)
-    )
-    if not ligand_coords and pocket_center is not None:
-        # Legacy fallback: synthesize a single-atom "ligand" at pocket_center.
-        ligand_coords = [tuple(pocket_center)]
-    if ligand_coords:
-        kept_resids: set[tuple[str, int]] = set()
-        outer_r2 = outer_radius * outer_radius
-        for line in receptor_text_full.splitlines():
-            if not (line.startswith("ATOM") or line.startswith("HETATM")):
-                continue
-            try:
-                x = float(line[30:38]); y = float(line[38:46]); z = float(line[46:54])
-            except ValueError:
-                continue
-            element = line[76:78].strip().upper() or line[12:16].strip()[0:1].upper()
-            if element == "H":
-                continue
-            if _min_dist2_to_set(x, y, z, ligand_coords) < outer_r2:
-                ch = line[21:22]
-                try:
-                    rs = int(line[22:26])
-                except ValueError:
-                    continue
-                kept_resids.add((ch, rs))
-        kept_lines: list[str] = []
-        for line in receptor_text_full.splitlines(keepends=True):
-            if not (line.startswith("ATOM") or line.startswith("HETATM")):
-                kept_lines.append(line)
-                continue
-            try:
-                rs = int(line[22:26])
-            except ValueError:
-                kept_lines.append(line)
-                continue
-            ch = line[21:22]
-            if (ch, rs) in kept_resids:
-                kept_lines.append(line)
-        receptor_text = "".join(kept_lines)
-        log.info(
-            "uff_relax_pair_neb (extract): kept %d residues within %.1f Å of any ligand heavy "
-            "atom (%d ligand atoms used); inner free radius = %.1f Å",
-            len(kept_resids), outer_radius, len(ligand_coords), pocket_radius_aa,
-        )
-    else:
-        receptor_text = receptor_text_full
-
-    # Multi-chain receptor support: discover original chains, keep R-copy on
-    # the originals, assign P-copy to a disjoint set of fresh chain ids, and
-    # pick non-overlapping single chain ids for R/P ligands.
-    orig_chains = _chains_in_pdb(receptor_text)
-    used: set[str] = set(orig_chains)
-    p_chain_map = _build_chain_map(orig_chains, used)
-    used |= set(p_chain_map.values())
-    r_lig_chain = _pick_free_chain(used)
-    used.add(r_lig_chain)
-    p_lig_chain = _pick_free_chain(used)
-    used.add(p_lig_chain)
-
-    def _rewrite_with_chain_map(
-        text: str, chain_map: dict[str, str], serial_offset: int
-    ) -> tuple[list[str], int]:
-        out: list[str] = []
-        max_serial = serial_offset
-        for line in text.splitlines():
-            if not (line.startswith("ATOM") or line.startswith("HETATM")):
-                continue
-            try:
-                old_serial = int(line[6:11])
-            except ValueError:
-                continue
-            new_serial = old_serial + serial_offset
-            padded = line.ljust(80)
-            new_ch = chain_map.get(padded[21:22], padded[21:22])
-            rewritten = (
-                padded[:6]
-                + f"{new_serial:>5d}"
-                + padded[11:21]
-                + new_ch
-                + padded[22:]
-            )
-            out.append(rewritten.rstrip() + "\n")
-            if new_serial > max_serial:
-                max_serial = new_serial
-        return out, max_serial
-
-    rec_A, max_A = _rewrite_with_chain_map(receptor_text, {c: c for c in orig_chains}, 0)
-    rec_B, max_B = _rewrite_with_chain_map(receptor_text, p_chain_map, max_A)
-    lig_X, max_X = _chain_renumber_pdb_lines(
-        r_pose_text, new_chain=r_lig_chain, serial_offset=max_B,
-        accept_record=lambda L: L.startswith(("ATOM", "HETATM")),
-    )
-    lig_Y, max_Y = _chain_renumber_pdb_lines(
-        p_pose_text, new_chain=p_lig_chain, serial_offset=max_X,
-        accept_record=lambda L: L.startswith(("ATOM", "HETATM")),
-    )
-
-    r_receptor_chains = set(orig_chains)
-    p_receptor_chains = set(p_chain_map.values())
-
-    mega_pdb = out_r_complex_pdb.with_suffix(".neb_mega.pdb")
-    mega_pdb.write_text("".join(rec_A) + "TER\n" + "".join(rec_B) + "TER\n" + "".join(lig_X) + "TER\n" + "".join(lig_Y) + "END\n")
-
-    obconv = ob.OBConversion()
-    obconv.SetInAndOutFormats("pdb", "pdb")
-    obmol = ob.OBMol()
-    if not obconv.ReadFile(obmol, str(mega_pdb)):
-        log.warning("uff_relax_pair_neb: obabel read failed on mega-PDB")
-        out_r_complex_pdb.write_text(r_pose_pdb.read_text())
-        out_p_complex_pdb.write_text(p_pose_pdb.read_text())
-        return out_r_complex_pdb, out_p_complex_pdb
-
-    # Map OBatom 1-based idx → (chain, resseq, atom_name, is_backbone)
-    ob_meta: dict[int, tuple[str, int, str, bool]] = {}
-    for ob_atom in ob.OBMolAtomIter(obmol):
-        res = ob_atom.GetResidue()
-        if res is None:
-            continue
-        chain = res.GetChain()
-        rs = res.GetNum()
-        name = res.GetAtomID(ob_atom).strip()
-        is_bb = name in _BACKBONE_NAMES
-        ob_meta[ob_atom.GetIdx()] = (chain, rs, name, is_bb)
-
-    by_chain_key: dict[tuple[str, int, str], int] = {}
-    for ob_idx, (chain, rs, name, _bb) in ob_meta.items():
-        by_chain_key[(chain, rs, name)] = ob_idx
-
-    # Residue-based classification within the extracted mega-PDB:
-    #   - "inner residue" = residue with at least one heavy atom within
-    #     pocket_radius_aa of pocket_center. Within an inner residue,
-    #     BACKBONE atoms are fixed and SIDE-CHAIN atoms (+ side-chain Hs)
-    #     are free. This matches the v2 semantics (full side-chain relax
-    #     for pocket residues) without splitting a side chain across
-    #     free / fixed atoms mid-residue.
-    #   - "boundary residue" = a residue kept by the outer_radius cut-out
-    #     but no atom inside the inner shell. Every atom is fixed (= acts
-    #     as anchor for the inner shell against the cut-out boundary).
-    #   - Atoms beyond outer_radius are not in the mega-PDB at all.
-    inner_residue_keys: set[tuple[str, int]] = set()
-    if ligand_coords:
-        r_inner_2 = pocket_radius_aa * pocket_radius_aa
-        for ob_atom in ob.OBMolAtomIter(obmol):
-            res = ob_atom.GetResidue()
-            if res is None or ob_atom.GetAtomicNum() == 1:
-                continue
-            if _min_dist2_to_set(ob_atom.GetX(), ob_atom.GetY(), ob_atom.GetZ(),
-                                  ligand_coords) < r_inner_2:
-                inner_residue_keys.add((res.GetChain(), res.GetNum()))
-
-    fixed: list[int] = []
-    for ob_idx, (chain, rs, name, is_bb) in ob_meta.items():
-        in_receptor = chain in r_receptor_chains or chain in p_receptor_chains
-        if not in_receptor:
-            continue  # ligand atoms never fixed
-        if (chain, rs) in inner_residue_keys:
-            # Inner residue: keep backbone fixed, side chain free.
-            if is_bb:
-                fixed.append(ob_idx)
-            continue
-        # Boundary residue (kept by outer_radius but no atom in inner) →
-        # every atom fixed.
-        fixed.append(ob_idx)
-
-    constraints = ob.OBFFConstraints()
-    for idx in fixed:
-        constraints.AddAtomConstraint(idx)
-
-    # (a) Side-chain twin restraint: every pocket side-chain atom in the
-    # R receptor paired with its (resseq, atom_name) twin in P receptor.
-    r_chain_to_p_chain = p_chain_map  # original chain -> P-copy chain
-    sc_restraints = 0
-    for ob_idx, (chain, rs, name, is_bb) in ob_meta.items():
-        if chain not in r_receptor_chains or is_bb:
-            continue
-        if (chain, rs) not in inner_residue_keys:
-            continue
-        p_chain = r_chain_to_p_chain.get(chain)
-        if p_chain is None:
-            continue
-        twin = by_chain_key.get((p_chain, rs, name))
-        if twin is None:
-            continue
-        constraints.AddDistanceConstraint(ob_idx, twin, spring_target_dist)
-        sc_restraints += 1
-
-    # (b) MCS-atom-pair restraint: every R-ligand atom ↔ P-ligand atom.
-    # With ``restrain_all_mcs=True`` (default per 2026-05-11 user proposal),
-    # we restrain every pair. With ``False``, only ``non_reactive_pair_indices``.
-    sorted(
-        [idx for idx, (ch, _rs, _n, _bb) in ob_meta.items() if ch == r_lig_chain
-         and obmol.GetAtom(idx).GetAtomicNum() != 1]
-    )
-    sorted(
-        [idx for idx, (ch, _rs, _n, _bb) in ob_meta.items() if ch == p_lig_chain
-         and obmol.GetAtom(idx).GetAtomicNum() != 1]
-    )
-    # ligand inter-state harmonic restraint DISABLED:
-    # OpenBabel's AddDistanceConstraint hard-codes spring k = 50000
-    # kcal/(mol·Å²) and there is no per-constraint weight API. With 19+
-    # ligand atom-pair springs at target dist = 0, the ligand bond network
-    # gets crushed (atom pairs collapse to 0.3-0.8 Å apart during the SD
-    # iterations) — verified 2026-05-11 across bezA / cqsB1 / cqsB2 / cqsB4.
-    # The protein-side side-chain twin restraint stays (= R/P receptors
-    # follow each other because they start at identical coords, so the
-    # k=50000 spring is benign — twins drift only mildly during UFF).
-    # mcs_rmsd_pocket now reports the natural Kabsch + UFF drift of P
-    # vs the seed pose, which IS the "drift-as-signal" report the plan
-    # asks for.
-    mcs_restraints = 0
-
-    ff = ob.OBForceField.FindForceField("UFF")
-    if ff is None or not ff.Setup(obmol, constraints):
-        log.warning("uff_relax_pair_neb: UFF setup failed")
-        out_r_complex_pdb.write_text(r_pose_pdb.read_text())
-        out_p_complex_pdb.write_text(p_pose_pdb.read_text())
-        return out_r_complex_pdb, out_p_complex_pdb
-    ff.SetConstraints(constraints)
-    ff.ConjugateGradients(max_iters)
-    energy = float(ff.Energy())
-    ff.GetCoordinates(obmol)
-    log.info(
-        "uff_relax_pair_neb: %d fixed, %d sidechain-twin restraints, %d MCS-pair restraints, "
-        "requested k=%.2f kcal/(mol·Å²) [openbabel backend hardcodes 50000 — see docstring], "
-        "final E = %.1f",
-        len(fixed), sc_restraints, mcs_restraints, restraint_k, energy,
-    )
-
-    # Split: write chain A + chain X = R complex, chain B + chain Y = P complex.
-    sink = ob.OBConversion()
-    sink.SetInAndOutFormats("pdb", "pdb")
-    relaxed_pdb_str = sink.WriteString(obmol)
-
-    def _split(out_pdb: Path, keep_chains: set[str], chain_rewrite: dict[str, str]) -> None:
-        """Keep ATOM/HETATM/CONECT for ``keep_chains`` and rewrite chain ids.
-
-        ``chain_rewrite`` maps original NEB chain -> output chain. Used to
-        standardize the output PDBs onto "chain A = receptor / chain X =
-        ligand" so downstream helpers (count_clashes,
-        _ligand_heavy_xyz_from_complex) work without knowing about the
-        NEB mega-PDB chain scheme.
-        """
-        kept_lines: list[str] = []
-        kept_serials: set[int] = set()
-        for line in relaxed_pdb_str.splitlines():
-            if line.startswith(("ATOM", "HETATM")):
-                ch = line[21:22]
-                if ch not in keep_chains:
-                    continue
-                new_ch = chain_rewrite.get(ch, ch)
-                padded = line.ljust(80)
-                rewritten = padded[:21] + new_ch + padded[22:]
-                kept_lines.append(rewritten.rstrip() + "\n")
-                try:
-                    kept_serials.add(int(line[6:11]))
-                except ValueError:
-                    pass
-        for line in relaxed_pdb_str.splitlines():
-            if line.startswith("CONECT"):
-                ts = line.split()[1:]
-                try:
-                    serials = [int(t) for t in ts]
-                except ValueError:
-                    continue
-                if all(s in kept_serials for s in serials):
-                    kept_lines.append(line + "\n")
-        out_pdb.write_text("".join(kept_lines) + "END\n")
-
-    # Split: R complex keeps R-receptor chains (originals) + R-ligand chain.
-    # P complex keeps P-receptor chains (rewritten back to originals) +
-    # P-ligand chain → rename to a standardized layout for downstream.
-    r_keep = set(orig_chains) | {r_lig_chain}
-    r_rewrite = {c: c for c in orig_chains}
-    r_rewrite[r_lig_chain] = "X"
-    p_keep = set(p_chain_map.values()) | {p_lig_chain}
-    p_rewrite = {p_chain_map[c]: c for c in orig_chains}  # reverse map
-    p_rewrite[p_lig_chain] = "X"
-    _split(out_r_complex_pdb, r_keep, r_rewrite)
-    _split(out_p_complex_pdb, p_keep, p_rewrite)
-    return out_r_complex_pdb, out_p_complex_pdb
+        from openbabel import openbabel
+    except ImportError as exc:
+        raise RuntimeError("the relaxation (--relax) needs the Python module of Open Babel; install it with "
+                           "`conda install -c conda-forge openbabel`") from exc
+    return openbabel
 
 
-def _aam_reactive_pair_indices(
-    atom_pairs: list[tuple[int, int]],
-    map_json_path: Path,
-    *,
-    radius: int = 2,
-) -> tuple[list[int], list[int]]:
-    """Classify atom_pairs into (non_reactive_indices, reactive_indices).
-
-    For each AAM map_num in bond_changes (forming/breaking), both
-    endpoints are reactive. Any MCS atom within ``radius`` bonds of a
-    reactive atom is also "near reactive" and not restrained. Returns
-    list of indices into ``atom_pairs``.
-
-    Falls back to "everything non-reactive except literal bond endpoints"
-    when graph-distance computation is unavailable.
-    """
-    import json as _json
-    from rdkit import Chem
-
-    try:
-        data = _json.loads(Path(map_json_path).read_text())
-    except (OSError, _json.JSONDecodeError):
-        return list(range(len(atom_pairs))), []
-
-    bond_changes = data.get("bond_changes", [])
-    mapped_smiles = data.get("mapped_smiles", {})
-    reactive_map_nums: set[int] = set()
-    for bc in bond_changes:
-        reactive_map_nums.update([int(bc["map_i"]), int(bc["map_j"])])
-
-    if not reactive_map_nums:
-        return list(range(len(atom_pairs))), []
-
-    sides = list(mapped_smiles.keys())
-    if not sides:
-        return list(range(len(atom_pairs))), []
-
-    # Walk graph distance on the R-side mapped SMILES Mol — both sides
-    # share the same map_num topology near the reactive region.
-    r_mol = Chem.MolFromSmiles(mapped_smiles[sides[0]])
-    if r_mol is None:
-        return list(range(len(atom_pairs))), []
-
-    # Inline: BFS on heavy mol for graph distance.
-    map_to_idx = {a.GetAtomMapNum(): a.GetIdx() for a in r_mol.GetAtoms() if a.GetAtomMapNum()}
-    near_map_nums: set[int] = set(reactive_map_nums)
-    frontier = list(reactive_map_nums)
-    for _ in range(radius):
-        next_frontier: list[int] = []
-        for m in frontier:
-            idx = map_to_idx.get(m)
-            if idx is None:
-                continue
-            for nb in r_mol.GetAtomWithIdx(idx).GetNeighbors():
-                nb_map = nb.GetAtomMapNum()
-                if nb_map and nb_map not in near_map_nums:
-                    near_map_nums.add(nb_map)
-                    next_frontier.append(nb_map)
-        frontier = next_frontier
-
-    # Now identify which atom_pairs correspond to near-reactive map_nums.
-    # We need: for each pair (r_sdf_row, p_sdf_row), figure out the map_num.
-    # The aam_map_to_atom_pairs function iterates common map_nums in sorted
-    # order, so pair index k corresponds to the k-th common map_num.
-    from ..aam.mapping import atom_map_to_idx
-
-    smi_a_mol = Chem.MolFromSmiles(mapped_smiles[sides[0]])
-    smi_b_mol = Chem.MolFromSmiles(mapped_smiles[sides[1]]) if len(sides) > 1 else smi_a_mol
-    if smi_a_mol is None or smi_b_mol is None:
-        return list(range(len(atom_pairs))), []
-    a_map = atom_map_to_idx(smi_a_mol)
-    b_map = atom_map_to_idx(smi_b_mol)
-    common = sorted(set(a_map) & set(b_map))
-
-    non_reactive_indices: list[int] = []
-    reactive_indices: list[int] = []
-    # atom_pairs may be shorter than common due to bridge filtering, but the
-    # ordering is preserved.
-    for k, _pair in enumerate(atom_pairs):
-        if k >= len(common):
-            non_reactive_indices.append(k)
-            continue
-        m = common[k]
-        if m in near_map_nums:
-            reactive_indices.append(k)
-        else:
-            non_reactive_indices.append(k)
-    return non_reactive_indices, reactive_indices
+def copy_moved_atoms(before: Path, after: Path, target: Path, ligand_chain: str) -> None:
+    """Give ``target`` the new positions of the receptor atoms that it has in common with ``before``."""
+    def lines(path):
+        return [ln for ln in Path(path).read_text().splitlines() if ln.startswith(("ATOM  ", "HETATM"))]
+    moved = {(a[12:27], a[30:54]): b[30:54] for a, b in zip(lines(before), lines(after), strict=True)
+             if a[21:22] != ligand_chain and a[30:54] != b[30:54]}
+    out = []
+    for ln in Path(target).read_text().splitlines():
+        new = moved.get((ln[12:27], ln[30:54])) if ln.startswith(("ATOM  ", "HETATM")) else None
+        out.append(ln[:30] + new + ln[54:] if new else ln)
+    Path(target).write_text("\n".join(out) + "\n")
 
 
-def uff_relax_pocket_complex(
+def uff_relax_complex(
     complex_pdb: Path,
     out_pdb: Path,
     *,
-    max_iters: int = 300,
     ligand_chain: str = "X",
-    pocket_radius_aa: float = 8.0,
-    outer_radius_aa: float | None = None,
-) -> Path:
-    """OpenBabel UFF minimize on a full complex PDB with pocket-only relax.
+    inner_radius_aa: float = 8.0,
+    outer_radius_aa: float = 12.0,
+    max_iters: int = 300,
+) -> bool:
+    """Relax the ligand and the side chains around it with UFF (Open Babel).
 
-    Pocket = residues with any heavy atom within ``outer_radius_aa`` of any
-    ligand heavy atom (chain ``ligand_chain``). Within the pocket:
+    The residues within ``outer_radius_aa`` of the ligand are minimized. Free are
+    the ligand and the side chains with an atom within ``inner_radius_aa`` of it;
+    the backbone, cofactors, metals and the outer shell are fixed.
 
-      - inner residues (any heavy atom < ``pocket_radius_aa`` of a ligand
-        heavy atom): backbone fixed, side-chain free
-      - shell residues (in the band ``[pocket_radius_aa, outer_radius_aa)``):
-        every atom fixed (boundary anchor)
-      - residues beyond ``outer_radius_aa`` from every ligand atom: every
-        atom fixed (their coords cannot move, and removing them would break
-        the OBabel topology so they remain in the molecule but are pinned)
-
-    Ligand chain ``ligand_chain`` atoms are never fixed.
-
-    Returns the relaxed PDB path. Falls back to returning the input PDB
-    unchanged when UFF parameters cannot be assigned (= force field
-    setup fails) so callers always get a usable file.
+    Only coordinates change: they are written back into a copy of the complex,
+    which keeps every residue, bond and record. Returns False, with an unchanged
+    copy, if UFF cannot be set up.
     """
-    try:
-        from openbabel import openbabel as ob
-    except ImportError:
-        log.warning("uff_relax_pocket: openbabel not installed; skipping")
-        out_pdb.write_text(complex_pdb.read_text())
-        return out_pdb
+    import numpy as np
 
-    obconv = ob.OBConversion()
-    obconv.SetInAndOutFormats("pdb", "pdb")
-    obmol = ob.OBMol()
-    if not obconv.ReadFile(obmol, str(complex_pdb)):
-        log.warning("uff_relax_pocket: obabel read failed on %s", complex_pdb)
-        out_pdb.write_text(complex_pdb.read_text())
-        return out_pdb
+    ob = openbabel_module()
+    text = Path(complex_pdb).read_text().splitlines()
 
-    outer_radius = outer_radius_aa if outer_radius_aa is not None else pocket_radius_aa + 4.0
-    ligand_coords = _heavy_xyz_from_pdb_text(
-        complex_pdb.read_text(), chain_filter={ligand_chain}
-    )
-    inner_r2 = pocket_radius_aa * pocket_radius_aa
+    def is_atom(ln):
+        return ln.startswith(("ATOM  ", "HETATM"))
 
-    inner_resids: set[tuple[str, int]] = set()
-    if ligand_coords:
-        for ob_atom in ob.OBMolAtomIter(obmol):
-            res = ob_atom.GetResidue()
-            if res is None or ob_atom.GetAtomicNum() == 1:
-                continue
-            if res.GetChain() == ligand_chain:
-                continue
-            if _min_dist2_to_set(ob_atom.GetX(), ob_atom.GetY(), ob_atom.GetZ(),
-                                  ligand_coords) < inner_r2:
-                inner_resids.add((res.GetChain(), res.GetNum()))
+    def xyz(ln):
+        return float(ln[30:38]), float(ln[38:46]), float(ln[46:54])
 
-    fixed_indices: list[int] = []
-    for ob_atom in ob.OBMolAtomIter(obmol):
-        res = ob_atom.GetResidue()
-        if res is None:
+    def is_hydrogen(ln):
+        return (ln[76:78].strip() or ln[12:16].strip().lstrip("0123456789")[:1]).upper() in {"H", "D"}
+
+    def unchanged(why: str) -> bool:
+        log.warning("%s; %s is not relaxed", why, Path(complex_pdb).name)
+        Path(out_pdb).write_text(Path(complex_pdb).read_text())
+        return False
+    ligand = np.array([xyz(ln) for ln in text if is_atom(ln) and ln[21:22] == ligand_chain and not is_hydrogen(ln)])
+    if not len(ligand):
+        raise ValueError(f"no ligand on chain {ligand_chain!r} in {complex_pdb}")
+    reach: dict[str, float] = {}
+    for ln in text:
+        if is_atom(ln) and not is_hydrogen(ln):
+            d = float(np.linalg.norm(ligand - np.array(xyz(ln)), axis=1).min())
+            reach[ln[17:27]] = min(d, reach.get(ln[17:27], d))
+    # the pocket as a PDB of its own, with every residue under its own number
+    rows, lines, fixed, new_serial = [], [], [], {}
+    number, previous = 0, None
+    for n, ln in enumerate(text):
+        if not is_atom(ln) or reach.get(ln[17:27], float("inf")) > outer_radius_aa:
             continue
-        chain = res.GetChain()
-        if chain == ligand_chain:
-            continue  # ligand never fixed
-        name = res.GetAtomID(ob_atom).strip()
-        rs = res.GetNum()
-        if not ligand_coords:
-            # legacy: fix backbone everywhere when no ligand reference
-            if name in _BACKBONE_NAMES:
-                fixed_indices.append(ob_atom.GetIdx())
-            continue
-        # ligand_coords available: pocket classification
-        if (chain, rs) in inner_resids:
-            # inner: backbone fixed, side-chain free
-            if name in _BACKBONE_NAMES:
-                fixed_indices.append(ob_atom.GetIdx())
-            continue
-        # shell / outer: check whether any heavy atom of this residue is in
-        # outer band — if yes, fix every atom (shell anchor); if no, also fix
-        # (outer-outer, fully frozen).
-        fixed_indices.append(ob_atom.GetIdx())
-
-    ff = ob.OBForceField.FindForceField("UFF")
-    if ff is None or not ff.Setup(obmol):
-        log.warning("uff_relax_pocket: UFF setup failed on %s", complex_pdb)
-        out_pdb.write_text(complex_pdb.read_text())
-        return out_pdb
-    for idx in fixed_indices:
-        ff.SetFixAtom(idx)
-    ff.ConjugateGradients(max_iters)
-    energy = float(ff.Energy())
-    ff.GetCoordinates(obmol)
-    log.info(
-        "uff_relax_pocket: %s, %d inner residues (ligand-atom basis, inner < %.1f Å, "
-        "outer < %.1f Å), %d atoms fixed, %d max_iters, final E = %.1f kcal/mol",
-        complex_pdb.name,
-        len(inner_resids),
-        pocket_radius_aa,
-        outer_radius,
-        len(fixed_indices),
-        max_iters,
-        energy,
-    )
-
-    if not obconv.WriteFile(obmol, str(out_pdb)):
-        log.warning("uff_relax_pocket: obabel write failed; returning input")
-        out_pdb.write_text(complex_pdb.read_text())
-    return out_pdb
+        if ln[17:27] != previous:
+            previous, number = ln[17:27], number + 1
+        rows.append(n)
+        new_serial[int(ln[6:11])] = len(rows)
+        padded = ln.ljust(80)
+        lines.append(f"{padded[:6]}{len(rows):5d}{padded[11:16]} {padded[17:20]} A{number:4d} {padded[27:]}")
+        if ln[21:22] != ligand_chain and (ln[12:16].strip() in _BACKBONE_NAMES or ln.startswith("HETATM")
+                                          or reach[ln[17:27]] >= inner_radius_aa):
+            fixed.append(len(rows))
+    conect = []
+    for ln in text:
+        if ln.startswith("CONECT"):
+            serials = [new_serial.get(int(ln[i:i + 5])) for i in range(6, len(ln.rstrip()), 5) if ln[i:i + 5].strip()]
+            if serials and serials[0] and any(serials[1:]):
+                conect.append("CONECT" + "".join(f"{x:5d}" for x in serials if x))
+    conversion, mol = ob.OBConversion(), ob.OBMol()
+    conversion.SetInFormat("pdb")
+    if not conversion.ReadString(mol, "\n".join([*lines, "TER", *conect, "END"]) + "\n") or mol.NumAtoms() != len(rows):
+        return unchanged("Open Babel could not read the pocket")
+    constraints = ob.OBFFConstraints()
+    for i in fixed:
+        constraints.AddAtomConstraint(i)
+    force_field = ob.OBForceField.FindForceField("UFF")
+    if force_field is None or not force_field.Setup(mol, constraints):
+        return unchanged("UFF has no parameters for the pocket")
+    force_field.SetConstraints(constraints)
+    force_field.ConjugateGradients(max_iters)
+    force_field.GetCoordinates(mol)
+    for i, n in enumerate(rows, start=1):
+        atom, ln = mol.GetAtom(i), text[n]
+        text[n] = f"{ln[:30]}{atom.GetX():8.3f}{atom.GetY():8.3f}{atom.GetZ():8.3f}{ln[54:]}"
+    Path(out_pdb).write_text("\n".join(text) + "\n")
+    log.info("%s: %d atoms relaxed with UFF, %d fixed", Path(complex_pdb).name, len(rows) - len(fixed), len(fixed))
+    return True
 
 
 def uff_relax_ligand_with_mcs_fixed(
@@ -2197,49 +1500,3 @@ def _rdkit_mol_to_pdb(
             out_lines.append(line)
     out_lines.append("ENDMDL\n")
     Path(out_pdb).write_text("".join(out_lines))
-
-
-def _ligand_heavy_xyz_from_complex(
-    complex_pdb: Path, ligand_chain: str = "X"
-) -> list[tuple[float, float, float]]:
-    """Heavy-atom xyz list of the ligand chain only, in file order."""
-    out: list[tuple[float, float, float]] = []
-    with open(complex_pdb) as f:
-        for line in f:
-            if not (line.startswith("ATOM") or line.startswith("HETATM")):
-                continue
-            if line[21:22] != ligand_chain:
-                continue
-            element = line[76:78].strip().upper()
-            if not element:
-                element = line[12:16].strip()[0:1].upper()
-            if element == "H":
-                continue
-            try:
-                out.append(
-                    (float(line[30:38]), float(line[38:46]), float(line[46:54]))
-                )
-            except ValueError:
-                continue
-    return out
-
-
-def _heavy_xyz_from_pdb(pdb_path: Path) -> list[tuple[float, float, float]]:
-    """Heavy-atom xyz list from a single-MODEL PDB, in file order."""
-    out: list[tuple[float, float, float]] = []
-    with open(pdb_path) as f:
-        for line in f:
-            if not (line.startswith("ATOM") or line.startswith("HETATM")):
-                continue
-            element = line[76:78].strip().upper()
-            if not element:
-                element = line[12:16].strip()[0:1].upper()
-            if element == "H":
-                continue
-            try:
-                out.append(
-                    (float(line[30:38]), float(line[38:46]), float(line[46:54]))
-                )
-            except ValueError:
-                continue
-    return out

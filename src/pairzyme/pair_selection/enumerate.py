@@ -15,6 +15,8 @@ from typing import Iterable, Iterator
 
 import numpy as np
 
+from ..validation.structure_io import decode_pdb_number
+
 
 @dataclass
 class PoseRecord:
@@ -66,7 +68,7 @@ def _atom_key(line: str) -> AtomKey:
     if not name or not residue or not element or not element.isalpha():
         raise ValueError("atom correspondence: missing/invalid atom name, residue or element/isotope")
     try:
-        int(residue)
+        residue = str(decode_pdb_number(line[22:26]))
     except ValueError as exc:
         raise ValueError("atom correspondence: invalid residue number") from exc
     return line[21:22], residue, line[26:27], name, line[16:17], element

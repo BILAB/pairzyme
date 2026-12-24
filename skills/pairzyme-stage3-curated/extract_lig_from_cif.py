@@ -1,22 +1,10 @@
-"""§2. AF3 CIF からの cofactor 復元.
+"""Take a ligand out of the CIF of an AF3 prediction and add it to a complex.
 
-`pairzyme build` の collect step は coupled.yaml の state_composition
-から substrate 1 つを UNL として置き、第 2 entity を static として保持。
-**3 つ目以上の non-protein entity は drop される** (cqsB4 で DMA 消失、
-cqsB1 で HBS 消失の真因)。
+``pairzyme predict --steps collect`` keeps one ligand and the usual cofactors; the CIF of
+the prediction has all of them. The ligand is found by its number of heavy atoms.
 
-AF3 raw CIF (`predict_af3/runs/<case>_<state>_seed<n>/<lc>/seed-<n>_sample-0/model.cif`)
-には全 entity が LIG_B / LIG_C / MG 等として placed されている。target heavy
-count で同定して PDB HETATM 行を抽出し、docked complex に inject する。
-
-Usage:
-    python extract_lig_from_cif.py \\
-        --cif <AF3-CIF> \\
-        --target-heavy 14 \\
-        --target-resname DMA \\
-        --chain D \\
-        --inject-into <docked-R-complex.pdb> \\
-        --out <out.pdb>
+  python extract_lig_from_cif.py --cif model.cif --target-heavy 14 --target-resname COS \\
+      --chain D --inject-into complex_R.pdb --out complex_R_full.pdb
 """
 from __future__ import annotations
 

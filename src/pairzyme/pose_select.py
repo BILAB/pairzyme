@@ -95,18 +95,27 @@ def smiles_graph(
     return sorted(bonds), charges
 
 
+# usual lengths (A) of single, double and triple bonds between heavy atoms
+_USUAL_LENGTH = {
+    ("C", "C"): (1.52, 1.34, 1.20), ("C", "N"): (1.46, 1.29, 1.16), ("C", "O"): (1.42, 1.22, 1.13),
+    ("N", "N"): (1.42, 1.25, 1.10), ("N", "O"): (1.40, 1.22), ("O", "P"): (1.60, 1.49), ("O", "S"): (1.60, 1.45),
+    ("C", "S"): (1.81, 1.66), ("N", "P"): (1.65, 1.57), ("N", "S"): (1.63, 1.52), ("P", "S"): (2.08, 1.95),
+}
+
+
 def match_smiles(
     elems: list[str], xyz: np.ndarray, smiles: str | Chem.Mol, multiplier: float = 1.30,
+    known: dict[int, int] | None = None,
 ) -> tuple[Chem.Mol, list[int]]:
     """Match the molecule ``smiles`` onto atoms ``elems``/``xyz``.
 
     Returns the Kekule molecule and, per atom of it, the index in ``elems``.
     Heavy atoms are matched as a subgraph of the distance-based candidate
     graph (extra close contacts are allowed and ignored). Atoms that the plain
-    graph cannot tell apart (P=O and P-OH) are told apart by their hydrogens,
-    so among the matches the H counts decide first and the summed bond length
-    second. If there are hydrogens, their number per heavy atom must agree
-    with the SMILES.
+    graph cannot tell apart (P=O and P-OH, or C=O and C-OH) are told apart by
+    their hydrogens first and then by how well the distances fit the bond
+    orders. If there are hydrogens, their number per heavy atom must agree with
+    the SMILES. ``known`` fixes atoms: {atom of the SMILES: index in ``elems``}.
     """
     ref = Chem.Mol(smiles) if isinstance(smiles, Chem.Mol) else Chem.MolFromSmiles(smiles)
     if ref is None:
@@ -118,14 +127,22 @@ def match_smiles(
         raise BondAssignError(
             f"heavy-atom count {len(heavy)} != SMILES heavy-atom count {ref.GetNumAtoms()}")
     cand = _candidate_graph([elems[i] for i in heavy], xyz[heavy], multiplier)
-    matches = cand.GetSubstructMatches(_plain_template(ref), uniquify=False, maxMatches=2000)
+    matches = cand.GetSubstructMatches(_plain_template(ref), uniquify=False, maxMatches=2000 if not known else 100000)
+    if known:
+        matches = [m for m in matches if all(heavy[m[i]] == k for i, k in known.items())]
     if not matches:
         raise BondAssignError("SMILES bond graph not found among close heavy-atom pairs")
     hxyz = xyz[heavy]
 
-    def length(m):
-        return sum(float(np.linalg.norm(hxyz[m[b.GetBeginAtomIdx()]] - hxyz[m[b.GetEndAtomIdx()]]))
-                   for b in ref.GetBonds())
+    usual = []
+    for b in ref.GetBonds():
+        pair = tuple(sorted((b.GetBeginAtom().GetSymbol(), b.GetEndAtom().GetSymbol())))
+        by_order, order = _USUAL_LENGTH.get(pair, ()), int(b.GetBondTypeAsDouble())
+        usual.append((b.GetBeginAtomIdx(), b.GetEndAtomIdx(), by_order[order - 1] if 0 < order <= len(by_order) else None))
+
+    def misfit(m):
+        d = [float(np.linalg.norm(hxyz[m[i]] - hxyz[m[j]])) for i, j, _ in usual]
+        return (round(sum((x - want) ** 2 for x, (_, _, want) in zip(d, usual) if want), 6), round(sum(d), 6))
 
     near: dict[int, int] = {}
     for h in hyd:
@@ -141,7 +158,7 @@ def match_smiles(
     def h_mismatch(m):
         return sum(got[k] != want[i] for i, k in enumerate(m)) if hyd else 0
 
-    best = min(matches, key=lambda m: (h_mismatch(m), round(length(m), 6)))
+    best = min(matches, key=lambda m: (h_mismatch(m), misfit(m)))
     if h_mismatch(best):
         raise BondAssignError(
             f"H count differs from the SMILES at {h_mismatch(best)} heavy atom(s)")
@@ -203,13 +220,16 @@ def _xyz(line: str) -> np.ndarray:
 
 def receptor_atom(rec_lines: list[str], spec: str) -> np.ndarray:
     """``RESNAME:ATOM`` (or ``CHAIN:RESSEQ:ATOM``) -> coordinates; must be unique."""
+    from .validation.qmmm_oracle import parse_residue_id, residue_id
+
     parts = spec.split(":")
     if len(parts) == 2:
         hits = [ln for ln in rec_lines
                 if ln[17:20].strip() == parts[0] and ln[12:16].strip() == parts[1]]
     elif len(parts) == 3:
-        hits = [ln for ln in rec_lines if ln[21].strip() == parts[0]
-                and ln[22:26].strip() == parts[1] and ln[12:16].strip() == parts[2]]
+        chain, number, icode = parse_residue_id(":".join(parts[:2]))
+        label = f"{chain}:{number}{icode}"
+        hits = [ln for ln in rec_lines if residue_id(ln) == label and ln[12:16].strip() == parts[2]]
     else:
         raise ValueError(f"atom spec must be RES:ATOM or CHAIN:RESSEQ:ATOM, got {spec!r}")
     if len(hits) != 1:
@@ -225,7 +245,7 @@ def _angle(a, b, c) -> float:
 def scan_poses(
     pose_files: list[str], receptor_pdb: Path, receptor_spec: str, ligand_smarts: str,
     angle_spec: str | None = None, angle_ligand_index: int | None = None,
-) -> tuple[list[dict], dict[tuple[int, int], Pose]]:
+) -> tuple[list[dict], dict[tuple[str, int, int], Pose]]:
     """Measure every pose. Row keys: seed, mode, affinity, distance, angle, clearance.
 
     The angle is ``angle_spec`` atom - receptor atom ... ligand atom (vertex on
@@ -235,12 +255,17 @@ def scan_poses(
     """
     if angle_spec and angle_ligand_index is not None:
         raise ValueError("give either a receptor angle atom or a ligand angle index, not both")
-    rec = [ln for ln in receptor_pdb.read_text().splitlines() if ln.startswith(("ATOM", "HETATM"))]
+    from .receptor.curator import _resolve_altlocs
+    from .validation.structure_check import METAL_CLASH_A, is_metal_donor_pair
+    from .validation.structure_io import pdb_element, read_as_pdb_text
+
+    rec = [ln for ln in _resolve_altlocs(read_as_pdb_text(receptor_pdb))[0].splitlines()
+           if ln.startswith(("ATOM", "HETATM")) and pdb_element(ln) not in {"H", "D"}]
     r_at = receptor_atom(rec, receptor_spec)
     a_at = receptor_atom(rec, angle_spec) if angle_spec else None
-    # clearance counts every receptor heavy atom (protein, cofactors, metal
-    # ions), as validate's clash check does
-    prot = np.array([_xyz(ln) for ln in rec if ln[76:78].strip().upper() != "H"])
+    prot = np.array([_xyz(ln) for ln in rec])
+    receptor_elements = np.array([pdb_element(ln) for ln in rec])
+    masks = {el: receptor_elements == el for el in set(receptor_elements)}
     patt = Chem.MolFromSmarts(ligand_smarts)
     if patt is None:
         raise ValueError(f"cannot parse SMARTS {ligand_smarts!r}")
@@ -265,24 +290,36 @@ def scan_poses(
                 angle = max(_angle(r_at, lig, pos[h[angle_ligand_index]]) for h in hits if h[0] == i_lig)
             else:
                 angle = None
+            distances = np.linalg.norm(pos[:, None] - prot[None], axis=2)
+            donor_pairs = np.zeros(distances.shape, dtype=bool)
+            for i, atom in enumerate(p.mol.GetAtoms()):
+                for el, mask in masks.items():
+                    if is_metal_donor_pair(atom.GetSymbol().upper(), el):
+                        donor_pairs[i] |= mask
+            other = distances[~donor_pairs]
             rows.append({
+                "file": str(p.path),
                 "seed": p.seed, "mode": p.mode, "affinity": p.affinity,
                 "distance": float(np.linalg.norm(lig - r_at)),
                 "angle": angle,
-                "clearance": float(np.min(np.linalg.norm(pos[:, None] - prot[None], axis=2))),
+                "clearance": float(distances.min()),
+                "noncoordination_clearance": float(other.min()) if other.size else None,
+                "coordination_clash": bool(np.any(distances[donor_pairs] <= METAL_CLASH_A)),
             })
-            by_key[(p.seed, p.mode)] = p
+            by_key[(str(p.path), p.seed, p.mode)] = p
     return rows, by_key
 
 
 def keep(r: dict, max_distance: float, min_clearance: float, max_affinity: float) -> bool:
-    return (r["distance"] <= max_distance and r["clearance"] >= min_clearance
+    clearance = r.get("noncoordination_clearance", r["clearance"])
+    return (r["distance"] <= max_distance and not r.get("coordination_clash")
+            and (clearance is None or clearance > min_clearance)
             and r["affinity"] <= max_affinity)
 
 
 def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: str,
            max_affinity: float = 0.0) -> dict | None:
-    """Among poses within ``max_distance``, with clearance >= ``min_clearance``
+    """Among poses within ``max_distance``, with clearance above ``min_clearance``
     and gnina affinity <= ``max_affinity`` (0: drop poses scored as repulsive).
 
     rank: ``angle`` (largest angle first), ``distance`` (shortest first) or
@@ -323,7 +360,10 @@ def write_complex(
         if a.GetIdx() >= pose.mol.GetNumAtoms():
             nh += 1
             names[a.GetIdx()] = f"H{nh}"
-    text = receptor_pdb.read_text().splitlines()
+    from .receptor.curator import _resolve_altlocs
+    from .validation.structure_io import read_as_pdb_text
+
+    text = _resolve_altlocs(read_as_pdb_text(receptor_pdb))[0].splitlines()
     rec = [ln for ln in text if ln.startswith(("ATOM", "HETATM"))]
     if any(ln[21:22] == chain for ln in rec):
         raise ValueError(f"receptor already has a chain {chain!r}; pass another --chain for the ligand")

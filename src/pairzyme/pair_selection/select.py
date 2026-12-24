@@ -2,14 +2,14 @@
 
 For N_R × N_P pairs the cross-product can reach 10^6 candidates. We keep
 only the K best by score using :class:`heapq`. The heap stores
-``(-score, sequence_id, payload)`` so that the worst element is the heap
+``(-score, -sequence_id, payload)`` so that the worst element is the heap
 root; popping yields the K best in descending-score order.
 """
 
 from __future__ import annotations
 
 import heapq
-import itertools
+import math
 from typing import Callable, Iterable, TypeVar
 
 T = TypeVar("T")
@@ -28,19 +28,16 @@ def select_top_k(
     """
     if k <= 0:
         return []
-    counter = itertools.count()
     heap: list[tuple[float, int, T]] = []
-    for item in items:
+    for index, item in enumerate(items):
         s = float(score_fn(item))
-        if s != s:  # NaN
+        if not math.isfinite(s):
             continue
         # We want the K smallest; use a max-heap over negative score.
-        entry = (-s, next(counter), item)
+        entry = (-s, -index, item)
         if len(heap) < k:
             heapq.heappush(heap, entry)
         else:
             # heap[0] is the worst (largest score); push & pop maintains size.
             heapq.heappushpop(heap, entry)
-    out = [item for _neg, _i, item in heap]
-    out.sort(key=score_fn)
-    return out
+    return [item for _, _, item in sorted(heap, reverse=True)]

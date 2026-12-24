@@ -57,7 +57,7 @@ def preflight_cli(mode: str, run_config: Path | None) -> None:
 @click.option("--smiles", default=None, help="reference SMILES of the ligand")
 @click.option("--ligand-chain", default="X", show_default=True)
 @click.option("--ligand-resseq", default=None,
-              help="residue number (with insertion code) of the ligand, when its chain holds several molecules")
+              help="ligand residue as CHAIN:RESSEQ, including its insertion code")
 @click.option("--components", type=click.Path(path_type=Path, exists=True), default=None,
               help="components.json of a build with several molecules; checks every one (instead of --smiles)")
 @click.option("--state", default=None, help="state of --components that the complex shows, e.g. R")
@@ -127,6 +127,127 @@ def mdflow_restraints_cli(input_dir: Path, prepared: Path, config: Path | None) 
     click.echo(json.dumps(result, indent=2))
 
 
+def _given_map(mapped: str) -> str:
+    """Check the map numbers that the user wrote: unique on each side, and the same element on both."""
+    from rdkit import Chem
+
+    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>")]
+    if len(sides) != 2 or None in sides:
+        raise click.ClickException("--mapper given needs a valid reaction SMILES with map numbers")
+    elements = []
+    for name, mol in zip(("reactant", "product"), sides):
+        atoms = [a for a in mol.GetAtoms() if a.GetAtomMapNum()]
+        element = {a.GetAtomMapNum(): (a.GetSymbol(), a.GetIsotope()) for a in atoms}
+        if len(element) != len(atoms):
+            raise click.ClickException(f"--mapper given: a map number occurs twice on the {name} side")
+        elements.append(element)
+    common = elements[0].keys() & elements[1].keys()
+    if not common:
+        raise click.ClickException("--mapper given: the reaction SMILES has no map numbers")
+    wrong = sorted(m for m in common if elements[0][m] != elements[1][m])
+    if wrong:
+        raise click.ClickException(f"--mapper given: map number(s) {wrong} belong to different elements on the two sides")
+    return mapped
+
+
+def _number_all_atoms(mapped: str) -> str:
+    """Give atoms without a partner a map number of their own.
+
+    In a reaction SMILES without the co-substrate, the bond to the atom that comes from it is
+    then among the bonds that form.
+    """
+    from rdkit import Chem
+
+    sides = [Chem.MolFromSmiles(s) for s in mapped.split(">>", 1)]
+    if None in sides or all(a.GetAtomMapNum() for m in sides for a in m.GetAtoms()):
+        return mapped
+    number = max(a.GetAtomMapNum() for m in sides for a in m.GetAtoms())
+    for mol in sides:
+        for atom in mol.GetAtoms():
+            if not atom.GetAtomMapNum():
+                number += 1
+                atom.SetAtomMapNum(number)
+    return ">>".join(Chem.MolToSmiles(m) for m in sides)
+
+
+def _map_payload(reaction_smiles: str, mapper: str) -> dict:
+    """The atom map of a reaction, as written by `map` and used by `build`."""
+    from .aam.bond_changes import extract_bond_changes
+
+    extra: dict = {}
+    if mapper == "given":
+        mapped, confidence = _given_map(reaction_smiles), 1.0
+    elif mapper == "rxnmapper":
+        from .aam.rxnmapper_wrap import map_reaction
+
+        result = map_reaction(reaction_smiles)
+        mapped, confidence = result.mapped_rxn, result.confidence
+    elif mapper == "slap":
+        try:
+            from slapmapper.aam import SlapAAM  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise click.ClickException("--mapper slap needs SLAPMapper: https://github.com/shin1koda/slap-mapper") from exc
+
+        slap = SlapAAM(binary=True)
+        slap.map_smiles(reaction_smiles)
+        if not slap.results:
+            raise click.ClickException("SLAPMapper returned no mapping; check the reaction SMILES")
+        mapped = slap.results[0]["smiles"]
+        # SLAPMapper gives a cost and no probability
+        confidence = 1.0 / (1.0 + float(slap.results[0].get("val", 0)) / 10.0)
+    elif mapper == "mcs":
+        from .aam.mcs_mapper import map_reaction_mcs
+
+        result = map_reaction_mcs(reaction_smiles)
+        mapped, confidence = result.mapped_rxn, result.confidence
+        extra["alternatives"] = result.alternatives
+        if result.n_unmapped:
+            click.echo(f"map: {result.n_unmapped} heavy atoms have no partner; add the missing molecules "
+                       "(leaving group, water) to the reaction SMILES", err=True)
+        if result.alternatives:
+            click.echo(f"map: {len(result.alternatives)} other mappings change as few bonds; the structures alone do "
+                       "not decide between them. Compare `bond_changes` with the known mechanism and take the "
+                       "right one from `alternatives`", err=True)
+    else:
+        from .aam.auto_mapper import map_reaction_auto
+
+        result = map_reaction_auto(reaction_smiles)
+        mapped, confidence = result.mapped_rxn, result.confidence
+        for warning in result.warnings:
+            click.echo(f"map: {warning}", err=True)
+        if result.ensemble_status != "unanimous":
+            click.echo(f"map: the mappers do not agree ({result.n_agree} of 3 give the first mapping); compare "
+                       "`mappings` with the known mechanism", err=True)
+        extra = {
+            "ensemble_status": result.ensemble_status,
+            "n_agree": result.n_agree,
+            "n_backends_consistent": result.n_backends_consistent,
+            "warnings": result.warnings,
+            "mappings": [{
+                "mapped_rxn": m.mapped_rxn,
+                "bond_changes": m.bond_changes,
+                "confidence": m.confidence,
+                "source_mapper": m.source_mapper,
+                "source_mode": m.source_mode,
+                "signature": list(m.signature),
+            } for m in result.mappings],
+            "per_backend": result.per_backend,
+        }
+    mapped = _number_all_atoms(mapped)
+    reactant, product = mapped.split(">>", 1)
+    return {
+        "input": reaction_smiles,
+        "mapped_rxn": mapped,
+        "mapped_smiles": {"R": reactant, "P": product},
+        "sides": ["R", "P"],
+        "confidence": confidence,
+        "mapper": mapper,
+        "bond_changes": [{"map_i": b.map_i, "map_j": b.map_j, "kind": b.kind}
+                         for b in extract_bond_changes(mapped)],
+        **extra,
+    }
+
+
 @cli.command()
 @click.option(
     "--reaction-smiles",
@@ -143,131 +264,27 @@ def mdflow_restraints_cli(input_dir: Path, prepared: Path, config: Path | None) 
 )
 @click.option(
     "--mapper",
-    type=click.Choice(["rxnmapper", "slap", "mcs", "auto"]),
+    type=click.Choice(["rxnmapper", "slap", "mcs", "auto", "given"]),
     default="rxnmapper",
     show_default=True,
-    help="AAM tool: `rxnmapper` (transformer, Schwaller 2021), `slap` "
-    "(deterministic graph matching, Koda 2025), or `mcs` (deterministic "
-    "MCS-based per-fragment mapping + heuristic migration matching, "
-    "2026-05-12). MCS is recommended for group-transfer reactions where "
-    "RXNMapper/SLAP can mis-interpret cofactor methyl/prenyl migration.",
+    help="rxnmapper: transformer model (Schwaller 2021). mcs: the mapping that changes the fewest "
+    "bonds, without a model. slap: graph matching (Koda 2025, installed separately). "
+    "auto: all of them, with a comparison. given: the map numbers in the reaction SMILES.",
 )
 @click.option(
     "--analyzer",
     type=click.Choice(["off", "atom-flow"]),
     default="atom-flow",
     show_default=True,
-    help="Post-hoc analyzer over the AAM output. `atom-flow` (default) "
-    "classifies each atom as stationary / migrating / leaving / arriving "
-    "based on map_num diff and neighbor set diff between R and P sides. "
-    "Works across all 3 mappers, mapper-independent.",
+    help="atom-flow: list the atoms that stay, move to another molecule, leave or arrive",
 )
 def map(reaction_smiles: str, out: Path | None, mapper: str, analyzer: str) -> None:
-    """Run RXNMapper / SLAPMapper / MCS on one reaction SMILES and print bond changes + atom flow."""
-    from .aam.bond_changes import extract_bond_changes
-
-    if mapper == "rxnmapper":
-        from .aam.rxnmapper_wrap import map_reaction
-
-        res = map_reaction(reaction_smiles)
-        mapped = res.mapped_rxn
-        confidence = res.confidence
-    elif mapper == "slap":
-        from slapmapper.aam import SlapAAM  # type: ignore[import-not-found]
-
-        m = SlapAAM(binary=True)
-        m.map_smiles(reaction_smiles)
-        if not m.results:
-            raise click.UsageError(
-                "SLAPMapper returned no mapping. Check input SMILES is parseable."
-            )
-        mapped = m.results[0]["smiles"]
-        # SLAPMapper has no probabilistic confidence; report the inverse of the
-        # mapping "val" (= cost) as an approximation, capped at 1.0.
-        val = float(m.results[0].get("val", 0))
-        confidence = 1.0 / (1.0 + val / 10.0)
-    elif mapper == "mcs":
-        from .aam.mcs_mapper import map_reaction_mcs
-
-        r = map_reaction_mcs(reaction_smiles)
-        mapped = r.mapped_rxn
-        confidence = r.confidence
-    elif mapper == "auto":
-        # 3 backend × 2 mode → consistency check + ensemble vote.
-        # User 2026-05-12: 「multi と per-fragment の一致 check + 3 backend
-        # 全会一致なら final、不一致なら warning + 不一致 mapping を提示」.
-        from .aam.auto_mapper import map_reaction_auto
-
-        r = map_reaction_auto(reaction_smiles)
-        mapped = r.mapped_rxn
-        confidence = r.confidence
-        click.echo(
-            f"# auto-mapper: ensemble={r.ensemble_status} ({r.n_agree}/3 agree, "
-            f"{r.n_backends_consistent}/3 self-consistent); "
-            f"distinct mappings = {len(r.mappings)}.",
-            err=True,
-        )
-        for w in r.warnings:
-            click.echo(f"# WARNING: {w}", err=True)
-        if r.ensemble_status != "unanimous":
-            click.echo(
-                f"# {len(r.mappings)} distinct mappings will be exposed; "
-                "downstream coupled-dock should try each.",
-                err=True,
-            )
-            for i, mp in enumerate(r.mappings):
-                click.echo(
-                    f"#   mapping[{i}]: source={mp.source_mapper}/{mp.source_mode}, "
-                    f"signature={mp.signature}, conf={mp.confidence:.3f}",
-                    err=True,
-                )
-    else:
-        raise click.UsageError(f"unknown mapper: {mapper}")
-
-    bcs = extract_bond_changes(mapped)
-    r_smi, p_smi = mapped.split(">>", 1)
-    payload = {
-        "input": reaction_smiles,
-        "mapped_rxn": mapped,
-        "mapped_smiles": {"R": r_smi, "P": p_smi},
-        "sides": ["R", "P"],
-        "confidence": confidence,
-        "mapper": mapper,
-        "bond_changes": [
-            {"map_i": b.map_i, "map_j": b.map_j, "kind": b.kind} for b in bcs
-        ],
-    }
-    if mapper == "mcs":
-        payload["alternatives"] = r.alternatives
-        if r.n_unmapped:
-            click.echo(f"map: {r.n_unmapped} heavy atoms have no partner; add the missing molecules "
-                       "(leaving group, water) to the reaction SMILES", err=True)
-        if r.alternatives:
-            click.echo(f"map: {len(r.alternatives)} other mappings change as few bonds; the structures alone do "
-                       "not decide between them. Compare `bond_changes` with the known mechanism and take the "
-                       "right one from `alternatives`", err=True)
+    """Map the atoms of a reaction SMILES and list the bonds that form and break."""
+    payload = _map_payload(reaction_smiles, mapper)
     if analyzer == "atom-flow":
         from .aam.atom_flow import classify_atom_flow
-        payload["atom_flow"] = classify_atom_flow(mapped)
-    # When auto-mapper produced multiple distinct mappings, expose them all
-    # so downstream coupled-dock can try each (user 2026-05-12).
-    if mapper == "auto":
-        payload["ensemble_status"] = r.ensemble_status
-        payload["n_agree"] = r.n_agree
-        payload["n_backends_consistent"] = r.n_backends_consistent
-        payload["warnings"] = r.warnings
-        payload["mappings"] = [
-            {
-                "mapped_rxn": m.mapped_rxn,
-                "bond_changes": m.bond_changes,
-                "confidence": m.confidence,
-                "source_mapper": m.source_mapper,
-                "source_mode": m.source_mode,
-                "signature": list(m.signature),
-            }
-            for m in r.mappings
-        ]
-        payload["per_backend"] = r.per_backend
+
+        payload["atom_flow"] = classify_atom_flow(payload["mapped_rxn"])
     out_str = json.dumps(payload, indent=2)
     click.echo(out_str)
     if out is not None:
@@ -357,67 +374,19 @@ def _predict_run(loaded: dict, chosen: str, out_dir: Path,
 
 
 def _predict_collect(out_dir: Path, inputs: tuple[Path, ...],
-                     ligand_resname: str | None) -> dict:
-    from .receptor.curator import curate_receptor
+                     ligand_resname: str | None, backend: str) -> dict:
+    from .backends import get_backend
 
-    collect_in: list[Path]
-    if inputs:
-        collect_in = list(inputs)
-    else:
-        # default: collect from the run step's output
-        run_dir = out_dir / "runs"
-        if not run_dir.exists():
-            raise click.UsageError(
-                f"--steps=collect needs either positional INPUTS or {run_dir} (output of run step)."
-            )
-        collect_in = [run_dir]
-    receptors_dir = out_dir / "receptors"
-    receptors_dir.mkdir(parents=True, exist_ok=True)
-
-    files: list[tuple[Path, Path]] = []
-    for entry in collect_in:
-        if entry.is_dir():
-            for ext in ("*.cif", "*.mmcif", "*.pdb", "*.ent"):
-                for f in sorted(entry.rglob(ext)):
-                    files.append((f, entry))
-        else:
-            files.append((entry, entry.parent))
-    if not files:
-        raise click.ClickException("no PDB / CIF files found")
-
+    collect_in = list(inputs) if inputs else [out_dir / "runs"]
+    if not all(path.exists() for path in collect_in):
+        raise click.UsageError("--steps=collect needs positional INPUTS or the runs directory from predict.")
+    into_dir = out_dir / "receptors"
     rows: list[dict] = []
-    used_targets: set[str] = set()
-    for src, anchor in files:
-        try:
-            rel = src.relative_to(anchor).with_suffix("")
-            stem = "_".join(rel.parts) if rel.parts else src.stem
-        except ValueError:
-            stem = src.stem
-        target_name = stem
-        i = 2
-        while target_name in used_targets:
-            target_name = f"{stem}_{i}"
-            i += 1
-        used_targets.add(target_name)
-        target = receptors_dir / target_name
-        try:
-            cur = curate_receptor(
-                src,
-                target,
-                source_mode="af3",
-                ligand_resnames=[ligand_resname] if ligand_resname else None,
-            )
-        except ValueError as e:
-            rows.append({"input": str(src), "error": str(e)})
-            continue
-        rows.append({
-            "input": str(src),
-            "receptor": str(cur.receptor_pdb),
-            "pocket_center": cur.pocket_center,
-            "ligand_resname": cur.ligand_resname,
-            "static_entities_kept": cur.static_entities_kept,
-        })
-    return {"receptors_dir": str(receptors_dir), "curated": rows}
+    cfg = {"ligand_resname": ligand_resname, "rows": rows, "used_targets": set()}
+    collector = get_backend(backend)
+    n_collected = sum(len(collector.collect(path, into_dir, cfg)) for path in collect_in)
+    click.echo(f"Collected {n_collected} of {len(rows)} models.", err=True)
+    return {"receptors_dir": str(into_dir), "curated": rows, "n_collected": n_collected, "n_models": len(rows)}
 
 
 @cli.command()
@@ -532,9 +501,14 @@ def predict(
             loaded, chosen, out_dir, run_config_path, timeout,
         )
     if "collect" in requested:
-        summary["collect"] = _predict_collect(out_dir, extra_inputs, ligand_resname)
+        if chosen is None:
+            chosen = (backend or (load_config(config_path)["backend"] if config_path else "af3")).lower()
+            summary["backend"] = chosen
+        summary["collect"] = collection = _predict_collect(out_dir, extra_inputs, ligand_resname, chosen)
 
     click.echo(json.dumps(summary, indent=2))
+    if "collect" in requested and collection["n_collected"] == 0:
+        raise SystemExit(1)
 
 
 @cli.command("build")
@@ -543,782 +517,80 @@ def predict(
     "config_path",
     required=True,
     type=click.Path(path_type=Path, exists=True),
-    help="coupled-mode build YAML (see plan/coupled_dock_v3.md §3)",
+    help="build YAML: receptor, pocket_json, states, maps and coupled",
 )
 @click.option(
     "--out",
     "out_dir",
     required=True,
     type=click.Path(path_type=Path),
-    help="root directory for predict / receptors / docked / FINAL",
+    help="output directory",
 )
 @click.option(
     "--reactive-dock",
-    type=click.Choice(["gauss", "multiseed", "tether"], case_sensitive=False),
-    default="multiseed",
-    show_default=True,
+    type=click.Choice(["gauss", "multiseed", "tether", "none"], case_sensitive=False),
+    default=None,
     help=(
-        "Near-attack conformation (NAC) search mode for coupled-dock. "
-        "`gauss` = gnina --user_grid spatial ligand bias; it has no "
-        "ligand-atom selector, so assess named reactive geometry separately. "
-        "`multiseed` = multi-seed gnina + NAC distance filter + reranking "
-        "(default). "
-        "`tether` = bridge-bond dummy SMILES embedding + stereo enum + split. "
-        "Overrides yaml-side `coupled.{bias_grid|multipass|bridge_dock}.enabled` "
-        "so exactly one mode is active. If yaml lacks the chosen block, the "
-        "CLI default (multiseed) silently falls back to yaml's enabled flags; "
-        "an explicit non-default selection errors out."
+        "How the docking of states given as one SDF brings the reacting atoms together. "
+        "multiseed: several gnina runs, filtered by the distance of the reacting atoms (coupled.multipass). "
+        "gauss: an attractive potential at the reacting atom of the receptor; it acts on every ligand atom (coupled.bias_grid). "
+        "tether: a temporary bond between the reacting atoms (coupled.bridge_dock). "
+        "none: one gnina run. "
+        "Default: the search whose block is in the YAML, or none."
     ),
 )
 @click.option(
     "--gauss-strength",
     type=click.FloatRange(min=0.0),
-    default=0.5,
-    show_default=True,
-    help=(
-        "Gaussian well depth magnitude (kcal/mol) for --reactive-dock=gauss. "
-        "Sign is fixed negative (attractive) — pass a positive number. "
-        "Ignored when --reactive-dock != gauss."
-    ),
+    default=None,
+    help="depth of the potential of --reactive-dock gauss in kcal/mol (default: coupled.bias_grid.well_depth, or 0.5)",
 )
 @click.option(
     "--relax/--no-relax",
-    default=False,
-    show_default=True,
+    default=None,
     help=(
-        "Post-dock UFF clash relax on the final candidate complex. "
-        "OFF by default. The current OpenBabel UFF backend hardcodes "
-        "side-chain twin restraint k=50000. ON: multi-state uses NEB-like dual UFF "
-        "(`neb_uff_relax`); single-state uses pocket UFF (`pocket_uff_relax`). "
-        "Coupled mode only; overrides yaml-side "
-        "`coupled.{neb_uff_relax,pocket_uff_relax}` when given."
+        "Relax the ligand and the side chains around it with UFF (needs the Python module of Open Babel); "
+        "the backbone, cofactors and metals stay fixed. For states given as one SDF. "
+        "Default: coupled.relax, or off."
     ),
 )
-@click.option(
-    "--relax-strength",
-    type=click.FloatRange(min=0.0),
-    default=1.0,
-    show_default=True,
-    help=(
-        "NEB-like inter-state MCS-pair restraint strength (kcal/(mol·Å²)) "
-        "for multi-state --relax. Default 1.0 = mild (slight pull toward "
-        "R/P co-localized geometry without crushing ligand bonds). Higher "
-        "= more aggressive coupling. NOTE: the current OpenBabel UFF "
-        "backend hardcodes the per-constraint spring k=50000 internally; "
-        "this CLI value is recorded but takes effect after the RDKit-"
-        "backed NEB refactor (planned next iteration)."
-    ),
-)
-@click.pass_context
 def build(
-    ctx: click.Context,
     config_path: Path,
     out_dir: Path,
     reactive_dock: str | None,
     gauss_strength: float | None,
-    relax: bool,
-    relax_strength: float,
+    relax: bool | None,
 ) -> None:
-    """Build R/P (/IM) complex(es) end-to-end via template-initialized coupled-
-    multistate dock (predict → collect → dock → merge in one chain).
+    """Build the complexes of all states from a prepared receptor.
 
-    Use `--reactive-dock multiseed` here to produce the R complex.
-    `build-rp` produces a reaction-coordinate projection for mechanism review.
-    Coupled P docking and `pair-search` compare independently docked states;
-    `pair-search` preserves native endpoint components and transforms P into
-    R's frame. Validate every endpoint against its own chemical state before
-    downstream use.
+    The seed state is docked with gnina, and the other states are placed from
+    it. The YAML names the receptor and pocket (from `curate` or `predict`), the
+    molecule(s) of every state and the atom map (from `map`).
 
-    Output structure (flat enough to skim):
-
-        <out>/predict/                       ← AF3/Boltz raw output + receptors
-        <out>/complex_<state>_top<i>.pdb     ← merged complex per pose
-        <out>/final_candidate_<state>_complex.pdb
-
-    Backend (af3 / boltz) is picked from the yaml's ``backend:``
-    field. See plan/coupled_dock_v3.md §3 for the yaml schema.
+    Writes <out>/complex_<state>_top<i>.pdb, <out>/final_candidate_<state>_complex.pdb
+    and <out>/summary.json. Check every complex with `validate` before use.
     """
-    # Distinguish CLI default vs. user-explicit setting so we can silently
-    # fall back to yaml-as-is when default --reactive-dock (= "multiseed")
-    # hits a yaml that lacks the required block.
-    rd_source = ctx.get_parameter_source("reactive_dock")
-    rd_explicit = rd_source is not None and rd_source.name != "DEFAULT"
-    _run_build_coupled(
-        config_path,
-        out_dir,
-        reactive_dock=reactive_dock.lower() if reactive_dock else None,
-        reactive_dock_explicit=rd_explicit,
-        gauss_strength=gauss_strength,
-        relax=relax,
-        relax_strength=relax_strength,
-    )
+    manifest = _build(config_path, out_dir, reactive_dock=reactive_dock and reactive_dock.lower(),
+                      gauss_strength=gauss_strength, relax=relax)
+    click.echo(json.dumps(manifest, indent=2))
+    if manifest["final_candidate"] is None:
+        raise click.ClickException(_no_candidate(manifest))
 
 
-def _run_build_coupled(
-    config_path: Path,
-    out_dir: Path,
-    *,
-    reactive_dock: str | None = None,
-    reactive_dock_explicit: bool = False,
-    gauss_strength: float | None = None,
-    relax: bool = True,
-    relax_strength: float = 1.0,
-) -> None:
-    """Drive ``docking.coupled.run_coupled`` from a coupled-mode yaml.
-
-    Expects the yaml to populate the seven coupled-mode top-level keys
-    (see plan/coupled_dock_v3.md §3). map.json files referenced under
-    ``maps:`` are expected to carry ``mapped_smiles`` per side so the
-    AAM-tagged SMILES Mols can be reconstructed without running RXNMapper
-    here.
-
-    ``reactive_dock`` (CLI ``--reactive-dock``) overrides the yaml-side
-    enabled flags of the three NAC enforcement variants so that exactly one
-    is active:
-      - "gauss"     → coupled.bias_grid (gnina Gaussian potential bias)
-      - "multiseed" → coupled.multipass (multi-seed + NAC filter)
-      - "tether"    → coupled.bridge_dock (bridge-bond dummy SMILES embed)
-    ``gauss_strength`` overrides ``coupled.bias_grid.well_depth`` (sign forced
-    negative) when ``reactive_dock == "gauss"``.
-    """
-    import json as _json
-
-    from rdkit import Chem
-    from rdkit.Chem import AllChem
-
-    from .common.yaml_loader import load_config
-    from .docking.coupled import CoupledRunSpec, run_coupled
-    from .defaults import (
-        DEFAULT_COUPLED_TOP_SEED,
-        DEFAULT_GNINA_EXHAUSTIVENESS,
-        DEFAULT_GNINA_NUM_MODES,
-    )
-
-    loaded = load_config(config_path)
-    coupled = loaded.get("coupled")
-    if not coupled:
-        raise click.UsageError(
-            "build --coupled requires a yaml with coupled-mode keys "
-            "(receptor / pocket_json / states / maps / coupled). "
-            "See plan/coupled_dock_v3.md §3."
-        )
-
-    receptor = coupled.get("receptor")
-    receptor_pool = coupled.get("receptors_pool")  # list of receptor paths to try
-    # State-specific receptors (2026-05-12 user fix for bezA): when
-    # `receptors: {R: <r_pdb>, P: <p_pdb>}` is given, each state docks
-    # against its own receptor frame (= R-state with SAM-bound, P-state
-    # with SAH-bound, matching the chemistry). Mutually exclusive with
-    # `receptor:` single and `receptors_pool:` flat-pool modes.
-    receptors_by_state = coupled.get("receptors")
-    if receptor is None and not receptor_pool and not receptors_by_state:
-        raise click.UsageError(
-            "build --coupled needs `receptor:` (single shared), "
-            "`receptors_pool:` (list of AF3-samples, flat), or "
-            "`receptors: {R: ..., P: ...}` (state-specific per-state)."
-        )
-
-    states_block = coupled.get("states") or {}
-    # A list names every molecule of the state; those builds go to docking/assembly.py.
-    several = any(isinstance(v, list) for v in states_block.values())
-    if not several:
-        states_block = {state: Path(v) for state, v in states_block.items()}
-    if not states_block:
-        raise click.UsageError("yaml `states:` is required (state -> SDF path)")
-
-    maps_block = coupled.get("maps") or []
-    if not maps_block:
-        raise click.UsageError(
-            "yaml `maps:` is required (>=1 entry with `sides:` + `path:`)"
-        )
-
-    # Fail fast on v3.1-only options BEFORE doing any file I/O so the user
-    # gets a single clean error message instead of a chain of unrelated
-    # "file not found" complaints.
-    opts_preflight = coupled.get("options") or {}
-    if opts_preflight.get("uff_relax_clash"):
-        raise click.UsageError(
-            "yaml coupled.uff_relax_clash=true is a v3.1 deliverable "
-            "(plan/coupled_dock_v3.md §1.10 Step 8); default OFF is the M1 MVP."
-        )
-    mfp_preflight = opts_preflight.get("multifragment_policy", "static-merge")
-    if mfp_preflight != "static-merge":
-        raise click.UsageError(
-            f"coupled.multifragment_policy={mfp_preflight!r}: "
-            "only `static-merge` is supported in M1 (plan §1.9). "
-            "`independent` / `multi-root` are post-MVP."
-        )
-
-    # Pocket center / size: prefer pocket_json, then pocket_center+pocket_size.
-    pocket_json = coupled.get("pocket_json")
-    if pocket_json is not None:
-        pocket = _json.loads(Path(pocket_json).read_text())
-        pocket_center = tuple(float(v) for v in pocket["pocket_center"])
-        pocket_size = tuple(
-            float(v) for v in pocket.get("pocket_size", [22.0, 22.0, 22.0])
-        )
-    else:
-        pc = coupled.get("pocket_center")
-        ps = coupled.get("pocket_size")
-        if pc is None or ps is None:
-            raise click.UsageError(
-                "yaml needs either pocket_json or both pocket_center+pocket_size"
-            )
-        pocket_center = tuple(float(v) for v in pc)
-        pocket_size = tuple(float(v) for v in ps)
-
-    if several:
-        _run_build_assembly(loaded, out_dir, states_block, maps_block, pocket_center, pocket_size)
-        return
-
-    # AAM-tagged SMILES Mol per state, recovered from map.json[].mapped_smiles.
-    aam_smiles_by_state: dict[str, object] = {}
-    for entry in maps_block:
-        sides = entry["sides"]
-        map_path = entry["path"]
-        try:
-            map_doc = _json.loads(Path(map_path).read_text())
-        except (OSError, _json.JSONDecodeError) as e:
-            raise click.UsageError(f"map.json {map_path} unreadable: {e}") from e
-        mapped = map_doc.get("mapped_smiles") or {}
-        for side in sides:
-            if side in aam_smiles_by_state:
-                continue
-            smi = mapped.get(side)
-            if not smi:
-                raise click.UsageError(
-                    f"map.json {map_path} lacks mapped_smiles[{side!r}] "
-                    "(coupled-dock needs the AAM-tagged SMILES of each state)"
-                )
-            mol = Chem.MolFromSmiles(smi)
-            if mol is None:
-                raise click.UsageError(
-                    f"map.json {map_path}: cannot parse mapped_smiles[{side}] = {smi!r}"
-                )
-            mol = Chem.AddHs(mol)
-            AllChem.EmbedMolecule(mol, randomSeed=42)
-            aam_smiles_by_state[side] = mol
-
-    states = list(states_block.keys())
-    opts = coupled.get("options") or {}
-
-    # --reactive-dock CLI override: force exactly one of the three NAC variants
-    # active, regardless of yaml settings. Empty string ("") disables override
-    # (= keep yaml's enabled flags as-is). Phase D (multi-pair default) is a
-    # follow-up extension; for now each mode handles the single reactive pair
-    # declared in the relevant yaml block (or auto-derived from mapping).
-    if reactive_dock:
-        _MODE_TO_KEY = {"gauss": "bias_grid", "multiseed": "multipass", "tether": "bridge_dock"}
-        target_key = _MODE_TO_KEY[reactive_dock]
-        if target_key not in opts:
-            if reactive_dock_explicit:
-                # User explicitly asked for this mode but yaml is incomplete.
-                # No silent SAM/CE fallback (that would mis-target non-SAM cofactors).
-                raise click.UsageError(
-                    f"--reactive-dock={reactive_dock} requires `coupled.{target_key}:` "
-                    f"block in yaml (with cofactor/target atom specifics; defaults "
-                    f"are NOT auto-filled to avoid silent mis-targeting on non-bezA "
-                    f"systems). Either:\n"
-                    f"  - add `coupled.{target_key}:` with the required sub-keys, or\n"
-                    f"  - pass `--reactive-dock=\"\"` to keep yaml's enabled flags as-is."
-                )
-            # Default value but yaml omits the block → silently fall back to
-            # yaml-as-is (= legacy behavior). Print info so the user knows
-            # the default did not take effect.
-            click.echo(
-                f"--reactive-dock={reactive_dock} (default) is a no-op for this "
-                f"yaml (no `coupled.{target_key}:` block); using yaml's enabled "
-                f"flags as-is. Pass --reactive-dock=\"\" to silence this notice.",
-                err=True,
-            )
-        else:
-            for mk in _MODE_TO_KEY.values():
-                blk = opts.get(mk)
-                if isinstance(blk, dict):
-                    blk["enabled"] = (mk == target_key)
-            if reactive_dock == "gauss" and gauss_strength is not None:
-                opts[target_key]["well_depth"] = -abs(float(gauss_strength))
-                click.echo(
-                    f"--reactive-dock=gauss --gauss-strength={gauss_strength}: "
-                    f"overriding coupled.bias_grid.well_depth = "
-                    f"{opts[target_key]['well_depth']}"
-                )
-            elif reactive_dock != "gauss" and gauss_strength is not None and gauss_strength != 0.5:
-                click.echo(
-                    "--gauss-strength ignored (only applies when "
-                    f"--reactive-dock=gauss, got {reactive_dock})",
-                    err=True,
-                )
-            click.echo(f"--reactive-dock={reactive_dock}: forcing {target_key} enabled, others disabled")
-
-    # --relax CLI override (default ON): post-dock UFF clash relax. For
-    # multi-state (R/P pair), apply NEB-like dual UFF (R+P simultaneous with
-    # inter-state harmonic restraint). For single state, apply pocket UFF
-    # (active-site clash removal with backbone fixed). --no-relax explicitly
-    # disables both.
-    if relax:
-        if len(states) >= 2:
-            opts["neb_uff_relax"] = True
-            opts.setdefault("pocket_uff_relax", False)
-            opts["neb_restraint_k"] = float(relax_strength)
-            click.echo(
-                f"--relax (default): {len(states)} states detected, enabling "
-                f"coupled.neb_uff_relax=True (NEB-like dual UFF), "
-                f"k={relax_strength} kcal/(mol·Å²) [openbabel backend ignores "
-                f"k; recorded for RDKit-backed pass]"
-            )
-        else:
-            opts["pocket_uff_relax"] = True
-            click.echo(
-                "--relax (default): 1 state, enabling coupled.pocket_uff_relax=True "
-                "(active-site UFF, backbone fixed)"
-            )
-    else:
-        # --no-relax: force both off (override any yaml-side True).
-        opts["neb_uff_relax"] = False
-        opts["pocket_uff_relax"] = False
-
-    seed_state = opts.get("seed_state") or states[0]
-    if seed_state not in states:
-        raise click.UsageError(
-            f"coupled.seed_state {seed_state!r} not in states ({states})"
-        )
-
-    bidirectional = bool(opts.get("bidirectional", False))
-    top_seed = int(opts.get("top_seed", DEFAULT_COUPLED_TOP_SEED))
-    symmetry_strategy = opts.get("symmetry_strategy", "auto")
-
-    state_sdf = {s: Path(p) for s, p in states_block.items()}
-    # Map.json path (single map for now — extended via maps_block when needed).
-    first_map_path = Path(maps_block[0]["path"]) if maps_block else None
-
-    # Byproduct SDFs per state — optional, MVP keeps it as []. The yaml
-    # extension for static-merge byproducts is `coupled.byproducts: {state:
-    # [path, ...]}` (post-M1; for now the user pre-merges into receptor or
-    # leaves this empty).
-    byproducts_block = opts.get("byproducts") or {}
-    byproducts_by_state: dict[str, list[Path]] = {
-        s: [Path(p) for p in (byproducts_block.get(s) or [])] for s in states
-    }
-    # Variant C wire-up (2026-05-12): yaml `coupled.cofactor_from_pdb` lets
-    # the user point at a co-crystal PDB + resname; cli aligns to the
-    # docking receptor (Kabsch CA) and writes the cofactor as a per-state
-    # SDF in receptor frame, then appends to byproducts. This automates the
-    # inject_cofactor.py manual workflow used in PHASE 9 bench_30 proper.
-    cofactor_from_pdb = opts.get("cofactor_from_pdb")
-    if cofactor_from_pdb:
-        from .docking.cofactor_inject import resolve_cofactor_yaml
-        anchor_receptor = receptor or (receptor_pool[0] if receptor_pool else None)
-        if anchor_receptor is None:
-            click.echo(
-                "cofactor_from_pdb: no anchor receptor available — needs "
-                "`receptor:` or `receptors_pool:` first; skipping",
-                err=True,
-            )
-        else:
-            receptor_pdb_by_state = {s: Path(anchor_receptor) for s in states}
-            cof_dir = out_dir / "_cofactor_sdfs"
-            extra = resolve_cofactor_yaml(cofactor_from_pdb, receptor_pdb_by_state, cof_dir)
-            for s, paths in extra.items():
-                byproducts_by_state.setdefault(s, []).extend(paths)
-            click.echo(
-                f"cofactor_from_pdb: extracted "
-                f"{ {s: len(v) for s, v in extra.items()} } cofactor SDF(s) "
-                f"(per state) aligned to {Path(anchor_receptor).name}"
-            )
-
-    # Variant L5 (PHASE 11 2026-05-12): multi-pass seed dock + NAC filter.
-    # yaml `coupled.multipass: {enabled, n_seeds, nac_threshold_aa, ...}`.
-    multipass_block = opts.get("multipass") or {}
-    multipass_spec = None
-    if multipass_block.get("enabled"):
-        from .docking.multipass_seed import resolve_multipass_yaml
-        multipass_spec = resolve_multipass_yaml(multipass_block)
-        click.echo(
-            f"multipass[L5] enabled: n_seeds={multipass_spec.n_seeds}, "
-            f"nac_threshold_aa={multipass_spec.nac_threshold_aa}, "
-            f"return_top_k={multipass_spec.return_top_k}, "
-            f"cofactor={multipass_spec.cofactor_resname}/"
-            f"{multipass_spec.cofactor_atom_name}"
-        )
-
-    # Variant L6c wire-up (PHASE 11 2026-05-12) — bridge-atom dummy-SMILES
-    # dock + stereo enumeration. When ``coupled.bridge_dock.enabled``, the
-    # substrate + cofactor are stitched by a single bond at the reactive
-    # atom pair and docked as one large multi-fragment ligand; the bridge
-    # forces reactive-atom proximity by construction. Stereoisomers of the
-    # bridge bond's new chiral centers are enumerated and each is docked.
-    # Short-circuits the standard run_coupled path with an L6c summary.
-    bridge_dock_block = opts.get("bridge_dock") or {}
-    if bridge_dock_block.get("enabled"):
-        from .docking.bridge_smiles import (
-            resolve_bridge_dock_yaml,
-            run_bridge_dock,
-        )
-
-        anchor_receptor = (
-            receptor
-            or (receptor_pool[0] if receptor_pool else None)
-            or (next(iter(receptors_by_state.values())) if receptors_by_state else None)
-        )
-        if anchor_receptor is None:
-            raise click.UsageError(
-                "bridge_dock.enabled: needs `receptor:` or `receptors_pool:` "
-                "or `receptors:` to anchor the per-state receptor."
-            )
-        bridge_receptor_by_state: dict[str, Path] = (
-            {s: Path(p) for s, p in receptors_by_state.items()}
-            if receptors_by_state
-            else {s: Path(anchor_receptor) for s in states}
-        )
-        bridge_specs = resolve_bridge_dock_yaml(
-            bridge_dock_block,
-            out_dir=out_dir,
-            receptor_pdb_by_state=bridge_receptor_by_state,
-            state_sdf=state_sdf,
-            pocket_center=pocket_center,
-            pocket_size=pocket_size,
-            seed_state=seed_state,
-            default_num_modes=int(opts.get("num_modes", DEFAULT_GNINA_NUM_MODES)),
-            default_exhaustiveness=int(
-                opts.get("exhaustiveness", DEFAULT_GNINA_EXHAUSTIVENESS)
-            ),
-            default_cpu=int(opts.get("cpu", 4)),
-            default_seed=int(opts.get("seed", 42)),
-        )
-        bridge_summary_per_state: dict[str, dict] = {}
-        for state, bridge_spec in bridge_specs.items():
-            click.echo(
-                f"bridge_dock[L6c] state={state}: "
-                f"sub#{bridge_spec.sub_bridge_idx} - cof#{bridge_spec.cof_bridge_idx}, "
-                f"enumerate_stereo={bridge_spec.enumerate_stereo}, "
-                f"max_isomers={bridge_spec.max_stereoisomers}, "
-                f"rank_by={bridge_spec.rank_by}"
-            )
-            bridge_result = run_bridge_dock(bridge_spec)
-            bridge_summary_per_state[state] = {
-                "spec": {
-                    "state": state,
-                    "sub_bridge_idx": bridge_spec.sub_bridge_idx,
-                    "cof_bridge_idx": bridge_spec.cof_bridge_idx,
-                    "enumerate_stereo": bridge_spec.enumerate_stereo,
-                    "max_stereoisomers": bridge_spec.max_stereoisomers,
-                    "rank_by": bridge_spec.rank_by,
-                    "cofactor_sdf": str(bridge_spec.cofactor_sdf),
-                },
-                "n_candidates": len(bridge_result.candidates),
-                "candidates": [
-                    {
-                        "stereo_index": c.stereo_index,
-                        "smiles": c.smiles,
-                        "affinity": c.affinity,
-                        "nac_distance": c.nac_distance,
-                        "sub_pdb": str(c.sub_pdb),
-                        "cof_pdb": str(c.cof_pdb),
-                    }
-                    for c in bridge_result.candidates
-                ],
-                "best_stereo_index": (
-                    bridge_result.best.stereo_index if bridge_result.best else None
-                ),
-                "best_nac_distance": (
-                    bridge_result.best.nac_distance if bridge_result.best else None
-                ),
-                "best_affinity": (
-                    bridge_result.best.affinity if bridge_result.best else None
-                ),
-            }
-        bridge_summary = {
-            "case": loaded["case"],
-            "variant": "L6c_bridge_dock",
-            "states": bridge_summary_per_state,
-        }
-        (out_dir / "summary_L6c.json").write_text(
-            json.dumps(bridge_summary, indent=2)
-        )
-        click.echo(json.dumps(bridge_summary, indent=2))
-        return
+def _no_candidate(manifest: dict) -> str:
+    reason = (manifest.get("failed") or ["see `checks`"])[0]
+    return f"no candidate passed the checks ({reason}); see {manifest['summary_json']}"
 
 
-    # Variant L4 wire-up (PHASE 11) — gnina ``--user_grid`` bias on the
-    # cofactor reactive atom. Resolved once here so both pool and non-pool
-    # spec paths share the same BiasGridSpec. None when yaml omits the block
-    # or sets ``enabled: false`` (= identity behaviour with PHASE 10).
-    bias_grid_block = opts.get("bias_grid")
-    if bias_grid_block is not None:
-        from .docking.grid_bias import BiasGridSpec
-        bias_grid_spec = BiasGridSpec.from_yaml(bias_grid_block)
-        if bias_grid_spec is not None:
-            click.echo(
-                f"bias_grid: target={bias_grid_spec.target_resname}:"
-                f"{bias_grid_spec.target_atom_name}, "
-                f"well_depth={bias_grid_spec.well_depth:.2f} kcal/mol, "
-                f"sigma={bias_grid_spec.sigma_aa:.2f} Å, "
-                f"spacing={bias_grid_spec.spacing_aa:.2f} Å, "
-                f"lambda={bias_grid_spec.user_grid_lambda:.2f}"
-            )
-    else:
-        bias_grid_spec = None
+def _build(config_path: Path, out_dir: Path, *, reactive_dock: str | None = None,
+           gauss_strength: float | None = None, relax: bool | None = None) -> dict:
+    from .docking.build import build_from_config
 
-    # Receptor pool: if a list, scan each and pick the AF3 sample that gives
-    # the best (cR + cP, mcs_rmsd_pocket, sum_affinity) coupled-dock result.
-    # User 2026-05-12: "AF3 由来 R/P pair も基質 RMSD で選ぶべき".
-    if receptor_pool and not receptor:
-        pool_results = []
-        pool_selector = str(opts.get("pool_selector", "default")).lower()
-        # Variant D (REC-1 from lit-review 2026-05-12): "reactive_distance"
-        # selector prefers AF3 sample whose docked R/P pose minimizes the
-        # AAM-derived reactive-atom distance. Falls back to default
-        # (clash, mcs, aff) when bond_changes or complex PDB unavailable.
-        for i, rec_path in enumerate(receptor_pool):
-            sub_out = out_dir / f"pool_sample_{i}"
-            spec_i = CoupledRunSpec(
-                case=loaded["case"],
-                states=states, seed_state=seed_state,
-                state_sdf=state_sdf, state_aam_smiles_mol=aam_smiles_by_state,
-                receptor_pdb=Path(rec_path),
-                pocket_center=pocket_center, pocket_size=pocket_size,
-                out_dir=sub_out,
-                bidirectional=bidirectional, top_seed=top_seed,
-                num_modes=int(opts.get("num_modes", DEFAULT_GNINA_NUM_MODES)),
-                exhaustiveness=int(opts.get("exhaustiveness", DEFAULT_GNINA_EXHAUSTIVENESS)),
-                cpu=int(opts.get("cpu", 4)),
-                seed=int(opts.get("seed", 42)),
-                ligand_resname=opts.get("ligand_resname", "UNL"),
-                symmetry_strategy=symmetry_strategy,
-                byproduct_sdfs_by_state=byproducts_by_state,
-                map_json_path=first_map_path,
-                neb_uff_relax=bool(opts.get("neb_uff_relax", False)),
-                pocket_uff_relax=bool(opts.get("pocket_uff_relax", False)),
-                neb_inner_radius_aa=float(opts.get("neb_inner_radius_aa", 8.0)),
-                neb_outer_radius_aa=float(opts.get("neb_outer_radius_aa", 12.0)),
-                neb_restrain_all_mcs=bool(opts.get("neb_restrain_all_mcs", True)),
-                neb_restraint_k=float(opts.get("neb_restraint_k", 1.0)),
-                pose_selector=str(opts.get("pose_selector", "default")),
-                bias_grid=bias_grid_spec,
-                multipass=multipass_spec,
-            )
-            try:
-                result_i = run_coupled(spec_i)
-            except Exception as exc:
-                click.echo(
-                    f"  pool sample {i} ({rec_path}) failed: {exc}", err=True
-                )
-                continue
-            if result_i.final_candidate is None:
-                continue
-            fc = result_i.final_candidate
-            clash_max = max(fc.clash_count.values())
-            mcs_max = max(fc.mcs_rmsd_pocket.values())
-            aff_sum = sum(fc.affinity_by_state.values())
-            # Variant D: compute reactive-distance score from final_candidate
-            # complex PDBs. NaN → fall back to default ordering for this sample.
-            reactive_d = float("nan")
-            if pool_selector == "reactive_distance" and first_map_path is not None:
-                try:
-                    from .docking.reactive_distance import reactive_distance_score
-                    reactive_d = reactive_distance_score(
-                        sub_out, first_map_path, states,
-                        ligand_chain=opts.get("ligand_chain", "X"),
-                    )
-                except Exception as exc:
-                    click.echo(
-                        f"  pool sample {i} reactive_distance failed: {exc}",
-                        err=True,
-                    )
-            if pool_selector == "reactive_distance":
-                # Reactive_d first (lower = better), then clash/mcs/aff.
-                # NaN is sorted last via math.isnan check.
-                import math as _math
-                rd_sort = float("inf") if _math.isnan(reactive_d) else reactive_d
-                score_key = (rd_sort, clash_max, mcs_max, aff_sum)
-            else:
-                score_key = (clash_max, mcs_max, aff_sum)
-            pool_results.append((score_key, i, rec_path, result_i, reactive_d))
-        if not pool_results:
-            raise click.UsageError(
-                "receptors_pool: no sample produced a final candidate. "
-                "Check that each receptor file exists + AAM mapping survives."
-            )
-        # Variant D v2 (2026-05-12): noise-vs-signal guard for pool selector
-        # — symmetric to Variant E v2 (commit d934782). If reactive_d spread
-        # across pool < pool_reactive_d_guard (default 1.0 Å), fall back to
-        # default (clash, mcs, aff) ordering so a sub-noise rd difference
-        # doesn't promote a structurally inferior receptor. orf2 PHASE 8
-        # incident: rd spread 1.04 Å (barely above) picked sample with mcs_P
-        # 2.59 over default's mcs_P 2.21 → R-RMSD 2.05→2.92 regression.
-        # Loosening guard to 1.5 Å avoids that edge case.
-        if pool_selector == "reactive_distance" and pool_results:
-            rd_vals = [t[4] for t in pool_results if not float("nan") == t[4] and t[4] == t[4]]
-            if rd_vals:
-                rd_spread = max(rd_vals) - min(rd_vals)
-                guard = float(opts.get("pool_reactive_d_guard", 1.5))
-                if rd_spread <= guard:
-                    # Re-sort by default (clash, mcs, aff); use rd as tie-breaker
-                    click.echo(
-                        f"receptors_pool[reactive_distance] guard fired: "
-                        f"rd spread {rd_spread:.2f} Å <= {guard:.2f} Å, "
-                        "falling back to default (clash, mcs, aff) ordering"
-                    )
-                    pool_results = [
-                        ((t[0][1], t[0][2], t[0][3], t[0][0]), t[1], t[2], t[3], t[4])
-                        for t in pool_results
-                    ]
-        pool_results.sort(key=lambda t: t[0])
-        best = pool_results[0]
-        if pool_selector == "reactive_distance":
-            click.echo(
-                f"receptors_pool[reactive_distance]: scanned "
-                f"{len(receptor_pool)} samples, best = #{best[1]} "
-                f"({best[2].name}), reactive_d={best[4]:.2f} Å, "
-                f"clash={best[0][1]}, mcs={best[0][2]:.2f}, "
-                f"sum_aff={best[0][3]:.2f}"
-            )
-        else:
-            click.echo(
-                f"receptors_pool: scanned {len(receptor_pool)} samples, "
-                f"best = #{best[1]} ({best[2].name}), "
-                f"score_key=(clash={best[0][0]}, mcs={best[0][1]:.2f}, "
-                f"sum_aff={best[0][2]:.2f})"
-            )
-        # Copy best sub-output up to the main out_dir
-        import shutil
-        best_dir = best[3].summary_json.parent
-        for fn in best_dir.iterdir():
-            tgt = out_dir / fn.name
-            if fn.is_file():
-                shutil.copy(fn, tgt)
-        result = best[3]
-        # Skip the single-receptor path
-        receptor = None
-    else:
-        receptor = receptor
-
-    if receptor is None and not receptor_pool and not receptors_by_state:
-        raise click.UsageError("internal: lost receptor handle")
-
-    # State-specific receptors path (= use first state's receptor as
-    # spec.receptor_pdb for backward compat, and pass full dict as
-    # receptor_pdb_by_state for CoupledRunSpec to dispatch per-state).
-    if receptors_by_state and receptor is None and not receptor_pool:
-        # Use R-state receptor as the "anchor" for shared fields (= pocket
-        # box, AAM, ligand prep); per-state receptor_pdb_by_state overrides
-        # in run_coupled.
-        receptor = receptors_by_state.get(seed_state) or list(receptors_by_state.values())[0]
-
-    if receptor is not None:
-        spec = CoupledRunSpec(
-            case=loaded["case"],
-            states=states,
-            seed_state=seed_state,
-            state_sdf=state_sdf,
-            state_aam_smiles_mol=aam_smiles_by_state,
-            receptor_pdb=Path(receptor),
-            receptor_pdb_by_state=(
-                {s: Path(p) for s, p in receptors_by_state.items()}
-                if receptors_by_state else None
-            ),
-            pocket_center=pocket_center,
-            pocket_size=pocket_size,
-            out_dir=out_dir,
-            bidirectional=bidirectional,
-            top_seed=top_seed,
-            num_modes=int(opts.get("num_modes", DEFAULT_GNINA_NUM_MODES)),
-            exhaustiveness=int(opts.get("exhaustiveness", DEFAULT_GNINA_EXHAUSTIVENESS)),
-            cpu=int(opts.get("cpu", 4)),
-            seed=int(opts.get("seed", 42)),
-            ligand_resname=opts.get("ligand_resname", "UNL"),
-            symmetry_strategy=symmetry_strategy,
-            byproduct_sdfs_by_state=byproducts_by_state,
-            map_json_path=first_map_path,
-            neb_uff_relax=bool(opts.get("neb_uff_relax", False)),
-            pocket_uff_relax=bool(opts.get("pocket_uff_relax", False)),
-            neb_inner_radius_aa=float(opts.get("neb_inner_radius_aa", 8.0)),
-            neb_outer_radius_aa=float(opts.get("neb_outer_radius_aa", 12.0)),
-            neb_restrain_all_mcs=bool(opts.get("neb_restrain_all_mcs", True)),
-                neb_restraint_k=float(opts.get("neb_restraint_k", 1.0)),
-            pose_selector=str(opts.get("pose_selector", "default")),
-            bias_grid=bias_grid_spec,
-            multipass=multipass_spec,
-        )
-        result = run_coupled(spec)
-    final = result.final_candidate
-    summary = {
-        "case": result.case,
-        "states": result.states,
-        "n_candidates": len(result.candidates),
-        "summary_json": str(result.summary_json),
-        "final_candidate": (
-            None
-            if final is None
-            else {
-                "affinity_by_state": final.affinity_by_state,
-                "mcs_rmsd_pocket": final.mcs_rmsd_pocket,
-                "clash_count": final.clash_count,
-                "status": final.status,
-                "complex_pdb_by_state": {
-                    s: str(p) for s, p in final.complex_pdb_by_state.items()
-                },
-            }
-        ),
-    }
-    click.echo(json.dumps(summary, indent=2))
-    if final is None:
-        raise click.ClickException("build produced no surviving candidate; see current summary")
-
-
-def _run_build_assembly(loaded, out_dir: Path, states_block: dict, maps_block: list,
-                        pocket_center: tuple, pocket_size: tuple) -> None:
-    """``build`` for states with several molecules (docking/assembly.py)."""
-    from .docking.assembly import AssemblySpec, parse_entry, run_assembly
-
-    coupled = loaded["coupled"]
-    opts = dict(coupled.get("options") or {})
-    unused = [k for k in ("multipass", "bias_grid", "bridge_dock", "byproducts", "cofactor_from_pdb",
-                          "pocket_uff_relax", "neb_uff_relax", "bidirectional") if opts.get(k)]
-    if unused or coupled.get("receptors_pool"):
-        raise click.UsageError(
-            "states with several molecules do not use " + ", ".join(unused or ["receptors_pool"])
-            + "; set the search under `coupled.assembly:` and list every molecule under `states:`")
-    if len(maps_block) != 1:
-        raise click.UsageError("states with several molecules need exactly one `maps:` entry")
-    states = {s: [parse_entry(v) for v in (val if isinstance(val, list) else [val])]
-              for s, val in states_block.items()}
-    mapped = json.loads(Path(maps_block[0]["path"]).read_text()).get("mapped_smiles") or {}
-    missing = [s for s in states if not mapped.get(s)]
-    if missing:
-        raise click.UsageError(f"map {maps_block[0]['path']} lacks mapped_smiles for {missing}")
-    receptors = coupled.get("receptors") or {s: coupled["receptor"] for s in states}
-    if set(states) - set(receptors):
-        raise click.UsageError(f"`receptors:` lacks {sorted(set(states) - set(receptors))}")
-    search = dict(opts.get("assembly") or {})
-    known = {"n_seeds": int, "keep": int, "nac_threshold_aa": float, "nac_target_aa": float,
-             "nac_score_weight": float, "n_conformers": int}
-    contacts = tuple((int(i), int(j)) for i, j in search.pop("contacts", None) or [])
-    angles = tuple((int(i), int(j), int(m), float(deg)) for i, j, m, deg in search.pop("angles", None) or [])
-    if set(search) - set(known):
-        raise click.UsageError(f"unknown coupled.assembly keys: {sorted(set(search) - set(known))}")
-    kwargs = {k: known[k](v) for k, v in search.items()}
-    kwargs.update({k: int(opts[k]) for k in ("num_modes", "exhaustiveness", "cpu", "seed") if k in opts})
-    spec = AssemblySpec(contacts=contacts, angles=angles, states=states, mapped_smiles=mapped, receptors=receptors, out_dir=out_dir,
-                        pocket_center=pocket_center, pocket_size=pocket_size,
-                        seed_state=opts.get("seed_state") or ("R" if "R" in states else next(iter(states))),
-                        case=loaded["case"], **kwargs)
     try:
-        summary = run_assembly(spec)
-    except (ValueError, RuntimeError) as exc:
+        return build_from_config(config_path, out_dir, search=reactive_dock,
+                                 gauss_strength=gauss_strength, relax=relax)
+    except (ValueError, RuntimeError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
-    final = summary["final_candidate"]
-    click.echo(json.dumps({
-        "case": summary["case"], "mode": "assembly", "states": summary["states"],
-        "n_candidates": len(summary["candidates"]),
-        "n_valid": sum(c["valid"] for c in summary["candidates"]),
-        "summary_json": str(out_dir / "summary.json"),
-        "final_candidate": final and {k: final[k] for k in (
-            "complex_pdb_by_state", "components_by_state", "seed_geometry", "other_geometry", "relaxation")},
-    }, indent=2))
-    if final is None:
-        raise click.ClickException("no pair passed the structural checks; see `checks` in summary.json")
 
 
 @cli.command("curate")
@@ -1348,13 +620,12 @@ def _run_build_assembly(loaded, out_dir: Path, states_block: dict, maps_block: l
 @click.option(
     "--verify-smiles",
     default=None,
-    help="optional canonical SMILES; if set, substructure-match the in-PDB "
-         "ligand against this SMILES and emit `verify_atom_order` block in "
-         "the JSON output (use in `--mode product` to confirm the existing "
-         "ligand pose lines up with the SMILES the pipeline assumes).",
+    help="match the retained product ligand to this SMILES and report its atom order",
 )
 @click.option("--keep-waters", is_flag=True, help="Retain ordered waters; review their role before docking or MD.")
 @click.option("--chain", default=None, help="keep only this chain")
+@click.option("--ligand-residue", default=None, metavar="CHAIN:RESSEQ",
+              help="the copy of the ligand that marks the pocket, if there are several (default: the first)")
 @click.option("--keep-resname", "keep_resnames", multiple=True,
               help="also keep this cofactor/ion residue (added to the default list, e.g. NAP)")
 @click.option("--drop-resname", "drop_resnames", multiple=True,
@@ -1368,15 +639,15 @@ def curate(
     verify_smiles: str | None,
     keep_waters: bool,
     chain: str | None,
+    ligand_residue: str | None,
     keep_resnames: tuple[str, ...],
     drop_resnames: tuple[str, ...],
     out_dir: Path,
 ) -> None:
     """Curate any receptor PDB and emit receptor.pdb + pocket.json.
 
-    Supports AF3-skip mode for apo / analogue / homologue / product PDBs.
-    With `--verify-smiles`, additionally substructure-match the in-PDB ligand
-    against the given SMILES and append a `verify_atom_order` block.
+    With `--verify-smiles`, match the retained product ligand and append
+    its atom order to the report.
     """
     from .receptor.curator import curate_receptor
 
@@ -1386,18 +657,24 @@ def curate(
         if len(parts) != 3:
             raise click.BadParameter("--pocket-center expects 'x,y,z'")
         center = (parts[0], parts[1], parts[2])
-    res = curate_receptor(
-        pdb,
-        out_dir,
-        source_mode=mode,
-        ligand_resnames=[ligand_resname] if ligand_resname else None,
-        pocket_center=center,
-        keep_waters=keep_waters,
-        chain=chain,
-        drop_resnames=list(drop_resnames),
-        keep_static=(None if not keep_resnames else
-                     [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
-    )
+    if verify_smiles and mode != "product":
+        raise click.BadParameter("Use --mode product to keep the ligand checked by --verify-smiles.")
+    try:
+        res = curate_receptor(
+            pdb,
+            out_dir,
+            source_mode=mode,
+            ligand_resnames=[ligand_resname] if ligand_resname else None,
+            pocket_center=center,
+            keep_waters=keep_waters,
+            chain=chain,
+            ligand_residue=ligand_residue,
+            drop_resnames=list(drop_resnames),
+            keep_static=(None if not keep_resnames else
+                         [*DEFAULT_KEEP_STATIC_ENTITIES, *[r.upper() for r in keep_resnames]]),
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     payload: dict = {
         "receptor_pdb": str(res.receptor_pdb),
         "stripped_pdb": str(res.stripped_pdb),
@@ -1408,7 +685,8 @@ def curate(
         "source_mode": res.source_mode,
     }
     pocket = json.loads((Path(out_dir) / "pocket.json").read_text())
-    for key in ("other_residues_removed", "altloc_residues_resolved"):
+    for key in ("other_residues_removed", "altloc_residues_resolved", "selenomethionine_to_methionine",
+                "bonds_to_removed_residues", "other_copies_of_ligand"):
         payload[key] = pocket[key]
     if pocket["other_residues_removed"]:
         click.echo("curate: removed residues not on the keep list: "
@@ -1423,7 +701,21 @@ def curate(
                 "--verify-smiles requires --ligand (or an auto-detected "
                 "ligand resname) to identify which residue to match."
             )
-        v = verify_ligand_atom_order(pdb, v_lig, verify_smiles)
+        from .validation.qmmm_oracle import parse_residue_id, residue_id
+
+        candidates = {residue_id(line) for line in res.receptor_pdb.read_text().splitlines()
+                      if line.startswith(("ATOM  ", "HETATM")) and line[17:20].strip() == v_lig}
+        if ligand_residue is not None:
+            ch, number, icode = parse_residue_id(ligand_residue)
+            candidates &= {f"{ch}:{number}{icode}"}
+        if len(candidates) != 1:
+            raise click.BadParameter("--verify-smiles needs one retained ligand. "
+                                     "Use --ligand-residue CHAIN:RESSEQ. "
+                                     f"Matching residues: {', '.join(sorted(candidates)) or 'none'}.")
+        try:
+            v = verify_ligand_atom_order(res.receptor_pdb, candidates.pop(), verify_smiles)
+        except ValueError as exc:
+            raise click.ClickException(f"--verify-smiles: {exc}") from exc
         payload["verify_atom_order"] = {
             "matched": v.matched,
             "n_atoms_pdb": v.n_atoms_mol,
@@ -1431,6 +723,8 @@ def curate(
             "map_pdb_to_smiles": v.map_pdb_to_smiles,
         }
     click.echo(json.dumps(payload, indent=2))
+    if verify_smiles and not v.matched:
+        raise SystemExit(1)
 
 
 @cli.command()
@@ -1455,7 +749,7 @@ def curate(
 @click.option(
     "--ligand-resseq",
     default=None,
-    help="residue number (with insertion code) of the ligand, when its chain holds several molecules",
+    help="ligand residue as CHAIN:RESSEQ, including its insertion code",
 )
 @click.option(
     "--cofactor-resname",
@@ -1469,10 +763,8 @@ def curate(
 )
 @click.option(
     "--cofactor-resseq",
-    type=int,
     default=None,
-    help="residue number of the NAC partner; needed when it is a protein residue "
-         "(e.g. --cofactor-resname ASP --cofactor-atom-name OD2 --cofactor-resseq 124)",
+    help="NAC partner residue as CHAIN:RESSEQ, including the insertion code (e.g. A:124B)",
 )
 @click.option(
     "--cofactor-chain",
@@ -1499,7 +791,7 @@ def validate(
     ligand_resseq: str | None,
     cofactor_resname: str | None,
     cofactor_atom_name: str | None,
-    cofactor_resseq: int | None,
+    cofactor_resseq: str | None,
     cofactor_chain: str | None,
     out_path: Path | None,
     atom_mapping_out: Path | None,
@@ -1513,16 +805,19 @@ def validate(
     """
     from .validation.structure_check import validate_complex
 
-    res = validate_complex(
-        complex_pdb,
-        smiles,
-        ligand_chain=ligand_chain,
-        ligand_resseq=ligand_resseq,
-        cofactor_resname=cofactor_resname,
-        cofactor_atom_name=cofactor_atom_name,
-        cofactor_resseq=cofactor_resseq,
-        cofactor_chain=cofactor_chain,
-    )
+    try:
+        res = validate_complex(
+            complex_pdb,
+            smiles,
+            ligand_chain=ligand_chain,
+            ligand_resseq=ligand_resseq,
+            cofactor_resname=cofactor_resname,
+            cofactor_atom_name=cofactor_atom_name,
+            cofactor_resseq=cofactor_resseq,
+            cofactor_chain=cofactor_chain,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     payload = res.to_json()
     if atom_mapping_out is not None:
         atom_mapping_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1553,14 +848,18 @@ def validate(
               help="max |candidate - oracle| reaction-centre distance error (A)")
 @click.option("--heavy-atom-thresh", type=float,
               default=DEFAULT_HEAVY_ATOM_RMSD_THRESH_A, show_default=True,
-              help="max Kabsch reactive-block RMSD vs oracle (A); cross-method "
-                   "calibration knob (plan v3 §9)")
+              help="maximum superposed heavy-atom RMSD from the reference (A)")
+@click.option("--reactive-residue", "reactive_residues", multiple=True,
+              help="include a participating residue as CHAIN:RESSEQ; repeat as needed")
+@click.option("--residue-map", "residue_maps", multiple=True,
+              help="reference-to-candidate CHAIN:RESSEQ=CHAIN:RESSEQ; repeat as needed")
 @click.option("--out", "out_path", default=None,
               type=click.Path(path_type=Path),
               help="optional JSON output; stdout if omitted")
 def validate_oracle(
     candidate_a: Path, candidate_b: Path, oracle_a: Path, oracle_b: Path,
     rxn_center_thresh: float, heavy_atom_thresh: float, out_path: Path | None,
+    reactive_residues: tuple[str, ...], residue_maps: tuple[str, ...],
 ) -> None:
     """Level-1 reaction-centre gate: compare an PairZyme R/P (or any edge)
     candidate against the QM/MM oracle for one elementary edge.
@@ -1572,25 +871,37 @@ def validate_oracle(
     """
     from .validation.reaction_success import evaluate_level1
 
-    res = evaluate_level1(
-        candidate_a, candidate_b, oracle_a, oracle_b,
-        rxn_center_thresh_a=rxn_center_thresh,
-        heavy_atom_thresh_a=heavy_atom_thresh,
-    )
+    from .validation.qmmm_oracle import parse_residue_id
+
+    residue_map = {}
+    for value in residue_maps:
+        try:
+            reference, candidate = value.split("=")
+            parse_residue_id(reference)
+            parse_residue_id(candidate)
+        except ValueError as exc:
+            raise click.BadParameter("use CHAIN:RESSEQ=CHAIN:RESSEQ", param_hint="--residue-map") from exc
+        if reference in residue_map:
+            raise click.BadParameter("give one mapping per reference residue", param_hint="--residue-map")
+        residue_map[reference] = candidate
+    for residue in reactive_residues:
+        try:
+            parse_residue_id(residue)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--reactive-residue") from exc
+    try:
+        res = evaluate_level1(
+            candidate_a, candidate_b, oracle_a, oracle_b,
+            rxn_center_thresh_a=rxn_center_thresh,
+            heavy_atom_thresh_a=heavy_atom_thresh,
+            reactive_residues=reactive_residues, residue_map=residue_map,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc).replace("reactive_residues", "--reactive-residue")
+                                   .replace("residue_map", "--residue-map")) from exc
     payload = {
         "success": res.success,
-        # C-P3: typed status. Pipelines should branch on this rather than
-        # parsing notes/strings. `no_reaction_at_endpoints` is the GCPII
-        # dataset condition (locked: NLN glyco-Asn 17.7 A from nucleophile,
-        # honest-exclude), not a geometry failure — distinct from
-        # `matching_gap` (oracle has bonds, none located in candidate by
-        # name) or `oracle_no_reactive_block` (no non-protein heavy atoms).
         "status": res.status,
-        # C-P2: distinct gate fields. `success` is their conjunction
-        # (back-compat); use these to tell "reaction chemistry reproduced
-        # but conformer differs (expected by cross-method calibration)"
-        # from "reaction centre wrong (real failure)". None when the
-        # gate couldn't be evaluated (no bond / no matched atoms).
         "reaction_center_pass": res.reaction_center_pass,
         "rmsd_pass": res.rmsd_pass,
         "heavy_atom_rmsd_a": res.heavy_atom_rmsd_a,
@@ -1603,6 +914,8 @@ def validate_oracle(
         ],
         "thresholds": {"rxn_center_a": rxn_center_thresh,
                        "heavy_atom_a": heavy_atom_thresh},
+        "extra_heavy_atoms_a": res.extra_heavy_atoms_a,
+        "extra_heavy_atoms_b": res.extra_heavy_atoms_b,
         "notes": res.notes,
     }
     if out_path is not None:
@@ -1614,337 +927,108 @@ def validate_oracle(
 
 
 @cli.command()
-@click.option(
-    "--reaction-smiles",
-    "-r",
-    required=True,
-    help="reaction SMILES (e.g. 'CC(=O)O.CO>>CC(=O)OC.O'); split on >>",
-)
-@click.option(
-    "--protein-fasta",
-    required=True,
-    type=click.Path(path_type=Path, exists=True),
-    help="protein FASTA for the receptor",
-)
-@click.option(
-    "--out",
-    "out_dir",
-    required=True,
-    type=click.Path(path_type=Path),
-    help="root output directory",
-)
-@click.option(
-    "--backend",
-    type=click.Choice(["af3", "boltz"], case_sensitive=False),
-    default="af3",
-    show_default=True,
-)
-@click.option(
-    "--reactive-dock",
-    type=click.Choice(["gauss", "multiseed", "tether"], case_sensitive=False),
-    default="multiseed",
-    show_default=True,
-)
-@click.option(
-    "--mapper",
-    type=click.Choice(["rxnmapper", "slap", "mcs", "auto"]),
-    default="rxnmapper",
-    show_default=True,
-)
-@click.option(
-    "--run-config",
-    "run_config_path",
-    default=None,
-    type=click.Path(path_type=Path, exists=True),
-    help="AF3 run-config YAML (af3_dir / db_dir / hmmer_bindir / preflight)",
-)
-@click.option(
-    "--ligand-chain",
-    default="X",
-    show_default=True,
-    help="ligand chain id (validation step expects this)",
-)
-@click.option(
-    "--cofactor-resname",
-    default=None,
-    help="optional cofactor residue name for validation NAC probe",
-)
-@click.option(
-    "--cofactor-atom-name",
-    default=None,
-    help="optional cofactor reactive atom name for validation NAC probe",
-)
-@click.option(
-    "--build-yaml",
-    "build_yaml_path",
-    default=None,
-    type=click.Path(path_type=Path, exists=True),
-    help=(
-        "pre-prepared build YAML (case / receptors / pocket / states / maps "
-        "/ coupled.*). When supplied, the pipeline runs build + validate "
-        "end-to-end; when omitted, only the map step runs (MVP)."
-    ),
-)
+@click.option("--reaction-smiles", "-r", required=True,
+              help="reaction SMILES (e.g. 'CC(=O)O.CO>>CC(=O)OC.O')")
+@click.option("--build-yaml", "build_yaml_path", default=None, type=click.Path(path_type=Path, exists=True),
+              help="build YAML with receptor, pocket_json, states and coupled; without it, only the atom map is written")
+@click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path), help="output directory")
+@click.option("--mapper", type=click.Choice(["rxnmapper", "slap", "mcs", "auto", "given"]), default="rxnmapper", show_default=True)
+@click.option("--reactive-dock", type=click.Choice(["gauss", "multiseed", "tether", "none"], case_sensitive=False),
+              default=None, help="as in `pairzyme build`")
+@click.option("--relax/--no-relax", default=None, help="as in `pairzyme build`")
 def run(
     reaction_smiles: str,
-    protein_fasta: Path,
-    out_dir: Path,
-    backend: str,
-    reactive_dock: str,
-    mapper: str,
-    run_config_path: Path | None,
-    ligand_chain: str,
-    cofactor_resname: str | None,
-    cofactor_atom_name: str | None,
     build_yaml_path: Path | None,
+    out_dir: Path,
+    mapper: str,
+    reactive_dock: str | None,
+    relax: bool | None,
 ) -> None:
-    """End-to-end pipeline: map → predict → build → validate → record.
+    """Map the reaction, build the complexes and validate every molecule.
 
-    Produces ``out_dir/{map.json, predict/, build/, validate/, SESSION_LOG.md,
-    REPORT.md}``. ``--reactive-dock`` picks the NAC enforcement variant
-    (default ``multiseed``), ``--backend`` selects AF3 / Boltz.
+    The receptor and pocket in the build YAML come from `curate` or `predict`.
+    The atom map of this run replaces the R/P entry of `maps:` in the YAML.
+
+    Writes <out>/map/mapping.json, <out>/build/, <out>/validate/validation.json
+    and <out>/REPORT.md. The exit code is 1 if a complex fails the validation.
     """
-    from datetime import datetime
+    import yaml as _yaml
 
-    from .aam.bond_changes import extract_bond_changes
     from .aam.atom_flow import classify_atom_flow
+    from .common.yaml_loader import absolute_build_config
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    log_lines: list[str] = [
-        "# pairzyme run session log", "",
-        f"Start: {datetime.now().isoformat(timespec='seconds')}",
-        f"Reaction SMILES: `{reaction_smiles}`",
-        f"Backend: {backend}, reactive-dock: {reactive_dock}, mapper: {mapper}",
-        "",
-    ]
-
-    # --- Step 1: map
-    map_dir = out_dir / "map"
-    map_dir.mkdir(exist_ok=True)
-    map_json = map_dir / "mapping.json"
-    log_lines.append("## Step 1: map")
-    if mapper == "rxnmapper":
-        from .aam.rxnmapper_wrap import map_reaction
-        res = map_reaction(reaction_smiles)
-        mapped, confidence = res.mapped_rxn, res.confidence
-    elif mapper == "mcs":
-        from .aam.mcs_mapper import map_reaction_mcs
-        r = map_reaction_mcs(reaction_smiles)
-        mapped, confidence = r.mapped_rxn, r.confidence
-    elif mapper == "auto":
-        from .aam.auto_mapper import map_reaction_auto
-        r = map_reaction_auto(reaction_smiles)
-        mapped, confidence = r.mapped_rxn, r.confidence
-    else:
-        raise click.UsageError(f"mapper={mapper!r} not yet supported by pipeline")
-
-    bcs = extract_bond_changes(mapped)
-    r_smi, p_smi = mapped.split(">>", 1)
-    map_payload = {
-        "input": reaction_smiles,
-        "mapped_rxn": mapped,
-        "confidence": confidence,
-        "mapper": mapper,
-        "mapped_smiles": {"R": r_smi, "P": p_smi},
-        "sides": ["R", "P"],
-        "bond_changes": [
-            {"map_i": b.map_i, "map_j": b.map_j, "kind": b.kind} for b in bcs
-        ],
-        "atom_flow": classify_atom_flow(mapped),
-    }
-    map_json.write_text(json.dumps(map_payload, indent=2))
-    log_lines.append(f"- mapped (confidence {confidence:.3f}): `{mapped}`")
-    log_lines.append(f"- bond_changes: {len(bcs)} ({sum(1 for b in bcs if b.kind=='forming')} forming, {sum(1 for b in bcs if b.kind=='breaking')} breaking)")
-    log_lines.append(f"- map.json: {map_json}")
-    log_lines.append("")
-
-    # --- Step 2 + 3: build (= predict + collect + dock + merge in one pass).
-    # Requires a pre-prepared build YAML for case-specific receptor / pocket /
-    # ligand SDFs. The pipeline overrides `maps[].path` so the build picks up
-    # OUR map.json produced above instead of whatever the YAML referenced.
-    build_dir = out_dir / "build"
-    build_dir.mkdir(exist_ok=True)
-    build_complex: Path | None = None
-    build_endpoints: dict[str, Path] = {}
-    claimed_states = ["R", "P"]
-    build_error: str | None = None
-    built_components: dict | None = None
-    log_lines.append("## Step 2-3: predict + build (coupled-mode)")
+    payload = _map_payload(reaction_smiles, mapper)
+    payload["atom_flow"] = classify_atom_flow(payload["mapped_rxn"])
+    map_json = out_dir / "map" / "mapping.json"
+    map_json.parent.mkdir(parents=True, exist_ok=True)
+    map_json.write_text(json.dumps(payload, indent=2))
+    kinds = [b["kind"] for b in payload["bond_changes"]]
+    report = ["# Pipeline report", "", f"- Reaction: `{reaction_smiles}`",
+              f"- Atom map ({mapper}, confidence {payload['confidence']:.3f}): {map_json}",
+              f"- Bonds: {kinds.count('forming')} forming, {kinds.count('breaking')} breaking"]
+    result = {"out_dir": str(out_dir), "map_json": str(map_json), "n_bond_changes": len(kinds)}
+    problem = None
     if build_yaml_path is None:
-        log_lines.append("- skipped (no --build-yaml supplied; map-only MVP run)")
-        log_lines.append("- to run end-to-end, prepare a build YAML and re-invoke `pairzyme run` with `--build-yaml`")
+        report.append("- Build: not requested (no --build-yaml)")
     else:
-        import yaml as _yaml
-        import subprocess as _sub
-        rewritten_yaml = build_dir / "build.yaml"
-        d = _yaml.safe_load(build_yaml_path.read_text())
-        claimed_states = list(dict.fromkeys([*claimed_states, *(d.get("states") or {})]))
-        base = build_yaml_path.parent
-        # Absolutize relative paths so the rewritten yaml works from build_dir.
-        if isinstance(d.get("maps"), list):
-            for m in d["maps"]:
-                # Point every map entry to OUR pipeline-produced mapping.json
-                m["path"] = str(map_json.resolve())
-        for k in ("protein_fasta", "receptor", "pocket_json"):
-            if k in d and isinstance(d[k], str) and not Path(d[k]).is_absolute():
-                d[k] = str((base / d[k]).resolve())
-        if isinstance(d.get("receptors"), dict):
-            for s, p in list(d["receptors"].items()):
-                if not Path(str(p)).is_absolute():
-                    d["receptors"][s] = str((base / p).resolve())
-        def absolute(x):
-            if isinstance(x, dict):
-                return {**x, "sdf": absolute(x["sdf"])} if x.get("sdf") else x
-            if str(x).startswith("receptor:") or Path(str(x)).is_absolute():
-                return x
-            return str((base / str(x)).resolve())
+        build_dir = out_dir / "build"
+        build_dir.mkdir(exist_ok=True)
+        config = _yaml.safe_load(build_yaml_path.read_text())
+        others = [m for m in config.get("maps") or [] if set(m.get("sides") or []) - {"R", "P"}]
+        config["maps"] = [{"sides": ["R", "P"], "path": str(map_json.resolve())}, *others]
+        build_yaml = build_dir / "build.yaml"
+        build_yaml.write_text(_yaml.safe_dump(absolute_build_config(config, build_yaml_path.parent), sort_keys=False))
+        validation, final = {"overall_ok": False, "endpoints": {}}, None
+        try:
+            manifest = _build(build_yaml, build_dir, reactive_dock=reactive_dock and reactive_dock.lower(),
+                              relax=relax)
+            final = manifest["final_candidate"]
+            if final is None:
+                problem = _no_candidate(manifest)
+        except click.ClickException as exc:
+            problem = exc.message
+        if final is not None:
+            validation = _validate_endpoints(final, payload["mapped_smiles"])
+            if not validation["overall_ok"]:
+                problem = "a complex failed the validation"
+            result["complex_pdb_by_state"] = final["complex_pdb_by_state"]
+            report += [f"- Complex {s}: {p}" for s, p in final["complex_pdb_by_state"].items()]
+        validation_json = out_dir / "validate" / "validation.json"
+        validation_json.parent.mkdir(exist_ok=True)
+        validation_json.write_text(json.dumps(validation, indent=2))
+        result["validation_json"] = str(validation_json)
+        report += [f"- {s}: {e['status']}" + (f" ({e['reason']})" if e.get("reason") else "")
+                   for s, e in validation["endpoints"].items()]
+        report.append(f"- Validation: {validation_json}")
+        if problem:
+            report.append(f"- Problem: {problem}")
+    (out_dir / "REPORT.md").write_text("\n".join(report) + "\n")
+    result["report"] = str(out_dir / "REPORT.md")
+    click.echo(json.dumps(result, indent=2))
+    if problem:
+        raise click.ClickException(problem)
 
-        if isinstance(d.get("states"), dict):
-            for s, p in list(d["states"].items()):
-                d["states"][s] = [absolute(x) for x in p] if isinstance(p, list) else absolute(p)
-        rewritten_yaml.write_text(_yaml.safe_dump(d, sort_keys=False))
 
-        cmd = [
-            sys.executable, "-m", "pairzyme.cli", "build",
-            "--config", str(rewritten_yaml),
-            "--out", str(build_dir),
-            "--reactive-dock", reactive_dock,
-        ]
-        log_lines.append(f"- yaml (with map.json replaced): {rewritten_yaml}")
-        log_lines.append(f"- cmd: `{' '.join(cmd)}`")
-        proc = _sub.run(cmd, capture_output=True, text=True, timeout=7200)
-        (build_dir / "build_stdout.txt").write_text(proc.stdout)
-        (build_dir / "build_stderr.txt").write_text(proc.stderr)
-        log_lines.append(f"- exit_code: {proc.returncode}")
-        if proc.returncode == 0:
-            # The final JSON printed by THIS subprocess is the current-run
-            # manifest. Never discover candidates through persistent shortcuts.
-            manifest = None
-            lines = proc.stdout.splitlines()
-            for i in range(len(lines) - 1, -1, -1):
-                if lines[i].startswith("{"):
-                    try:
-                        manifest = json.loads("\n".join(lines[i:]))
-                    except json.JSONDecodeError:
-                        continue
-                    break
-            final = manifest.get("final_candidate") if isinstance(manifest, dict) else None
-            if isinstance(final, dict) and isinstance(final.get("complex_pdb_by_state"), dict):
-                for state, path in final["complex_pdb_by_state"].items():
-                    if isinstance(path, str) and path:
-                        build_endpoints[state] = Path(path)
-                claimed_states = list(dict.fromkeys([*claimed_states,
-                                                     *(manifest.get("states") or []),
-                                                     *build_endpoints]))
-                build_complex = build_endpoints.get("R")
-                built_components = final.get("components_by_state")
-                log_lines.append(f"- current endpoint manifest: {build_endpoints}")
-            else:
-                build_error = "current build manifest has no final candidate endpoints"
-        else:
-            build_error = "build failed; see build_stderr.txt"
-        if build_error:
-            log_lines.append(f"- {build_error}")
-    log_lines.append("")
+def _validate_endpoints(final: dict, mapped_smiles: dict[str, str]) -> dict:
+    """Check every molecule that the build placed, and that it placed all molecules of the reaction."""
+    from rdkit import Chem
 
-    # --- Step 4: validate
-    log_lines.append("## Step 4: validate")
-    validate_dir = out_dir / "validate"
-    validate_dir.mkdir(exist_ok=True)
-    endpoint_results: dict[str, dict] = {}
-    atom_mappings: dict[str, list] = {}
-    references = {"R": r_smi, "P": p_smi}
-    if build_yaml_path is not None:
-        from rdkit import Chem
-        from .validation.structure_check import validate_complex
-        from .validation.qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES
+    from .validation.structure_check import validate_component
 
-        for state in claimed_states:
-            path, reference = build_endpoints.get(state), references.get(state)
-            mol = Chem.MolFromSmiles(reference) if reference else None
-            components = (list(Chem.GetMolFrags(mol, asMols=True)) if mol is not None else [])
-            entry = {"status": "unassessed", "overall_ok": False,
-                     "complex_pdb": str(path) if path else None,
-                     "reference_smiles": reference,
-                     "components": [Chem.MolToSmiles(m) for m in components]}
-            endpoint_results[state] = entry
-            if build_error:
-                entry["reason"] = build_error
-            elif path is None or not path.is_file():
-                entry["reason"] = "endpoint absent from current manifest or file missing"
-            elif not components:
-                entry["reason"] = "no reaction-state reference for this endpoint"
-            elif (built_components or {}).get(state):
-                from .validation.structure_check import validate_component
-
-                checks = [validate_component(path, c["smiles"], c["residue"], linked=c["part_of_protein"])
-                          for c in built_components[state]]
-                entry["components"] = checks
-                entry["overall_ok"] = len(checks) == len(components) and all(c["ok"] for c in checks)
-                entry["status"] = "passed" if entry["overall_ok"] else "failed"
-                atom_mappings[state] = built_components[state]
-            elif len(components) != 1:
-                entry["reason"] = (
-                    "multiple reaction components; component-to-chain provenance unavailable; "
-                    "no full-state SMILES comparison against a single ligand chain performed"
-                )
-            else:
-                # A single-component reference may only cover one ligand
-                # chain. Other non-protein components remain explicitly
-                # unassessed until their state/chain provenance is supplied.
-                extra = sorted({(ln[17:20].strip(), ln[21:27].strip())
-                    for ln in path.read_text().splitlines()
-                    if ln.startswith(("ATOM  ", "HETATM")) and ln[21:22] != ligand_chain
-                    and ln[17:20].strip() not in STANDARD_AMINO_ACIDS | WATER_RESNAMES})
-                try:
-                    res = validate_complex(
-                        path, reference, ligand_chain=ligand_chain,
-                        cofactor_resname=cofactor_resname,
-                        cofactor_atom_name=cofactor_atom_name,
-                    )
-                except (ValueError, RuntimeError, OSError) as exc:
-                    entry.update(status="failed", reason=str(exc))
-                else:
-                    entry["validation"] = res.to_json()
-                    atom_mappings[state] = res.atom_mapping
-                    entry["overall_ok"] = res.overall_ok and not extra
-                    entry["status"] = "passed" if entry["overall_ok"] else "failed"
-                    if extra:
-                        entry.update(status="unassessed", unassessed_components=extra,
-                                     reason="component reference/chain provenance unavailable for additional residues")
-            log_lines.append(f"- {state}: {entry['status']}" +
-                             (f" ({entry['reason']})" if "reason" in entry else ""))
-    else:
-        log_lines.append("- skipped (map-only run)")
-    validation_ok = bool(endpoint_results) and all(e["overall_ok"] for e in endpoint_results.values())
-    validation_payload = {"overall_ok": validation_ok, "endpoints": endpoint_results}
-    (validate_dir / "validation.json").write_text(json.dumps(validation_payload, indent=2))
-    (validate_dir / "atom_mapping.json").write_text(json.dumps(atom_mappings, indent=2))
-    log_lines.append("")
-
-    log_lines.append(f"End: {datetime.now().isoformat(timespec='seconds')}")
-    (out_dir / "SESSION_LOG.md").write_text("\n".join(log_lines) + "\n")
-    (out_dir / "REPORT.md").write_text(
-        "# Pipeline report\n\n"
-        f"- Map: {map_json}\n"
-        f"- Build complex: {build_complex if build_complex else '(skipped)'}\n"
-        f"- Endpoints: {build_endpoints}\n"
-        f"- Validation: {validate_dir / 'validation.json'}\n"
-        f"- Atom mapping: {validate_dir / 'atom_mapping.json'}\n"
-    )
-    click.echo(json.dumps({
-        "out_dir": str(out_dir),
-        "map_json": str(map_json),
-        "build_complex": str(build_complex) if build_complex else None,
-        "build_endpoints": {s: str(p) for s, p in build_endpoints.items()},
-        "validation_json": str(validate_dir / "validation.json"),
-        "atom_mapping_json": str(validate_dir / "atom_mapping.json"),
-        "session_log": str(out_dir / "SESSION_LOG.md"),
-        "report": str(out_dir / "REPORT.md"),
-        "n_bond_changes": len(bcs),
-    }, indent=2))
-    if build_yaml_path is not None and not validation_ok:
-        raise click.ClickException("build or structural validation failed; see SESSION_LOG.md")
+    endpoints = {}
+    for state, path in final["complex_pdb_by_state"].items():
+        built = final["components_by_state"][state]
+        checks = [validate_component(Path(path), c["smiles"], c["residue"], linked=c["part_of_protein"]) for c in built]
+        entry = {"complex_pdb": str(path), "reference_smiles": mapped_smiles.get(state), "components": checks,
+                 "status": "passed" if all(c["ok"] for c in checks) else "failed"}
+        if state in mapped_smiles:
+            expected = Chem.MolFromSmiles(mapped_smiles[state])
+            n = len(Chem.GetMolFrags(expected)) if expected is not None else 0
+            if n != len(built):
+                entry.update(status="incomplete", reason=f"the reaction SMILES has {n} molecules, the build placed "
+                                                         f"{len(built)}; list every molecule under `states:`")
+        endpoints[state] = entry
+    return {"overall_ok": all(e["status"] == "passed" for e in endpoints.values()), "endpoints": endpoints}
 
 
 @cli.command("pair-prepare")
@@ -1953,56 +1037,48 @@ def run(
     "config_path",
     required=True,
     type=click.Path(path_type=Path, exists=True),
-    help="Base build YAML (same shape as `pairzyme build --config`). Used as "
-    "template; `coupled.receptors`, `coupled.top_seed`, and reactive-dock "
-    "flags are overridden per (predictor, recv, strategy) loop.",
+    help="build YAML as for `pairzyme build`; its receptor is replaced by those of the pool",
 )
 @click.option(
     "--receptor-pool",
     "pool_path",
     required=True,
     type=click.Path(path_type=Path, exists=True, dir_okay=False),
-    help="Receptor-pool YAML: top-level keys = predictor names "
-    "(`af3` / `boltz2`); values = list of {R: <pdb>, P: <pdb>} entries.",
+    help="YAML with the receptors: `af3:` and/or `boltz2:`, each a list of {R: <file>, P: <file>}",
 )
 @click.option(
     "--out",
     "out_dir",
     required=True,
     type=click.Path(path_type=Path),
-    help="Docked-tree root. Output layout: "
-    "<out>/<predictor>/recv<NN>/<state>/<strategy>/{receptor.pdb, complex_top*.pdb}.",
+    help="output directory: <out>/<predictor>/recv<NN>/<state>/<strategy>/{receptor.pdb, complex_top*.pdb}",
 )
 @click.option(
     "--num-poses",
     type=click.IntRange(min=1),
     default=None,
-    help="`coupled.top_seed` override = pose count per (predictor, recv, state, strategy). "
-    "Default: yaml's coupled.top_seed (= defaults.DEFAULT_COUPLED_TOP_SEED if absent).",
+    help="poses to keep per receptor and strategy (default: coupled.top_seed of the build YAML)",
 )
 @click.option(
     "--reactive-dock",
     default="multiseed",
     show_default=True,
-    help="Comma-separated reactive-dock strategies pooled per receptor. "
-    "Choices: multiseed, tether. e.g. `multiseed,tether`.",
+    help="strategies as in `pairzyme build`, separated by commas: multiseed, tether",
 )
 @click.option(
     "--predictor",
     type=click.Choice(["af3", "boltz2", "both"], case_sensitive=False),
     default="both",
     show_default=True,
-    help="Which predictor branches to run (must exist in --receptor-pool).",
+    help="which part of the pool to use",
 )
 @click.option(
     "--max-receptors",
     type=click.IntRange(min=1),
     default=None,
-    help="Optional cap on receptors-per-predictor (truncates the pool).",
+    help="use only the first receptors of each predictor",
 )
-@click.pass_context
 def pair_prepare(
-    ctx: click.Context,
     config_path: Path,
     pool_path: Path,
     out_dir: Path,
@@ -2011,155 +1087,60 @@ def pair_prepare(
     predictor: str,
     max_receptors: int | None,
 ) -> None:
-    """Orchestrate dock across predictor × receptor × strategy → docked-tree.
+    """Dock every receptor of a pool with every strategy.
 
-    For each combination, the existing coupled-multistate build pipeline runs
-    in a temp directory. Its ``complex_<state>_top{NN}.pdb`` outputs are
-    relocated into the layout consumed by ``pairzyme pair-search``.
+    Runs `pairzyme build` for every combination and copies the complexes to the
+    tree that `pairzyme pair-search` reads.
     """
     import shutil
-    import tempfile
 
     import yaml as _yaml
 
-    from .common.yaml_loader import load_config
+    from .common.yaml_loader import absolute_build_config
 
     strategies = [s.strip().lower() for s in reactive_dock.split(",") if s.strip()]
-    bad = [s for s in strategies if s not in {"multiseed", "tether"}]
-    if bad:
-        raise click.BadParameter(
-            f"--reactive-dock has unsupported entries {bad}; choose from multiseed, tether"
-        )
-
+    if not strategies or set(strategies) - {"multiseed", "tether"}:
+        raise click.BadParameter(f"--reactive-dock: choose from multiseed and tether, got {reactive_dock!r}")
     pool = _yaml.safe_load(pool_path.read_text()) or {}
-    selected_preds = (
-        ("af3", "boltz2") if predictor == "both" else (predictor,)
-    )
-    missing = [p for p in selected_preds if not pool.get(p)]
+    selected = ("af3", "boltz2") if predictor == "both" else (predictor,)
+    missing = [p for p in selected if not pool.get(p)]
     if missing:
-        raise click.UsageError(
-            f"--receptor-pool {pool_path} has no entries for predictor(s) {missing}"
-        )
-
-    base_yaml = load_config(config_path)
-    if "coupled" not in base_yaml:
-        raise click.UsageError("--config yaml needs a `coupled:` block.")
-
-    _MODE_TO_KEY = {"multiseed": "multipass", "tether": "bridge_dock"}
-    out_dir.mkdir(parents=True, exist_ok=True)
+        raise click.UsageError(f"{pool_path} has no entries for {', '.join(missing)}")
+    base = absolute_build_config(_yaml.safe_load(config_path.read_text()) or {}, config_path.parent)
+    for key in ("receptor", "receptors", "receptors_pool"):
+        base.pop(key, None)
     manifest: list[dict] = []
     total_calls = 0
-
-    for pred in selected_preds:
-        entries = pool.get(pred) or []
-        if max_receptors is not None:
-            entries = entries[:max_receptors]
-        for recv_idx, entry in enumerate(entries):
-            r_recv = Path(entry["R"]).resolve()
-            p_recv = Path(entry["P"]).resolve()
-            if not r_recv.exists() or not p_recv.exists():
-                raise click.UsageError(
-                    f"pool[{pred}][{recv_idx}] missing receptor PDB: R={r_recv}, P={p_recv}"
-                )
+    for source in selected:
+        for n, entry in enumerate(pool[source][:max_receptors]):
+            receptors = {state: (pool_path.parent / entry[state]).resolve() for state in ("R", "P")}
+            absent = [str(p) for p in receptors.values() if not p.exists()]
+            if absent:
+                raise click.UsageError(f"{pool_path}, {source} entry {n}: no such file {', '.join(absent)}")
             for strategy in strategies:
-                target_key = _MODE_TO_KEY[strategy]
-                # Mutate a deep copy of the base yaml in place.
-                cfg = json.loads(json.dumps(base_yaml))
-                coupled = cfg["coupled"]
-                coupled["receptors"] = {"R": str(r_recv), "P": str(p_recv)}
-                coupled.pop("receptor", None)
-                coupled.pop("receptors_pool", None)
+                config = {**base, "receptors": {s: str(p) for s, p in receptors.items()}}
                 if num_poses is not None:
-                    coupled["top_seed"] = int(num_poses)
-                # Strategy enable flags
-                for mk in ("bias_grid", "multipass", "bridge_dock"):
-                    blk = coupled.get(mk)
-                    if isinstance(blk, dict):
-                        blk["enabled"] = (mk == target_key)
-                # If the strategy's block is missing, raise — defaults aren't
-                # auto-filled (would silently mis-target non-bezA systems).
-                if target_key not in coupled:
-                    raise click.UsageError(
-                        f"--reactive-dock={strategy} requires `coupled.{target_key}:` "
-                        f"in --config yaml."
-                    )
-
-                with tempfile.TemporaryDirectory(prefix=f"pair_prepare_{pred}_recv{recv_idx:02d}_") as tmp:
-                    tmp_path = Path(tmp)
-                    tmp_yaml = tmp_path / "build.yaml"
-                    tmp_yaml.write_text(_yaml.safe_dump(cfg, sort_keys=False))
-                    work_out = tmp_path / "work"
-                    click.echo(
-                        f"[pair-prepare] {pred} recv{recv_idx:02d} {strategy} → "
-                        f"docking in {work_out}",
-                        err=True,
-                    )
-                    try:
-                        _run_build_coupled(
-                            tmp_yaml,
-                            work_out,
-                            reactive_dock=strategy,
-                            reactive_dock_explicit=True,
-                            gauss_strength=None,
-                            relax=False,
-                            relax_strength=1.0,
-                        )
-                    except SystemExit as exc:
-                        # Click subcommands raise SystemExit on usage error.
-                        raise click.UsageError(
-                            f"[pair-prepare] build failed for {pred}/recv{recv_idx:02d}/{strategy}: {exc}"
-                        ) from exc
-
-                    # Relocate complex_<state>_top<NN>.pdb + receptor_<state>.pdb
-                    for state, recv_src in (("R", r_recv), ("P", p_recv)):
-                        dest = (
-                            out_dir / pred / f"recv{recv_idx:02d}" / state / strategy
-                        )
-                        dest.mkdir(parents=True, exist_ok=True)
-                        # Receptor: prefer the build-emitted curated copy if it
-                        # exists, else the original from the pool yaml.
-                        built_recv = work_out / f"receptor_{state}.pdb"
-                        shutil.copy(built_recv if built_recv.exists() else recv_src, dest / "receptor.pdb")
-                        # Pose PDBs: glob for complex_<state>_top*.pdb (1-indexed).
-                        pose_files = sorted(work_out.glob(f"complex_{state}_top*.pdb"))
-                        if not pose_files:
-                            raise click.UsageError(
-                                f"[pair-prepare] no complex_{state}_top*.pdb under "
-                                f"{work_out} after build for {pred}/recv{recv_idx:02d}/{strategy}"
-                            )
-                        for pose_path in pose_files:
-                            stem = pose_path.stem  # complex_R_top1
-                            try:
-                                rank = int(stem.split("top")[-1])
-                            except ValueError:
-                                continue
-                            shutil.copy(pose_path, dest / f"complex_top{rank:02d}.pdb")
-                        manifest.append(
-                            {
-                                "predictor": pred,
-                                "recv_idx": recv_idx,
-                                "state": state,
-                                "strategy": strategy,
-                                "n_poses": len(pose_files),
-                                "receptor": str(recv_src),
-                            }
-                        )
+                    config["coupled"] = {**(base.get("coupled") or {}), "top_seed": num_poses}
+                work = out_dir / "_build" / source / f"recv{n:02d}" / strategy
+                work.mkdir(parents=True, exist_ok=True)
+                build_yaml = work / "build.yaml"
+                build_yaml.write_text(_yaml.safe_dump(config, sort_keys=False))
+                click.echo(f"pair-prepare: {source} receptor {n}, {strategy}", err=True)
+                _build(build_yaml, work, reactive_dock=strategy)
                 total_calls += 1
-
+                candidates = json.loads((work / "summary.json").read_text())["candidates"]
+                for state in ("R", "P"):
+                    dest = out_dir / source / f"recv{n:02d}" / state / strategy
+                    dest.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(work / f"receptor_{state}.pdb", dest / "receptor.pdb")
+                    for c in candidates:
+                        shutil.copy(c["complex_pdb_by_state"][state], dest / f"complex_top{c['rank']:02d}.pdb")
+                    manifest.append({"predictor": source, "recv_idx": n, "state": state, "strategy": strategy,
+                                     "n_poses": len(candidates), "receptor": str(receptors[state])})
     manifest_path = out_dir / "prepare_manifest.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "n_build_calls": total_calls,
-                "strategies": strategies,
-                "predictors": list(selected_preds),
-                "base_config": str(config_path),
-                "receptor_pool": str(pool_path),
-                "entries": manifest,
-            },
-            indent=2,
-        )
-    )
+    manifest_path.write_text(json.dumps({
+        "n_build_calls": total_calls, "strategies": strategies, "predictors": list(selected),
+        "base_config": str(config_path), "receptor_pool": str(pool_path), "entries": manifest}, indent=2))
     click.echo(
         f"pair-prepare: {total_calls} build call(s) complete; "
         f"manifest → {manifest_path}"
@@ -2238,10 +1219,9 @@ def pair_prepare(
     default=None,
     help=(
         "Explicit reactive-atom pairs spanning any chains. "
-        "Format: 'RES1/NAME1-RES2/NAME2,RES1/NAME1-RES2/NAME2'. "
-        "Example for bezA: 'SAM/CE-GPP/C7,GPP/C4-GPP/C2'. "
-        "Overrides ``bond_changes_named`` from map.json. Each name must "
-        "resolve uniquely in both states; numeric AAM indices alone are insufficient."
+        "Format: '[forming=|breaking=]RES/ATOM-RES/ATOM', comma separated. "
+        "Use CHAIN:RESSEQ for RES or a unique residue name. The default is forming. "
+        "Overrides bond_changes_named from --map-json."
     ),
 )
 def pair_search(
@@ -2296,8 +1276,10 @@ def pair_search(
     )
     from .scoring.pair_reactive import load_atom_pairs_from_map, parse_atom_pairs_arg
 
-    explicit_pairs = parse_atom_pairs_arg(bond_atoms) if bond_atoms else None
-    map_pairs = explicit_pairs or load_atom_pairs_from_map(map_json)
+    try:
+        map_pairs = parse_atom_pairs_arg(bond_atoms) if bond_atoms else load_atom_pairs_from_map(map_json)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     k = top_k if top_k is not None else DEFAULT_PAIR_SEARCH_TOP_K
     w_r = w_rmsd if w_rmsd is not None else DEFAULT_PAIR_SEARCH_W_RMSD
     w_x = w_react if w_react is not None else DEFAULT_PAIR_SEARCH_W_REACT
@@ -2314,32 +1296,25 @@ def pair_search(
             "Run `pairzyme build` per (predictor, recv, state, strategy) first."
         )
 
-    # Score every (R, P) combination. For 1k×1k = 1M pairs the dominant cost
-    # is Kabsch + reactive-distance per pair; keep the heap small via select_top_k.
+    clashes = {}
+    if w_c:
+        from .docking.coupled import count_clashes
+
+        clashes = {pose.complex_pdb: count_clashes(pose.complex_pdb, ligand_chain_id=ligand_chain)
+                   for pose in r_poses + p_poses}
+
     candidates: list[tuple[float, dict]] = []
     for r in r_poses:
         for p in p_poses:
-            ps = pair_score(
-                r,
-                p,
-                map_json,
-                w_rmsd=w_r,
-                w_react=w_x,
-                w_clash=w_c,
-                nac_target_a=nac,
-                bond_target_a=bond,
-                atom_pairs=map_pairs,
-            )
-            candidates.append(
-                (
-                    ps.total,
-                    {
-                        "r": r,
-                        "p": p,
-                        "score": ps,
-                    },
+            try:
+                ps = pair_score(
+                    r, p, map_json, w_rmsd=w_r, w_react=w_x, w_clash=w_c,
+                    nac_target_a=nac, bond_target_a=bond, atom_pairs=map_pairs,
+                    clash_r=clashes.get(r.complex_pdb, 0), clash_p=clashes.get(p.complex_pdb, 0),
                 )
-            )
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
+            candidates.append((ps.total, {"r": r, "p": p, "score": ps}))
 
     best = select_top_k(candidates, k=k, score_fn=lambda x: x[0])
 
@@ -2440,8 +1415,8 @@ def pair_search(
               type=click.Path(path_type=Path, exists=True),
               help="name authority (CCD / crystal / QM-MM oracle) for "
                    "canonicalising the docked ligand")
-@click.option("--substrate-resname", default="GPP", show_default=True)
-@click.option("--cofactor-resname", default="SAM", show_default=True,
+@click.option("--substrate-resname", required=True, help="residue name of the substrate in --ref-pdb")
+@click.option("--cofactor-resname", required=True,
               help="cofactor residue name as it appears in the docked complex")
 @click.option("--oracle-a", default=None, type=click.Path(path_type=Path),
               help="QM/MM oracle state-A; enables deterministic reconcile close")
@@ -2466,7 +1441,7 @@ def pair_search(
               type=click.Path(path_type=Path, exists=True),
               help="opt-in: JSON list of literature/agent-derived metal "
                    'coordination specs, e.g. [{"element":"MG","resname":'
-                   '"MG","donor_atoms":[["GPP","O1B"],["ASP","OD1"]]}]. '
+                   '"MG","donor_atoms":[["X:1","O1"],["A:42","OD1"]]}]. '
                    "No structure file needed; takes precedence over "
                    "--metal-source.")
 @click.option("--out", "out_dir", required=True,
@@ -2494,6 +1469,7 @@ def build_rp(
     from .docking.aam_projection import (
         canonicalize_ligand_names,
         derive_atom_moves,
+        pair_mapped_fragments,
         place_metals,
         project_state,
         reconcile_moves_with_oracle,
@@ -2502,9 +1478,47 @@ def build_rp(
         select_reaction_moves,
     )
 
+    def load_sdf(path, option):
+        try:
+            supplier = Chem.SDMolSupplier(str(path), removeHs=False)
+            mol = supplier[0] if len(supplier) == 1 else None
+        except (OSError, ValueError):
+            mol = None
+        if mol is None:
+            raise click.BadParameter("supply an SDF containing one readable molecule", param_hint=option)
+        return mol
+
+    sub = load_sdf(substrate_sdf, "--substrate-sdf")
+    cof = load_sdf(cofactor_sdf, "--cofactor-sdf")
+    product_sdfs = [load_sdf(product_cofactor_sdf, "--product-cofactor-sdf"),
+                    load_sdf(product_substrate_sdf, "--product-substrate-sdf")]
+
+    def check_graphs(mapped_rxn):
+        reactant, product = mapped_rxn.split(">>", 1)
+        for side, mols, options in (
+            (reactant, [cof, sub], "--cofactor-sdf and --substrate-sdf"),
+            (product, product_sdfs, "--product-cofactor-sdf and --product-substrate-sdf"),
+        ):
+            try:
+                pair_mapped_fragments(side, mols)
+            except ValueError as exc:
+                raise click.ClickException(f"{options}: {exc}. Supply SDFs and a mapping of the same molecules.") from exc
+
+    if curated_mapped_rxn is not None:
+        if ">>" not in curated_mapped_rxn:
+            raise click.BadParameter("write mapped reactants>>products", param_hint="--curated-mapped-rxn")
+        check_graphs(curated_mapped_rxn)
+    sel = select_reaction_moves(
+        reactant_sdfs=[cof, sub], product_sdfs=product_sdfs, curated_mapped_rxn=curated_mapped_rxn,
+    )
+    check_graphs(sel.mapped_rxn)
     out_dir.mkdir(parents=True, exist_ok=True)
-    sdf = lambda p: Chem.SDMolSupplier(str(p), removeHs=False)[0]  # noqa: E731
-    sub, cof = sdf(substrate_sdf), sdf(cofactor_sdf)
+    mapping_check = sanity_check_mapping(sel.mapped_rxn)
+    if not mapping_check["atom_mapping_valid"]:
+        (out_dir / "build_rp.json").write_text(_json.dumps({
+            "status": "invalid_atom_mapping", "mapping_check": mapping_check,
+        }, indent=2))
+        raise click.ClickException("build-rp requires complete unique element/isotope-preserving atom maps")
 
     r_canon = out_dir / "R_canon.pdb"
     canon = canonicalize_ligand_names(
@@ -2518,31 +1532,22 @@ def build_rp(
 
     metal_report = None
     if metal_spec is not None or metal_source is not None:
-        # place catalytic metal(s) into R_canon BEFORE projection, so the
-        # minimum-perturbation P inherits them verbatim (metal is not a
-        # reaction-centre atom). Anchored on the docked substrate's
-        # coordinating atoms (frame-correct); first-shell relax = downstream.
-        _spec = (_json.loads(Path(metal_spec).read_text())
-                 if metal_spec is not None else None)
-        metal_report = place_metals(
-            r_canon, metal_source, r_canon, spec=_spec)
+        try:
+            spec = _json.loads(metal_spec.read_text()) if metal_spec is not None else None
+        except _json.JSONDecodeError as exc:
+            raise click.BadParameter("supply a JSON list of metal entries", param_hint="--metal-spec") from exc
+        if metal_spec is not None and not isinstance(spec, list):
+            raise click.BadParameter("supply a JSON list of metal entries", param_hint="--metal-spec")
+        try:
+            metal_report = place_metals(r_canon, metal_source, r_canon, spec=spec)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         if any(mm["status"] != "ok" for mm in metal_report["metals"]):
             click.echo(
                 "build-rp: metal placement status not all 'ok' — see "
                 "build_rp.json (downstream pre-opt should refine the "
                 "first shell)", err=True)
 
-    sel = select_reaction_moves(
-        reactant_sdfs=[cof, sub],
-        product_sdfs=[sdf(product_cofactor_sdf), sdf(product_substrate_sdf)],
-        curated_mapped_rxn=curated_mapped_rxn,
-    )
-    mapping_check = sanity_check_mapping(sel.mapped_rxn)
-    if not mapping_check["atom_mapping_valid"]:
-        (out_dir / "build_rp.json").write_text(_json.dumps({
-            "status": "invalid_atom_mapping", "mapping_check": mapping_check,
-        }, indent=2))
-        raise click.ClickException("build-rp requires complete unique element/isotope-preserving atom maps")
     moves, move_warnings = derive_atom_moves(sel.mapped_rxn, ignore_h=True)
     m2p = resolve_map_to_pdb(
         r_canon, {substrate_resname: sub, cofactor_resname: cof},
@@ -2579,10 +1584,6 @@ def build_rp(
             "Use skill pairzyme-reaction-mapping for agent judgement, or "
             "pass --oracle-a/-b / --curated-mapped-rxn."
         )
-        # B-P1 fail-loud: distrusted auto with neither oracle nor curated
-        # silently writes a fabricated-move P_complex.pdb with exit 0 today.
-        # Symmetric with the oracle-branch raise above: refuse by default,
-        # unless the caller explicitly opts in to the unvalidated output.
         if sel.source != "auto" and curated_mapped_rxn is None:
             report["status"] = "UNJUDGED_AUTO_MAP"
             (out_dir / "build_rp.json").write_text(
@@ -2653,23 +1654,11 @@ def build_rp(
               default=None, help="optional report JSON output")
 def project_curated_cli(r_pdb: Path, spec: Path, out_pdb: Path,
                         report_json: Path | None):
-    """Apply a curated-mechanism spec to project R -> P.
+    """Apply a curated projection to the reactant complex.
 
-    Use when the auto-mapper / D-P3 single-group-transfer invariant
-    refuses (multi-step reactions, multi-fragment byproducts: KASIII
-    Claisen + decarboxylation, etc). Intramolecular ring closure is unsupported.
-    The agent writes a JSON spec from the
-    literature mechanism; this command applies it deterministically.
-
-    Spec atom keys are (resname, atom_name) as they appear in the input
-    PDB. form_bonds rigid-translate the entire resname1 residue so
-    atom1 lands at distance `length` from atom2. drop_atoms are
-    REMOVED from the output (small-molecule byproducts that leave the
-    complex). rename_atoms rewrite resname/atom_name fields (use to
-    relabel a donor minus leaving group as the product residue).
-
-    Caveat: this is the manual / agent-curated path; chemical validity
-    is the caller's responsibility (no oracle reconcile).
+    Select atoms by CHAIN:RESSEQ and atom name. A unique residue name also
+    works. A forming bond translates the first residue to the target distance.
+    Dropping or renaming atoms also updates their connection records.
     """
     import json as _json
     from .docking.aam_projection import project_curated
@@ -2715,9 +1704,7 @@ def project_curated_cli(r_pdb: Path, spec: Path, out_pdb: Path,
 @click.option("--bond-multiplier", type=float, default=1.30, show_default=True,
               help="distance cutoff = (cov_radius_i + cov_radius_j) * this, for candidate bonds")
 @click.option("--distance-bonds", is_flag=True,
-              help="if a SMILES does not match, write single bonds from distances instead of "
-                   "stopping (for display only: orders and charges are missing, and close "
-                   "contacts may be bonded)")
+              help="write single bonds from distances, for display only")
 def add_ligand_conect_cli(
     pdb_in: Path, pdb_out: Path,
     residues: tuple[str, ...], cross_bonds: tuple[str, ...],
@@ -2726,7 +1713,7 @@ def add_ligand_conect_cli(
     """Write CONECT records and formal charges of ligand residues from their SMILES.
 
     Bonds between residues are written only for ``--cross-bond``. A SMILES that
-    does not match its residue stops the command.
+    does not match its residue stops the command unless --distance-bonds is set.
 
     Example::
 
@@ -2748,8 +1735,8 @@ def add_ligand_conect_cli(
 @cli.command("cofactor-state")
 @click.option("--pdb", "pdb_in", type=click.Path(exists=True, path_type=Path), required=True,
               help="PDB containing the cofactor residue (e.g. a crystal receptor).")
-@click.option("--chain", required=True, help="chain ID of the residue")
-@click.option("--resseq", type=int, required=True, help="residue number of the residue")
+@click.option("--chain", default=None, help="chain ID when --resseq is a plain number")
+@click.option("--resseq", required=True, help="residue as CHAIN:RESSEQ, including its insertion code")
 @click.option("--resname", required=True, help="residue name in the PDB (e.g. SAH)")
 @click.option("--smiles", required=True,
               help="target state as SMILES with explicit stereo (e.g. SAM)")
@@ -2764,7 +1751,7 @@ def add_ligand_conect_cli(
               help="minimum MCS size as a fraction of the larger heavy-atom count")
 @click.option("--out", "out_pdb", type=click.Path(path_type=Path), required=True,
               help="output PDB")
-def cofactor_state_cli(pdb_in: Path, chain: str, resseq: int, resname: str, smiles: str,
+def cofactor_state_cli(pdb_in: Path, chain: str | None, resseq: str, resname: str, smiles: str,
                        out_resname: str, map_csv: Path | None, new_atom_names: str | None,
                        any_element: bool, min_mcs_fraction: float, out_pdb: Path) -> None:
     """Turn a cofactor residue into the state given by SMILES (e.g. SAH -> SAM).
@@ -2794,15 +1781,15 @@ def cofactor_state_cli(pdb_in: Path, chain: str, resseq: int, resname: str, smil
 @click.option("--resname", required=True, help="residue name to check")
 @click.option("--smiles", required=True, help="reference SMILES with explicit stereo")
 @click.option("--chain", default=None, help="limit to this chain")
-@click.option("--resseq", type=int, default=None, help="limit to this residue number")
+@click.option("--resseq", default=None, help="residue as CHAIN:RESSEQ, including its insertion code")
 @click.option("--map", "map_csv", type=click.Path(exists=True, path_type=Path), default=None,
               help="CSV crystal_atom,target_index; replaces the MCS mapping")
 @click.option("--any-element", is_flag=True, help="let the MCS match any element")
 def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
-                     resseq: int | None, map_csv: Path | None, any_element: bool) -> None:
-    """Compare the 3D CIP label (rdCIPLabeler) of every stereocentre with the SMILES.
+                     resseq: str | None, map_csv: Path | None, any_element: bool) -> None:
+    """Compare 3D stereocentres and double bonds with the SMILES.
 
-    Exit status 1 on any mismatch or unassigned centre.
+    Exit status 1 when specified stereo differs or cannot be assigned.
     """
     from .receptor.cofactor_state import check_stereo
 
@@ -2834,14 +1821,13 @@ def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
 @click.option("--max-distance", type=float, default=5.0, show_default=True,
               help="keep poses with reactive distance <= this (A)")
 @click.option("--min-clearance", type=float, default=2.0, show_default=True,
-              help="keep poses whose closest ligand-receptor heavy-atom distance (protein, "
-                   "cofactors, metals; as validate's clash check) is >= this (A)")
+              help="minimum clearance (A) for heavy atoms. Metal-donor pairs use validate's cutoff.")
 @click.option("--max-affinity", type=float, default=0.0, show_default=True,
               help="keep poses whose gnina affinity (kcal/mol) is <= this")
 @click.option("--rank", type=click.Choice(["angle", "distance", "affinity"]),
               default=None, help="order among kept poses (default: angle if --angle-atom, else distance)")
 @click.option("--pose", "pose_key", default=None,
-              help='write this pose instead of the ranked best, "SEED:MODE"')
+              help='write a pose by "FILE:SEED:MODE", or "SEED:MODE" if unique')
 @click.option("--resname", default="LIG", show_default=True, help="ligand residue name in the output")
 @click.option("--chain", default="X", show_default=True, help="ligand chain ID in the output")
 @click.option("--out", type=click.Path(path_type=Path), required=True, help="output dir")
@@ -2869,22 +1855,33 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
         raise click.ClickException(f"no _multipass/multipass_seed*.pdbqt under {docked}")
     if angle_atom and angle_ligand_index is not None:
         raise click.ClickException("give --angle-atom or --angle-ligand-index, not both")
-    rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom,
-                              angle_ligand_index)
+    try:
+        rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom,
+                                  angle_ligand_index)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     out.mkdir(parents=True, exist_ok=True)
     (out / "poses.json").write_text(json.dumps(rows, indent=1))
     if rank is None:
         rank = "angle" if (angle_atom or angle_ligand_index is not None) else "distance"
     if pose_key:
-        seed, mode = (int(t) for t in pose_key.split(":"))
-        pick = next((r for r in rows if (r["seed"], r["mode"]) == (seed, mode)), None)
-        if pick is None:
-            raise click.ClickException(f"pose {pose_key} not found")
+        parts = pose_key.rsplit(":", 2)
+        try:
+            seed, mode = (int(t) for t in parts[-2:])
+        except ValueError as exc:
+            raise click.BadParameter("Use FILE:SEED:MODE or SEED:MODE.", param_hint="--pose") from exc
+        hits = [r for r in rows if (r["seed"], r["mode"]) == (seed, mode)
+                and (len(parts) == 2 or Path(r["file"]).resolve() == Path(parts[0]).resolve())]
+        if len(hits) != 1:
+            choices = ", ".join(f"{r['file']}:{seed}:{mode}" for r in hits)
+            raise click.BadParameter(f"Use one FILE:SEED:MODE from poses.json. Matches: {choices or 'none'}.",
+                                     param_hint="--pose")
+        pick = hits[0]
     else:
         pick = choose(rows, max_distance, min_clearance, rank, max_affinity)
     n_ok = sum(1 for r in rows if keep(r, max_distance, min_clearance, max_affinity))
     click.echo(f"select-pose: {len(rows)} poses from {len(files)} files; {n_ok} within "
-               f"{max_distance} A, clearance >= {min_clearance} A, affinity <= {max_affinity}")
+               f"{max_distance} A, non-coordination clearance > {min_clearance} A, affinity <= {max_affinity}")
     sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance,
            "min_clearance": min_clearance, "max_affinity": max_affinity,
            "receptor_atom": receptor_atom,
@@ -2894,7 +1891,7 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
         (out / "selection.json").write_text(json.dumps(sel, indent=1))
         click.echo("  no pose passes the filters", err=True)
         sys.exit(1)
-    info = write_complex(by_key[(pick["seed"], pick["mode"])], receptor, out / "complex.pdb",
+    info = write_complex(by_key[(pick["file"], pick["seed"], pick["mode"])], receptor, out / "complex.pdb",
                          resname=resname, chain=chain)
     sel.update(info)
     (out / "selection.json").write_text(json.dumps(sel, indent=1))

@@ -1,13 +1,13 @@
-"""Load a backend-agnostic yaml config into ``RunInputs`` + per-backend cfg.
+"""Read the YAML of ``pairzyme predict`` and ``pairzyme build``.
 
-The yaml schema (see plan/boltz_backend_v4.md §1 and plan/coupled_dock_v3.md §3):
+For ``predict``::
 
     backend: af3 | boltz
     case: <str>
     protein_fasta: <path>
     ligand_entities:
       <name>:
-        sdf: <path>     # OR
+        sdf: <path>     # or
         ccd: <code>
     state_composition:
       <state>: [<entity_name>, ...]
@@ -20,34 +20,31 @@ The yaml schema (see plan/boltz_backend_v4.md §1 and plan/coupled_dock_v3.md §
     predict:
       restraints:
         <state>: <path>     # state -> restraints.json
-
-    # --- coupled-dock M1 (plan/coupled_dock_v3.md §3) ---
-    receptor: <path>                  # shared mode (default), mutually exclusive
-    receptors:                        # state-specific mode
-      <state>: <path>
-    pocket_json: <path>               # gnina box source
-    pocket_center: [x, y, z]          # fallback when pocket_json absent
-    pocket_size: [sx, sy, sz]
-    states:                           # per-state ligand SDF, or a list with every molecule
-      <state>: <path>                 # list items: <path>, receptor:<chain>:<resseq>, or
-                                      # {sdf: <path>, residue: <chain>:<resseq>, resname: <name>}
-    maps:                             # AAM map(s) between state pairs
-      - sides: [<state_a>, <state_b>]
-        path: <path>
-    coupled:                          # run options
-      seed_state: <state>
-      bidirectional: bool
-      top_seed: int
-      multifragment_policy: static-merge | independent | multi-root
-      uff_relax_clash: bool
-      symmetry_strategy: auto | warn | fail
-
     af3 / boltz:
-      <backend-specific knobs>
+      <settings of the backend>
+
+For ``build``::
+
+    case: <str>
+    receptor: <path>                  # one for all states, or
+    receptors: {<state>: <path>}      # one per state, superposed, or
+    receptors_pool: [<path>, ...]     # several, of which the best is used
+    pocket_json: <path>               # or pocket_center and pocket_size
+    states:
+      <state>: <path>                 # SDF of the reacting molecule, or a list with every molecule:
+                                      # <path>, receptor:<chain>:<resseq>, or
+                                      # {sdf: <path>, residue: <chain>:<resseq>, resname: <name>}
+    maps:
+      - sides: [<state_a>, <state_b>]
+        path: <path>                  # written by `pairzyme map`
+    coupled: {...}                    # settings of the docking, see docs/docking.md
+
+Paths are relative to the YAML file.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 from pathlib import Path
 from typing import TypedDict
@@ -59,7 +56,6 @@ log = logging.getLogger(__name__)
 
 _KNOWN_TOP_LEVEL_KEYS = frozenset(
     {
-        # base seam (plan/boltz_backend_v4.md §1)
         "backend",
         "case",
         "protein_fasta",
@@ -70,7 +66,6 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset(
         "predict",
         "af3",
         "boltz",
-        # coupled-dock extension (plan/coupled_dock_v3.md §3)
         "receptor",
         "receptors",
         "receptors_pool",
@@ -186,11 +181,7 @@ def _warn_unknown(raw: dict, yaml_path: Path) -> None:
 
 
 def _parse_coupled_block(raw: dict, base: Path) -> dict | None:
-    """Collect the coupled-dock-related top-level yaml keys into one dict.
-
-    Returns ``None`` when the yaml has none of the coupled-mode keys, so
-    callers can quickly distinguish "vanilla predict yaml" from "coupled-dock
-    yaml" without scanning seven optional fields.
+    """The keys of ``build`` as one dict, or ``None`` if the YAML has none of them.
 
     ``receptor`` (single path) and ``receptors`` (per-state map) are mutually
     exclusive — having both set is a config bug and raises ``ValueError``.
@@ -261,7 +252,50 @@ def _parse_coupled_block(raw: dict, base: Path) -> dict | None:
             raise ValueError(
                 f"yaml `coupled:` must be a mapping, got {type(coupled_opts).__name__}"
             )
-        out["options"] = dict(coupled_opts)
+        out["options"] = _resolve_option_paths(coupled_opts, base)
+    return out
+
+
+def _resolve_option_paths(options: dict, base: Path) -> dict:
+    """The ``coupled:`` block with the paths inside it taken from the place of the YAML."""
+    out = copy.deepcopy(options)
+    for state, paths in (out.get("byproducts") or {}).items():
+        out["byproducts"][state] = [str(_resolve(p, base)) for p in (paths or [])]
+    for entry in (out.get("cofactor_from_pdb") or {}).values():
+        entry["pdb"] = str(_resolve(entry.get("pdb"), base))
+    bridge = out.get("bridge_dock") or {}
+    for block in [bridge, *(v for v in bridge.values() if isinstance(v, dict))]:
+        if block.get("cofactor_sdf"):
+            block["cofactor_sdf"] = str(_resolve(block["cofactor_sdf"], base))
+    return out
+
+
+def absolute_build_config(raw: dict, base: Path) -> dict:
+    """A build YAML with absolute paths, so that a copy of it works in another directory."""
+    out = copy.deepcopy(raw)
+    for key in ("protein_fasta", "receptor", "pocket_json"):
+        if out.get(key):
+            out[key] = str(_resolve(out[key], base).resolve())
+    for state, path in (out.get("receptors") or {}).items():
+        out["receptors"][state] = str(_resolve(path, base).resolve())
+    if out.get("receptors_pool"):
+        out["receptors_pool"] = [str(_resolve(p, base).resolve()) for p in out["receptors_pool"]]
+
+    def entry(value):
+        if isinstance(value, dict):
+            return {**value, "sdf": entry(value["sdf"])} if value.get("sdf") else value
+        return value if str(value).startswith("receptor:") else str(_resolve(value, base).resolve())
+    for state, value in (out.get("states") or {}).items():
+        out["states"][state] = [entry(v) for v in value] if isinstance(value, list) else entry(value)
+    for item in out.get("maps") or []:
+        item["path"] = str(_resolve(item["path"], base).resolve())
+    for item in out.get("protein_templates") or []:
+        item["path"] = str(_resolve(item["path"], base).resolve())
+    for item in (out.get("ligand_entities") or {}).values():
+        if item and item.get("sdf"):
+            item["sdf"] = str(_resolve(item["sdf"], base).resolve())
+    if isinstance(out.get("coupled"), dict):
+        out["coupled"] = _resolve_option_paths(out["coupled"], base.resolve())
     return out
 
 

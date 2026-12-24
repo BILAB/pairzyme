@@ -1,28 +1,12 @@
-"""Variant C wire-up (2026-05-12) — extract cofactor from co-crystal PDB,
-align to receptor frame, return SDF for use as byproducts.
-
-User-facing yaml schema (proposed):
+"""Take a cofactor from a crystal structure of the same protein (``coupled.cofactor_from_pdb``)::
 
     coupled:
       cofactor_from_pdb:
-        R:
-          pdb: bench_30/pdbs/1ZB6.pdb
-          resname: DIN          # cofactor resname in co-crystal
-          smiles: "..."         # optional: bond orders and charges
-        P:
-          pdb: bench_30/pdbs/1ZCW.pdb
-          resname: DIN
+        R: {pdb: holo.pdb, resname: SAM, smiles: "..."}    # smiles: bond orders and charges
+        P: {pdb: holo.pdb, resname: SAH, smiles: "..."}
 
-At run_coupled time, for each state, this helper:
-1. Reads co-crystal protein CA atoms + cofactor HETATM
-2. Reads the per-state receptor protein CA atoms
-3. Superposes the co-crystal on the receptor (CA atoms paired by sequence)
-4. Applies transform to cofactor atoms
-5. Writes a per-state SDF (or PDB) in the receptor frame
-6. Returns the SDF path so it can be merged into byproducts
-
-The returned SDF can then be added to ``spec.byproduct_sdfs_by_state``,
-which feeds ``merge_static_byproducts`` (= existing variant C path).
+The crystal structure is superposed on the receptor of the state (CA atoms, paired by sequence),
+and the cofactor is added to the receptor with its residue and atom names.
 """
 
 from __future__ import annotations
@@ -67,6 +51,7 @@ def _cofactor_mol(cof_lines: list[str], moved: list[str], text: str, smiles: str
         conf = Chem.Conformer(mol.GetNumAtoms())
         for k, i in enumerate(order):
             conf.SetAtomPosition(k, Point3D(*map(float, xyz[i])))
+            mol.GetAtomWithIdx(k).SetProp("name", heavy[i][12:16].strip())
         mol.AddConformer(conf, assignId=True)
         return Chem.AddHs(mol, addCoords=True)
     serials = {int(ln[6:11]) for ln in cof_lines}
@@ -92,6 +77,8 @@ def _cofactor_mol(cof_lines: list[str], moved: list[str], text: str, smiles: str
                                            ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES))
     except (ValueError, RuntimeError) as exc:
         raise ValueError(f"cofactor {resname}: its bonds do not make a valid molecule ({exc})") from exc
+    for atom in mol.GetAtoms():
+        atom.SetProp("name", atom.GetPDBResidueInfo().GetName().strip())
     return mol
 
 
@@ -148,6 +135,9 @@ def extract_cofactor_to_sdf(
 
     mol = _cofactor_mol(cof_lines, out_lines, text, smiles, cofactor_resname)
 
+    # the residue and atom names of the crystal structure name its atoms in the build YAML
+    mol.SetProp("RESNAME", cofactor_resname)
+    mol.SetProp("ATOM_NAMES", " ".join(a.GetProp("name") if a.HasProp("name") else "-" for a in mol.GetAtoms()))
     out_sdf.parent.mkdir(parents=True, exist_ok=True)
     w = Chem.SDWriter(str(out_sdf))
     w.write(mol)
@@ -172,10 +162,10 @@ def resolve_cofactor_yaml(
     """
     out: dict[str, list[Path]] = {}
     for state, entry in cofactor_block.items():
-        receptor = receptor_pdb_by_state.get(state)
-        if receptor is None:
-            log.warning("resolve_cofactor_yaml: no receptor for state %s, skipping", state)
-            continue
+        if state not in receptor_pdb_by_state:
+            raise ValueError(f"coupled.cofactor_from_pdb names state {state!r}; the states are "
+                             f"{list(receptor_pdb_by_state)}")
+        receptor = receptor_pdb_by_state[state]
         pdb = Path(entry["pdb"])
         resname = entry["resname"]
         sdf_path = out_dir / f"cofactor_{state}_{resname}.sdf"

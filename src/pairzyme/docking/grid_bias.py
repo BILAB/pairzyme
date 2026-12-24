@@ -1,60 +1,12 @@
-"""Variant L4 wire-up (2026-05-12) — write an AutoDock-format user grid that
-biases gnina toward the cofactor reactive atom, then pass the map to gnina
-via ``--user_grid`` so the score function picks up an attractive Gaussian
-well at the reactive site.
+"""An attractive potential at the reacting atom of the receptor (``--reactive-dock gauss``).
 
-Motivation
-----------
+The seed state is docked with a Gaussian well, V(r) = -depth * exp(-|r - centre|^2 / (2 sigma^2)),
+written as an AutoDock 4 ``.map`` file and given to gnina with ``--user_grid``. The well acts on
+every atom of the ligand, not only on the one that reacts, so check the distance of the
+reacting atoms afterwards.
 
-PHASE 10 receptor pool + reactive_distance pose re-rank brought bezA's
-NAC distance (SAM_CE … GPP_C) down to 2.53 Å on R-state but still leaves
-clashes with the active site for several bench_30 systems. The lit-review
-2026-05-12 ranked gnina --user_grid + Gaussian bias as a complementary
-ENRICH-1 candidate: instead of post-filtering poses, we tell the scoring
-function during dock that being near the cofactor reactive atom is good.
-
-User-facing yaml schema (lives under ``coupled.bias_grid``)::
-
-    coupled:
-      bias_grid:
-        enabled: true
-        target_atom_name: CE            # cofactor reactive atom (PDB column 13-16)
-        target_resname: SAM             # cofactor HETATM resname (column 18-20)
-        well_depth: -2.0                # kcal/mol attractive (negative = favorable)
-        sigma_aa: 1.5                   # Gaussian std dev (Å)
-        spacing_aa: 0.5                 # grid spacing (Å); default 0.5
-        user_grid_lambda: 0.5           # gnina --user_grid_lambda blend factor
-
-Algorithm
----------
-
-1. Resolve the cofactor reactive-atom xyz from the per-state receptor PDB
-   (``target_resname`` + ``target_atom_name``). If absent, the bias is
-   skipped (warning + returns ``None``).
-2. Generate a 3-D grid covering the pocket bounding box (``pocket_center``
-   ± ``pocket_size`` / 2), with ``spacing_aa`` resolution. NELEMENTS is
-   rounded UP to the nearest even number — AutoDock requires even
-   ``NELEMENTS`` so the centre lands on a grid point.
-3. Fill grid value at point r with V(r) = well_depth · exp(-‖r-center‖² / (2σ²)).
-   Negative ``well_depth`` produces a favourable well (consistent with
-   AutoDock convention: lower energy = better).
-4. Write the grid in AutoDock 4 ASCII ``.map`` format (one float per line,
-   x varies fastest, then y, then z).
-5. Caller passes the ``.map`` path to gnina via ``--user_grid`` and
-   ``--user_grid_lambda`` (forwarded through ``extra_args`` in
-   :func:`pairzyme.docking.gnina.run_gnina`).
-6. The dock is otherwise unchanged; the bias rides on top of the standard
-   scoring function. Reactive-distance / clash reporting (variant E pipeline)
-   stays valid post-dock.
-
-References
-----------
-
-- AutoDock 4 grid map format (.map ASCII):
-  https://autodock.scripps.edu/wp-content/uploads/sites/56/2021/10/AutoDock4.2.6_UserGuide.pdf §5.2
-- gnina ``--user_grid`` source:
-  https://github.com/gnina/gnina/blob/master/src/lib/user_grid.cpp
-- Bianco et al. JCIM 2023 (reactive docking via biasing potential).
+- AutoDock 4 map format: https://autodock.scripps.edu/wp-content/uploads/sites/56/2021/10/AutoDock4.2.6_UserGuide.pdf
+- gnina ``--user_grid``: https://github.com/gnina/gnina/blob/master/src/lib/user_grid.cpp
 """
 
 from __future__ import annotations
@@ -66,16 +18,17 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+DEFAULT_BIAS_WELL_DEPTH = 0.5     # kcal/mol, the depth of the well (--gauss-strength)
+
 
 @dataclass(frozen=True)
 class BiasGridSpec:
-    """Resolved bias_grid yaml block (frozen so it can ride in CoupledRunSpec
-    if a later refactor wants to plumb the bias through ``run_coupled`` instead
-    of the CLI-side hand-off used in PHASE 11)."""
+    """The YAML block ``coupled.bias_grid``."""
 
     enabled: bool
     target_atom_name: str
     target_resname: str
+    target_residue: str | None
     well_depth: float
     sigma_aa: float
     spacing_aa: float
@@ -85,16 +38,18 @@ class BiasGridSpec:
     def from_yaml(cls, block: dict | None) -> "BiasGridSpec | None":
         """Parse the yaml block. Returns ``None`` when the block is missing
         or ``enabled: false`` so callers can no-op."""
-        if not block:
+        if not block or not block.get("enabled", True):
             return None
-        if not bool(block.get("enabled", True)):
-            return None
+        known = set(cls.__dataclass_fields__)
+        if set(block) - known:
+            raise ValueError(f"unknown coupled.bias_grid keys: {sorted(set(block) - known)}")
         try:
             return cls(
                 enabled=True,
                 target_atom_name=str(block["target_atom_name"]),
                 target_resname=str(block["target_resname"]),
-                well_depth=float(block.get("well_depth", -2.0)),
+                target_residue=str(block["target_residue"]) if block.get("target_residue") is not None else None,
+                well_depth=-abs(float(block.get("well_depth", DEFAULT_BIAS_WELL_DEPTH))),
                 sigma_aa=float(block.get("sigma_aa", 1.5)),
                 spacing_aa=float(block.get("spacing_aa", 0.5)),
                 user_grid_lambda=float(block.get("user_grid_lambda", 0.5)),
@@ -104,31 +59,6 @@ class BiasGridSpec:
                 f"coupled.bias_grid: missing required key {exc!s} "
                 f"(need target_atom_name + target_resname)"
             )
-
-
-def find_atom_xyz_in_pdb(
-    pdb_path: Path,
-    resname: str,
-    atom_name: str,
-) -> tuple[float, float, float] | None:
-    """Scan ``pdb_path`` for the first ATOM / HETATM record whose residue
-    name (cols 18-20) is ``resname`` and atom name (cols 13-16) is
-    ``atom_name``. Returns ``(x, y, z)`` or ``None`` when absent.
-    """
-    target_res = resname.strip().upper()
-    target_atom = atom_name.strip().upper()
-    for ln in Path(pdb_path).read_text().splitlines():
-        if not (ln.startswith("ATOM") or ln.startswith("HETATM")):
-            continue
-        if ln[17:20].strip().upper() != target_res:
-            continue
-        if ln[12:16].strip().upper() != target_atom:
-            continue
-        try:
-            return (float(ln[30:38]), float(ln[38:46]), float(ln[46:54]))
-        except ValueError:
-            continue
-    return None
 
 
 def _even_n_elements(extent_aa: float, spacing_aa: float) -> int:
@@ -239,45 +169,25 @@ def build_bias_grid(
     *,
     pocket_center: tuple[float, float, float],
     pocket_size: tuple[float, float, float],
-) -> Path | None:
-    """Resolve the bias-grid yaml to an actual ``.map`` file for the given
-    receptor + pocket.
+) -> Path:
+    """Write the ``.map`` file with the well at the target atom of the receptor."""
+    from .reactive_distance import receptor_atom
 
-    Returns the ``.map`` path on success or ``None`` when the cofactor
-    reactive atom is not present in the receptor (= state-specific
-    receptor where the cofactor has already swapped, e.g. P-state SAH).
-    Callers should then dock without the bias for that state.
-    """
-    xyz = find_atom_xyz_in_pdb(
-        receptor_pdb, spec.target_resname, spec.target_atom_name
-    )
-    if xyz is None:
-        log.warning(
-            "build_bias_grid: receptor %s has no %s:%s — skipping bias",
-            receptor_pdb.name, spec.target_resname, spec.target_atom_name,
-        )
-        return None
+    _, xyz = receptor_atom(receptor_pdb, spec.target_resname, spec.target_atom_name, spec.target_residue,
+                           "bias_grid: target atom")
     return write_gaussian_map(
         out_path,
         well_depth=spec.well_depth,
         sigma_aa=spec.sigma_aa,
-        center_xyz=xyz,
+        center_xyz=tuple(float(v) for v in xyz),
         pocket_center=pocket_center,
         pocket_size=pocket_size,
         spacing_aa=spec.spacing_aa,
     )
 
 
-def gnina_user_grid_args(
-    map_path: Path | None,
-    user_grid_lambda: float,
-) -> list[str]:
-    """Build the ``extra_args`` snippet for :func:`run_gnina` that wires
-    a user grid into gnina. Returns an empty list when ``map_path`` is
-    ``None`` so callers can splat unconditionally.
-    """
-    if map_path is None:
-        return []
+def gnina_user_grid_args(map_path: Path, user_grid_lambda: float) -> list[str]:
+    """The ``extra_args`` of :func:`run_gnina` for a user grid."""
     return [
         f"--user_grid={map_path}",
         f"--user_grid_lambda={user_grid_lambda}",

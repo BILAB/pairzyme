@@ -23,6 +23,15 @@ from ..defaults import (
 GNINA_BINARY = "gnina"
 
 
+def obabel() -> str:
+    """Path of Open Babel, which converts receptors and poses."""
+    path = shutil.which("obabel")
+    if path is None:
+        raise RuntimeError("Open Babel (obabel) is not on PATH; install it with "
+                           "`conda install -c conda-forge openbabel`")
+    return path
+
+
 @dataclass(frozen=True)
 class GninaPose:
     rank: int
@@ -72,10 +81,8 @@ def run_gnina(
       forwarded but gnina ignores them in minimize mode.
     - ``score_only=True``: gnina ``--score_only`` (single-point scoring of
       the input ligand pose, no minimization, no search).
-    - ``minimize_iters``: when set, appended as ``--minimize_iters=N`` —
-      controls the steepest-descent step count that runs BEFORE the BFGS
-      pass (gnina default is rotor-count-adaptive auto-scaling, NOT
-      "0 SD steps + BFGS only"; see plan/coupled_dock_v3.md §1.5).
+    - ``minimize_iters``: steepest-descent steps before the BFGS minimization
+      (gnina chooses a number from the size of the ligand if it is not set).
 
     Raises RuntimeError if gnina is missing or returns non-zero.
     """
@@ -105,6 +112,7 @@ def run_gnina(
         cmd.append(f"--minimize_iters={int(minimize_iters)}")
     if extra_args:
         cmd.extend(extra_args)
+    out_pdbqt.unlink(missing_ok=True)       # a pose of an earlier run must not pass for this one
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(

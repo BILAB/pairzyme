@@ -162,5 +162,5 @@ def test_nac_partner_can_be_a_protein_residue(tmp_path):
     res = validate_complex(pdb, "CCO", cofactor_resname="ASP", cofactor_atom_name="OD2",
                            cofactor_resseq=124, cofactor_chain="A")
     assert nac(res).ok and nac(res).details["closest_3_aa"][0] == pytest.approx(3.162, abs=1e-3)
-    assert nac(res).details["cofactor"] == "A:ASP124/OD2"
+    assert nac(res).details["cofactor"] == "ASP A:124@OD2"
     assert res.provenance["cofactor_resseq"] == 124

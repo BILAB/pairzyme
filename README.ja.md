@@ -9,15 +9,14 @@
 R/P の組は**1 つのコマンド**で作成・検証できます。
 
 ```bash
-pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
-    --build-yaml build.yaml --out out_dir/
+pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ```
 
 反応 SMILES と、受容体・ポケット・各状態のリガンド SDF を指定した build YAML から、このコマンドは次を実行します。
 
 **原子の対応付け → ポケットへの R のドッキング → R からの P の配置 → 検証**
 
-結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`SESSION_LOG.md`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は mdflow で実行します。
+結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は mdflow で実行します。
 
 ## 機能
 
@@ -31,10 +30,10 @@ pairzyme run -r 'CCO>>CC=O' --protein-fasta protein.fasta \
 
 ## インストール
 
-要件：Python 3.11 以降と RDKit（conda-forge）。AF3 または Boltz、gnina、Open Babel、モデルのパラメータ、データベースは別途インストールします。
+要件：Python 3.11 以降と RDKit。ドッキングには Open Babel も必要です（RDKit と Open Babel は conda-forge から導入）。gnina、AF3 または Boltz、モデルのパラメータ、データベースは別途インストールします。
 
 ```bash
-conda create -n <env_name> -c conda-forge python=3.11 pip rdkit
+conda create -n <env_name> -c conda-forge python=3.11 pip rdkit openbabel
 conda activate <env_name>
 pip install -e .                       # validation and common-substructure mapping
 pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping
@@ -47,18 +46,18 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 
 | サブコマンド | 役割 | ドキュメント |
 |---|---|---|
-| `run` | map → predict → build → validate を 1 つのコマンドで実行 | [workflow](docs/workflow.md) |
+| `run` | map → build → validate を 1 つのコマンドで実行 | [workflow](docs/workflow.md) |
 | `map` | 反応 SMILES からの原子の対応付けと結合の変化 | [atom mapping](docs/atom_mapping.md) |
 | `predict` | AF3 / Boltz による構造予測：prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
 | `curate` | 既存の構造からの受容体とポケット（`af3 / apo / analogue / homologue / product`） | [receptor modes](docs/receptor_modes.md) |
 | `build` | build YAML からの R のドッキングと P の配置 | [docking](docs/docking.md) |
-| `validate` | 複合体 1 つの化学的・構造的な検査 | [validation and handoff](docs/validation_and_handoff.md) |
+| `validate` | 複合体 1 つの化学構造と配置の検査。残基は `CHAIN:RESSEQ` で指定 | [validation and handoff](docs/validation_and_handoff.md) |
 | `handoff` | mdflow の前に確認する、複合体 1 つの受け渡し用ファイル一式 | [validation and handoff](docs/validation_and_handoff.md) |
 | `add-ligand-conect` | PDB へのリガンドの CONECT レコードの書き込み | [validation and handoff](docs/validation_and_handoff.md) |
-| `preflight` | 依存関係と path の読み取り専用の検査 | [installation](docs/installation.md) |
+| `preflight` | 依存関係の確認。AF3 については、設定した実行環境の中で確認 | [installation](docs/installation.md) |
 | `pair-prepare` / `pair-search` | 姿勢の集合と、診断用の R/P の組み合わせ | [pair diagnostics](docs/pair_diagnostics.md) |
 | `build-rp` / `project-curated` | 反応座標に沿った R → P の射影 | [pair diagnostics](docs/pair_diagnostics.md) |
-| `validate-oracle` | QM/MM の参照構造との反応中心の比較 | [pair diagnostics](docs/pair_diagnostics.md) |
+| `validate-oracle` | 反応中心（反応に関わる水も含む）を QM/MM の参照構造と比較 | [pair diagnostics](docs/pair_diagnostics.md) |
 
 すべてのオプションは `pairzyme <subcommand> --help` で表示されます。
 

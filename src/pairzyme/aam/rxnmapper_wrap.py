@@ -17,20 +17,13 @@ class MappedReaction:
 
 
 class RxnTooLongForRxnmapper(ValueError):
-    """Raised pre-call when a reaction SMILES exceeds the RXNMapper
-    transformer's tokenizer cap (~512). The model raises a generic
-    ValueError otherwise, swallowed downstream as a vague "all backends
-    failed" with no signal that the cause was RC3 (the ledger token cap).
-    Carry ``n_tokens`` / ``limit`` / ``smiles_len`` for actionable
-    diagnostics in select_reaction_moves.
-    """
+    """The reaction SMILES has more tokens than the model of RXNMapper reads (512)."""
 
     def __init__(self, n_tokens: int, limit: int, smiles_len: int):
         super().__init__(
             f"Reaction SMILES has {n_tokens} tokens > limit {limit} "
             f"(SMILES length {smiles_len} chars); RXNMapper cannot map this. "
-            "Reconcile against an oracle/curated reaction is mandatory for "
-            "this reaction class (RC3)."
+            "Use --mapper mcs, or write the map yourself."
         )
         self.n_tokens = n_tokens
         self.limit = limit
@@ -90,8 +83,7 @@ def map_reactions(reaction_smiles: list[str]) -> list[MappedReaction]:
     if not reaction_smiles:
         return []
     mapper = _get_mapper()
-    # D-P2: pre-check token length so caller gets a typed RC3 signal
-    # instead of the model's generic ValueError swallowed downstream.
+    # say that the reaction is too long instead of the general error of the model
     tok = getattr(mapper, "tokenizer", None)
     if tok is not None:
         limit = int(getattr(tok, "model_max_length", 512) or 512)

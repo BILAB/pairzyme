@@ -1,26 +1,12 @@
-"""AF3 backend: thin adapter over existing ``af3.json_builder`` /
-``af3.local_runner`` / ``receptor.curator`` modules.
-
-``pairzyme predict --backend af3 --steps prepare`` flows through this
-adapter's ``Backend.prepare()`` seam, which delegates to
-``af3.json_builder.write_jobs``.
-
-Conversion from ``RunInputs`` to ``af3.json_builder.write_jobs`` arguments:
-
-  - For each state, pick the single SDF entity (= the substrate) and emit its
-    canonical RDKit SMILES into ``state_smiles``.
-  - Per-state CCD entities (= state-dependent cofactors like SAM/SAH) go into
-    ``state_ccd_codes``.
-  - Entities present in every state's composition are emitted as
-    ``static_entities``.
-
-Each SDF is emitted as a separate SMILES ligand, including states with
-multiple substrates. The supported runner interface is AF3 v3.0.1.
-"""
+"""Prepare, run and collect AF3 predictions."""
 
 from __future__ import annotations
 
+import csv
+import json
 import logging
+import re
+from math import isfinite
 from pathlib import Path
 
 from ..common.run_inputs import LigandEntity, RunInputs
@@ -65,9 +51,6 @@ class AF3Backend:
         from ..af3.local_runner import run_af3_jobs
 
         af3_cfg = AF3RunConfig.from_dict({"af3": cfg})
-        # ``out_dir`` is the JSON input directory in this seam; the actual AF3
-        # output is written next to it. predict() (M2) chooses the output path
-        # and passes it via the config layer.
         results = run_af3_jobs(
             input_dir=out_dir,
             output_dir=cfg.get("output_dir", out_dir.parent / "af3_output"),
@@ -78,63 +61,50 @@ class AF3Backend:
             raise RuntimeError(f"AF3 failed for {len(failures)}/{len(results)} jobs")
 
     def collect(self, out_dir: Path, into_dir: Path, cfg: dict) -> list[Path]:
-        from ..receptor.curator import curate_receptor
+        from .base import collect_models
 
-        into_dir.mkdir(parents=True, exist_ok=True)
-        created: list[Path] = []
-        for cif in sorted(out_dir.rglob("*.cif")):
-            target = into_dir / "_".join(cif.relative_to(out_dir).with_suffix("").parts)
-            rs = _find_af3_ranking_score(cif)
-            try:
-                curate_receptor(
-                    cif,
-                    target,
-                    source_mode="af3",
-                    ranking_score=rs,
-                    ranking_score_source=(
-                        "alphafold3/ranking_scores.csv" if rs is not None else None
-                    ),
-                    ranking_score_direction=("higher_better" if rs is not None else None),
-                )
-                created.append(target)
-            except ValueError as e:
-                log.warning("curate skipped %s: %s", cif, e)
-        return created
+        return collect_models(out_dir, into_dir, cfg, _find_af3_ranking_score)
 
 
-def _find_af3_ranking_score(cif: Path) -> float | None:
-    """Look up AF3 ``ranking_scores.csv`` for the (seed, sample) of ``cif``.
+def _find_af3_ranking_score(model: Path) -> tuple[float | None, str | None]:
+    """Read the model's summary or its seed/sample row in the job CSV."""
+    if model.stem == "model" or model.stem.endswith("_model"):
+        summary = model.with_name(model.stem.removesuffix("model") + "summary_confidences.json")
+        try:
+            value = float(json.loads(summary.read_text())["ranking_score"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        else:
+            if isfinite(value):
+                return value, f"alphafold3/{summary.name}"
 
-    AF3 emits one ``ranking_scores.csv`` per job (next to or above the
-    per-sample subdirs), with columns ``seed,sample,ranking_score``. The
-    sample is parsed from the cif path (``seed-N_sample-K`` or
-    ``seed_N/sample_K``). Returns ``None`` if either the csv or the
-    matching row is absent.
-    """
-    import csv
-    import re
-
-    m = re.search(r"seed[-_](\d+)[/_]sample[-_](\d+)", str(cif))
-    if not m:
-        return None
-    seed = int(m.group(1))
-    sample = int(m.group(2))
-    for parent in (cif.parent, *cif.parents):
-        csv_path = parent / "ranking_scores.csv"
-        if not csv_path.exists():
+    sample_dir = model.parent
+    match = re.fullmatch(r"seed[-_](\d+)_sample[-_](\d+)", sample_dir.name)
+    parents = [sample_dir, sample_dir.parent]
+    if match is None:
+        match = re.fullmatch(r"seed[-_](\d+)/sample[-_](\d+)", "/".join(sample_dir.parts[-2:]))
+        parents.append(sample_dir.parent.parent)
+    if match is None:
+        return None, None
+    seed, sample = map(int, match.groups())
+    for parent in parents:
+        score_file = parent / "ranking_scores.csv"
+        if not score_file.is_file():
             continue
         try:
-            with csv_path.open() as f:
+            with score_file.open() as f:
                 for row in csv.DictReader(f):
                     try:
                         if int(row["seed"]) == seed and int(row["sample"]) == sample:
-                            return float(row["ranking_score"])
-                    except (KeyError, ValueError):
+                            value = float(row["ranking_score"])
+                            if isfinite(value):
+                                return value, "alphafold3/ranking_scores.csv"
+                    except (KeyError, ValueError, TypeError):
                         continue
         except OSError:
-            return None
-        return None
-    return None
+            pass
+        break
+    return None, None
 
 
 def _split_entities(
@@ -144,23 +114,23 @@ def _split_entities(
     """Split ligand entities into (state_smiles, state_ccd_codes, static_entities)
     suitable for ``af3.json_builder.write_jobs``.
 
-    state_smiles: one SDF entity per state -> RDKit canonical SMILES.
+    state_smiles: RDKit canonical SMILES of each SDF entity.
     state_ccd_codes: per-state CCD entities not shared across all states.
     static_entities: CCD entities present in every state's composition.
     """
     states = list(state_composition)
     if not states:
         raise ValueError("state_composition is empty")
-    # Compute which CCD entities appear in every state's composition.
-    per_state_ccd: dict[str, set[str]] = {}
-    for state, names in state_composition.items():
-        per_state_ccd[state] = {
-            n for n in names if ligand_entities[n].ccd is not None
-        }
-    shared_ccd_names = set.intersection(*per_state_ccd.values()) if per_state_ccd else set()
-    static_entities = sorted(
-        ligand_entities[n].ccd for n in shared_ccd_names  # type: ignore[arg-type]
-    )
+    from collections import Counter
+
+    per_state_ccd = {
+        state: Counter(ligand_entities[n].ccd for n in names if ligand_entities[n].ccd is not None)
+        for state, names in state_composition.items()
+    }
+    shared = per_state_ccd[states[0]].copy()
+    for state in states[1:]:
+        shared &= per_state_ccd[state]
+    static_entities = sorted(shared.elements())
 
     state_smiles: dict[str, list[str]] = {}
     state_ccd_codes: dict[str, list[str]] = {}
@@ -175,10 +145,7 @@ def _split_entities(
             _sdf_to_smiles(ligand_entities[n].sdf)  # type: ignore[arg-type]
             for n in sdf_names
         ]
-        ccd_names = per_state_ccd[state] - shared_ccd_names
-        state_ccd_codes[state] = sorted(
-            ligand_entities[n].ccd for n in ccd_names  # type: ignore[arg-type]
-        )
+        state_ccd_codes[state] = sorted((per_state_ccd[state] - shared).elements())
     return state_smiles, state_ccd_codes, static_entities
 
 

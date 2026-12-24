@@ -87,38 +87,22 @@ def test_add_ligand_conect_uses_smiles_orders(tmp_path):
     assert sum(seen.values()) == sum(int(b.GetBondTypeAsDouble()) for b in m.GetBonds())
 
 
-def test_multipass_reactive_atom_can_be_a_protein_atom(tmp_path):
-    from pairzyme.docking.multipass_seed import (
-        cofactor_atom_xyz_in_residue,
-        cofactor_reactive_xyz,
-        resolve_multipass_yaml,
-    )
-    pdb = tmp_path / "rec.pdb"
-    pdb.write_text(
-        "ATOM      1  CG  ASP A 124       1.000   2.000   3.000  1.00  0.00           C\n"
-        "ATOM      2  OD2 ASP A 124       1.500   2.500   3.500  1.00  0.00           O\n"
-        "ATOM      3  OD2 ASP A 260       9.000   9.000   9.000  1.00  0.00           O\n"
-    )
-    assert cofactor_reactive_xyz(pdb, "ASP", "OD2") is None  # HETATM only by default
-    assert cofactor_reactive_xyz(pdb, "ASP", "OD2", 124) == (1.5, 2.5, 3.5)
-    assert cofactor_atom_xyz_in_residue(pdb, "ASP", "OD2", "CG", 124) == (1.0, 2.0, 3.0)
-    spec = resolve_multipass_yaml({"enabled": True, "cofactor_resname": "ASP",
-                                 "cofactor_atom_name": "OD2", "cofactor_resseq": 124})
-    assert spec.cofactor_resseq == 124
-
-
 def test_multipass_acceptor_smarts_is_read():
     from pairzyme.docking.multipass_seed import resolve_multipass_yaml
-    spec = resolve_multipass_yaml({"enabled": True, "acceptor_smarts": "[CH2](Cl)[CH2]Cl"})
-    assert spec.acceptor_smarts == "[CH2](Cl)[CH2]Cl"
-    assert resolve_multipass_yaml({"enabled": True}).acceptor_smarts is None
+
+    atom = {"cofactor_resname": "ASP", "cofactor_atom_name": "OD2", "cofactor_resseq": 124}
+    spec = resolve_multipass_yaml({**atom, "acceptor_smarts": "[CH2](Cl)[CH2]Cl"})
+    assert spec.acceptor_smarts == "[CH2](Cl)[CH2]Cl" and spec.cofactor_residue == "124"
+    assert resolve_multipass_yaml(atom).acceptor_smarts is None
 
 
 def test_curate_selects_chain_drops_residues_and_accepts_metal_links(tmp_path):
-    from pairzyme.receptor.curator import _is_metal_link, _select_pdb
+    from pairzyme.receptor.curator import _is_metal_link, _link_atoms, _select_pdb
     link_mg = "LINK         OD1 ASP A 141                MG    MG A 300     1555   1555  2.10  "
     link_cov = "LINK         SG  CYS A 152                S2  BME A 401     1555   1555  2.03  "
-    assert _is_metal_link(link_mg) and not _is_metal_link(link_cov)
+    atoms = {key: f"{element:>78s}" for link, elements in ((link_mg, ("O", "MG")), (link_cov, ("S", "S")))
+             for key, element in zip(_link_atoms(link), elements)}
+    assert _is_metal_link(link_mg, atoms) and not _is_metal_link(link_cov, atoms)
     src = tmp_path / "in.pdb"
     src.write_text("\n".join([
         link_mg, link_cov,

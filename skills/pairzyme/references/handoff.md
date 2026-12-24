@@ -54,9 +54,7 @@ receptor atom; or `--angle-ligand-index k`, vertex on the ligand atom, with
 atom `k` of the same SMARTS match as the third atom, e.g. `--ligand-smarts
 '[CX4]Cl' --angle-ligand-index 1` for Asp OD2···C–Cl) and the closest
 ligand-protein distance for every pose, keeps poses within `--max-distance`
-(5 Å) and with clearance ≥ `--min-clearance` (2.0 Å), and ranks them by the
-largest angle (or `--rank distance|affinity`); `--pose SEED:MODE` writes a
-chosen pose instead; poses scored as repulsive (affinity > `--max-affinity`, 0) are dropped and the clearance counts cofactors and metals as validate does. The complex has RDKit hydrogens and CONECT records whose
+(5 Å) and with clearance above `--min-clearance` (2.0 Å). Metal–donor contacts use the same cutoff as `validate`. The command ranks eligible poses by angle or `--rank distance|affinity` and drops poses with affinity above `--max-affinity` (0). To write a specific model, use `--pose FILE:SEED:MODE`, or `SEED:MODE` if unique. The complex has RDKit hydrogens and CONECT records whose
 bonds and bond orders come from the SMILES graph, so `validate` and `handoff`
 read it directly. `add-ligand-conect` uses the same SMILES matching, so close
 non-bonded pairs such as the two P of a diphosphate (about 2.8 Å) are not
@@ -77,8 +75,7 @@ solvent model. Disulfides are passed on as SSBOND records. Metals
 and waters absent from the structure are copied from a cited model by a local
 backbone fit and can be moved to a target distance from named donors; an atom
 that coordinates the metal but is not named stops the command. Protein residues can be given an AMBER protonation state
-(`protein.protonation`, e.g. `{"A:345": LYN}`; ASH, GLH, LYN, HID/HIE/HIP,
-CYM); tleap then adds the hydrogens of that state. Restraints are written in
+(`protein.protonation`, e.g. `{"A:345B": "LYN"}`), and tleap adds the hydrogens of that state. For DNA or RNA chains, set `mdflow.forcefield.general` to the matching leaprc name. Restraints are written in
 the complex's own `CHAIN:RESSEQ@NAME` terms, or `CHAIN:RESSEQ@smarts:<SMARTS>`
 for a component atom (the SMARTS's first atom, which must be unique) when the
 ligand atom names are set only by docking; mdflow numbers residues only when
@@ -136,26 +133,20 @@ restraints are set.
 
 ## Before passing a docked complex to mdflow
 
-These checks come from the BezA (7FBO, SAM + GPP) run, where each one
-caused a wrong value or a lost step.
-
-- **Look up reactive atoms in `atom_mapping.json`, not by atom name.**
-  Atom names in a docked complex follow the PDBQT atom order (C1, C2, ...),
-  not the chemical numbering. In BezA the atom named `C6` was chemical C5
-  and chemical C6 was `C7`; distances were measured on the wrong atom twice.
-  Resolve each reactive atom from its SMILES index or map number.
-- **Restore the biochemical charge state before parameterization.** The
-  docking SMILES is the state that was docked (BezA docked a neutral
-  diphosphate). Set the intended state (GPP diphosphate −3, SAM +1) on the
-  selected pose, then check the summed partial charges against the
+- **Look up reactive atoms in `atom_mapping.json` or `components.json`, not by
+  atom name.** Atom names in a docked complex follow the order of the atoms in
+  the file (C1, C2, ...), not the chemical numbering: `C6` need not be carbon 6.
+- **Check the charge state before parameterization.** The docked SMILES is the
+  state that was docked, for example a neutral diphosphate. Set the intended
+  state on the selected pose, then compare the summed partial charges with the
   intended net charge.
 - **Place a metal that the structure lacks with its full coordination
   shell.** When the mechanism needs a metal absent from the source
   structure (7FBO has no Mg²⁺), take its position from a cited model or
   homologous structure and keep every donor it reports, including protein
   side chains. Do not move the metal away from a protein donor to make it
-  fit the docked ligand alone. In the published BezA QM/MM reactant
-  (Tsutsumi et al. 2022, doi:10.1002/anie.202111217), Mg²⁺ is
+  fit the docked ligand alone. An example is the methyltransferase BezA
+  (7FBO; Tsutsumi et al. 2022, doi:10.1002/anie.202111217), where Mg²⁺ is
   six-coordinate: Ser277 OG, Asn281 OD1, three diphosphate oxygens and
   one water, all at 2.0–2.2 Å. Record the source and check every
   metal–donor distance after minimization and during MD; `validate` does

@@ -1,4 +1,4 @@
-"""Unit tests for ``docking.bridge_smiles`` (variant L6c)."""
+"""Docking with a temporary bond between the reacting atoms (docking/bridge_smiles.py)."""
 
 from __future__ import annotations
 
@@ -177,3 +177,35 @@ def test_resolve_bridge_dock_yaml_missing_keys_raises(tmp_path):
             default_cpu=4,
             default_seed=42,
         )
+
+
+@pytest.mark.parametrize("substrate, atom, cofactor, other, n_atoms, joined", [
+    ("[O-]c1ccccc1", 0, "C[S+](C)C", 0, (12, 12), "C[S+](C)COc1ccccc1"),            # charge and hydrogen
+    ("COc1ccccc1", 0, "CSC", 1, (15, 9), "C[S+](C)COc1ccccc1"),                       # hydrogen and lone pair
+    ("CC=O", 1, "CO", 1, (7, 5), "COC(C)O"),                                        # carbonyl carbon
+    ("Cc1c[nH]c2ccccc12", 1, "CC", 0, (19, 7), None),                                 # ring atom without a hydrogen
+    ("C[N+](C)(C)C", 1, "CC", 0, None, "cannot take another bond"),
+    ("CO", 2, "CC", 0, None, "is not a heavy atom"),
+])
+def test_joined_molecule_for_any_reacting_atom(substrate, atom, cofactor, other, n_atoms, joined):
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from pairzyme.docking.bridge_smiles import build_bridged_mol, embed_bridged_mol, release_bridge
+
+    mols = [Chem.AddHs(Chem.MolFromSmiles(s)) for s in (substrate, cofactor)]
+    for mol in mols:
+        AllChem.EmbedMolecule(mol, randomSeed=3)
+    if n_atoms is None:
+        with pytest.raises(ValueError, match=joined):
+            build_bridged_mol(*mols, atom, other)
+        return
+    mol, *counts = build_bridged_mol(*mols, atom, other)
+    assert tuple(counts) == n_atoms
+    if joined:
+        assert Chem.MolToSmiles(Chem.RemoveHs(mol)) == Chem.CanonSmiles(joined)
+    embedded = embed_bridged_mol(mol)
+    places = {a.GetIdx(): tuple(embedded.GetConformer().GetAtomPosition(a.GetIdx()))
+              for a in embedded.GetAtoms() if a.GetAtomicNum() > 1}
+    both = Chem.RemoveHs(release_bridge(*mols, embedded, places))
+    assert sorted(Chem.MolToSmiles(both).split(".")) == sorted(map(Chem.CanonSmiles, (substrate, cofactor)))

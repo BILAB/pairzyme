@@ -9,7 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `mdflow-input` keeps mdflow's restrained NPT (`rest_pr`) and stepwise release (`pre_pr`) when restraints are given.
   Both stages were switched off, so the restraints ended with the equilibration. `restrained_production: false` in the spec
-  gives the former behaviour.
+  gives the former behaviour. The production run itself is never restrained.
+- `mdflow-input` with `charge_method: bcc` uses GAFF instead of GAFF2, and stops if components need both.
+- `mdflow-input` no longer writes `replicas: 1`; mdflow's default of 3 independent runs applies.
+- `mdflow-input` stops at unknown keys of the spec.
+- `mdflow-input` writes `mmpbsa.ligand_mask` if the complex has one molecule besides ions and water, and otherwise says that
+  it must be set.
 - `validate` and `handoff` take the limits of a bond length from the covalent radii of its two elements, instead of
   0.9–2.0 Å for all. S–S, C–I, C–Br, P–S and S–H bonds of normal length pass now, and a C–C bond of 1.8 Å fails.
 - `select-pose` uses the attack angle as a limit (`--min-angle`, 165° by default when an angle is measured) and ranks the
@@ -21,6 +26,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `mdflow-input` keeps the hydrogens of a component on their atoms. They could move to an equivalent atom, such as the other
+  oxygen of an acid. If the structure does not show where a proton is, the command stops.
+- `mdflow-input` accepts diphosphates in dictionary geometry and SMILES with a written hydrogen (`[H]/N=C`), and no longer
+  reports a wrong phosphorus centre for correct crystal cofactors.
+- `mdflow-input` gives hydrogens the names of a supplied prep file, and stops if the file describes another state.
+- `mdflow-input` writes a TER at chain breaks, which became long bonds, and accepts complete chains whose numbers skip.
+- `mdflow-input` accepts ACE and NME caps in HETATM records.
+- `mdflow-input` takes the charge of an ion from its SMILES. The residue name decided before, so `[Fe+2]` could become Fe³⁺.
+- `mdflow-input` keeps the protonation states that the hydrogens of the protein show, sets His and Cys on a metal, and lists
+  the states.
+- `mdflow-input` writes salt ions and water after the ligand; mdflow stopped after the minimisation otherwise.
+- Lists under `mdflow:` are added to the generated ones, and `mdflow-restraints` keeps restraints that are already there.
+- `mdflow-restraints` finds the right copy of a residue if several have the same names.
 - `select-pose` measures distance and angle for each equivalent atom of the ligand. It took the closest atom and reported a
   wrong angle when another one is in line.
 - `add-ligand-conect` matches molecules with S–H, P–H, Se–H and silicon, and molecules with many equal end atoms such as

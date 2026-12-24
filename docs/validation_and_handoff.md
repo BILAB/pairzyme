@@ -67,7 +67,27 @@ configuration of such a P is accepted. A P with S and O is checked.
 `mdflow-input` preserves PDB hybrid-36 residue numbers above 9999. Use `CHAIN:RESSEQ` keys in
 `protein.protonation`, including insertion codes. Use the same form in `components.from` to select an exact residue.
 Supplied prep and frcmod files with different contents
-get distinct names when their source names coincide.
+get distinct names when their source names coincide. An unknown key in the spec stops the command.
+
+The command takes these points from the structure and stops if they are open:
+
+| Point | Source, in this order | Stops if |
+|---|---|---|
+| Hydrogens and charges of a component | hydrogens of the complex (or of the supplied prep file), stereochemistry of the SMILES, bond lengths | the proton could be on two atoms, such as the oxygens of an acid with equal bond lengths |
+| Protonation of His, Asp, Glu, Lys, Cys | `protein.protonation`, hydrogens of the complex, a metal on the side chain | the state is unclear or AMBER has no residue for it |
+| Chain breaks (written as TER) | distance from C to N | the distance is between 2.5 and 3 Å |
+| Ion parameters | element and charge of the SMILES, looked up in the ion library of AmberTools | the library has no such ion |
+
+The output lists the result under `protonation_states`, `chain_breaks` and `ion_library`. Chain ends are always
+charged unless they are capped with ACE or NME.
+
+`charge_method: bcc` is combined with GAFF, and `abcg2` (the default) with GAFF2. `mmpbsa.ligand_mask` is written if
+the complex has one molecule besides ions and water; otherwise set it, because mdflow then takes the second chain as the
+ligand. Lists under `mdflow:` are added to the generated ones.
+
+Restraints act during the equilibration, the restrained NPT (`rest_pr`) and the stepwise release (`pre_pr`). The
+production run is never restrained. The key `restrained_production` decides only whether `rest_pr` and `pre_pr` run
+(default: true).
 
 The manifest counts protein, nucleic acid and other heavy atoms separately. To retain a DNA or RNA chain,
 include it in `protein.chains` and set `mdflow.forcefield.general` to its leaprc name, such as `DNA.OL15`

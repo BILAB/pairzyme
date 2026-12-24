@@ -6,8 +6,8 @@ Two pieces used between ``build`` and ``validate``:
   SMILES graph onto the atoms, so close non-bonded pairs (e.g. the two P of a
   diphosphate, 2.7-2.8 A apart) are never written as bonds.
 * :func:`scan_poses` / :func:`write_complex` measure every multiseed pose
-  (reactive distance, optional attack angle, clearance from the protein) and
-  write the chosen pose with hydrogens and CONECT records.
+  (reactive distance, optional attack angle, score, clearance from the protein)
+  and write the chosen pose with hydrogens and CONECT records.
 """
 from __future__ import annotations
 
@@ -288,16 +288,23 @@ def _angle(a, b, c) -> float:
 def scan_poses(
     pose_files: list[str], receptor_pdb: Path, receptor_spec: str, ligand_smarts: str,
     angle_spec: str | None = None, angle_ligand_index: int | None = None,
+    max_distance: float | None = None, min_angle: float | None = None,
 ) -> tuple[list[dict], dict[tuple[str, int, int], Pose]]:
-    """Measure every pose. Row keys: seed, mode, affinity, distance, angle, clearance.
+    """Measure every pose. Row keys: seed, mode, affinity, distance, angle, score, clearance.
 
     The angle is ``angle_spec`` atom - receptor atom ... ligand atom (vertex on
     the receptor side, e.g. SAM SD-CE...O), or, with ``angle_ligand_index``,
     receptor atom ... ligand atom - ligand atom ``k`` of the same SMARTS match
     (vertex on the substrate, e.g. Asp OD2...C1-Cl1 of an SN2 at the substrate).
+
+    If several atoms match as the first atom of the SMARTS, each has its own distance and
+    angle, listed under ``acceptors``. The row has those of one atom: the closest one within
+    ``max_distance`` and ``min_angle``, or the closest one if none is within both.
+    ``score`` is the affinity plus 1 kcal/mol per A between the distance and 3.0 A.
     """
     if angle_spec and angle_ligand_index is not None:
         raise ValueError("give either a receptor angle atom or a ligand angle index, not both")
+    from .defaults import DEFAULT_ASSEMBLY_NAC_SCORE_WEIGHT, DEFAULT_ASSEMBLY_NAC_TARGET_A
     from .receptor.curator import _resolve_altlocs
     from .validation.structure_check import METAL_CLASH_A, is_metal_donor_pair
     from .validation.structure_io import pdb_element, read_as_pdb_text
@@ -323,16 +330,17 @@ def scan_poses(
             if not firsts:
                 raise ValueError(f"SMARTS {ligand_smarts!r} does not match {p.smiles}")
             pos = p.mol.GetConformer().GetPositions()
-            # equivalent atoms (several first atoms): the closest one counts
-            i_lig = min(firsts, key=lambda i: float(np.linalg.norm(pos[i] - r_at)))
-            lig = pos[i_lig]
-            if a_at is not None:
-                angle = _angle(a_at, r_at, lig)
-            elif angle_ligand_index is not None:
-                # several partners of the same reactive atom (e.g. CCl3): the most in-line one
-                angle = max(_angle(r_at, lig, pos[h[angle_ligand_index]]) for h in hits if h[0] == i_lig)
-            else:
-                angle = None
+
+            def angle_of(i):
+                if a_at is not None:
+                    return _angle(a_at, r_at, pos[i])
+                if angle_ligand_index is not None:
+                    # several partners of the same reactive atom (e.g. CCl3): the most in-line one
+                    return max(_angle(r_at, pos[i], pos[h[angle_ligand_index]]) for h in hits if h[0] == i)
+                return None
+            acceptors = sorted(({"smiles_atom": i, "distance": float(np.linalg.norm(pos[i] - r_at)),
+                                 "angle": angle_of(i)} for i in firsts), key=lambda a: a["distance"])
+            used = next((a for a in acceptors if _within(a, max_distance, min_angle)), acceptors[0])
             distances = np.linalg.norm(pos[:, None] - prot[None], axis=2)
             donor_pairs = np.zeros(distances.shape, dtype=bool)
             for i, atom in enumerate(p.mol.GetAtoms()):
@@ -343,8 +351,11 @@ def scan_poses(
             rows.append({
                 "file": str(p.path),
                 "seed": p.seed, "mode": p.mode, "affinity": p.affinity,
-                "distance": float(np.linalg.norm(lig - r_at)),
-                "angle": angle,
+                "distance": used["distance"],
+                "angle": used["angle"],
+                "score": p.affinity + DEFAULT_ASSEMBLY_NAC_SCORE_WEIGHT * abs(
+                    used["distance"] - DEFAULT_ASSEMBLY_NAC_TARGET_A),
+                "acceptors": acceptors,
                 "clearance": float(distances.min()),
                 "noncoordination_clearance": float(other.min()) if other.size else None,
                 "coordination_clash": bool(np.any(distances[donor_pairs] <= METAL_CLASH_A)),
@@ -353,22 +364,29 @@ def scan_poses(
     return rows, by_key
 
 
-def keep(r: dict, max_distance: float, min_clearance: float, max_affinity: float) -> bool:
+def _within(r: dict, max_distance: float | None, min_angle: float | None) -> bool:
+    """Whether the reactive distance and the angle, if one was measured, are inside the limits."""
+    return ((max_distance is None or r["distance"] <= max_distance)
+            and (min_angle is None or r["angle"] is None or r["angle"] >= min_angle))
+
+
+def keep(r: dict, max_distance: float, min_clearance: float, max_affinity: float,
+         min_angle: float | None = None) -> bool:
     clearance = r.get("noncoordination_clearance", r["clearance"])
-    return (r["distance"] <= max_distance and not r.get("coordination_clash")
+    return (_within(r, max_distance, min_angle) and not r.get("coordination_clash")
             and (clearance is None or clearance > min_clearance)
             and r["affinity"] <= max_affinity)
 
 
 def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: str,
-           max_affinity: float = 0.0) -> dict | None:
-    """Among poses within ``max_distance``, with clearance above ``min_clearance``
-    and gnina affinity <= ``max_affinity`` (0: drop poses scored as repulsive).
+           max_affinity: float = 0.0, min_angle: float | None = None) -> dict | None:
+    """Among poses within ``max_distance``, with an angle of at least ``min_angle``, clearance above
+    ``min_clearance`` and gnina affinity <= ``max_affinity`` (0: drop poses scored as repulsive).
 
-    rank: ``angle`` (largest angle first), ``distance`` (shortest first) or
-    ``affinity`` (most negative first); ties are broken by affinity.
+    rank: ``score`` (lowest first, see `scan_poses`), ``angle`` (largest angle first), ``distance``
+    (shortest first) or ``affinity`` (most negative first); ties are broken by affinity.
     """
-    ok = [r for r in rows if keep(r, max_distance, min_clearance, max_affinity)]
+    ok = [r for r in rows if keep(r, max_distance, min_clearance, max_affinity, min_angle)]
     if not ok:
         return None
     if rank == "angle":
@@ -377,6 +395,8 @@ def choose(rows: list[dict], max_distance: float, min_clearance: float, rank: st
         key = lambda r: (-r["angle"], r["affinity"])  # noqa: E731
     elif rank == "distance":
         key = lambda r: (r["distance"], r["affinity"])  # noqa: E731
+    elif rank == "score":
+        key = lambda r: (r["score"], r["affinity"])  # noqa: E731
     else:
         key = lambda r: (r["affinity"], r["distance"])  # noqa: E731
     return min(ok, key=key)

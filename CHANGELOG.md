@@ -12,9 +12,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   gives the former behaviour.
 - `validate` and `handoff` take the limits of a bond length from the covalent radii of its two elements, instead of
   0.9–2.0 Å for all. S–S, C–I, C–Br, P–S and S–H bonds of normal length pass now, and a C–C bond of 1.8 Å fails.
+- `select-pose` uses the attack angle as a limit (`--min-angle`, 165° by default when an angle is measured) and ranks the
+  remaining poses by affinity and distance (`--rank score`, the new default). It ranked by the angle alone.
 
 ### Fixed
 
+- `select-pose` measures distance and angle for each equivalent atom of the ligand. It took the closest atom and reported a
+  wrong angle when another one is in line.
 - `add-ligand-conect` matches molecules with S–H, P–H, Se–H and silicon, and molecules with many equal end atoms such as
   inositol hexaphosphate, which stopped with a false hydrogen count.
 - `validate` accepts a ring with N and NH, such as imidazole, for every order of its atoms.

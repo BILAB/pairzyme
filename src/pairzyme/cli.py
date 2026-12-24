@@ -29,6 +29,7 @@ import click
 from . import __version__
 from .defaults import (
     DEFAULT_HEAVY_ATOM_RMSD_THRESH_A,
+    DEFAULT_IN_LINE_ANGLE_MIN_DEG,
     DEFAULT_KEEP_STATIC_ENTITIES,
     DEFAULT_RXN_CENTER_RMSD_THRESH_A,
 )
@@ -1810,7 +1811,8 @@ def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
 @click.option("--receptor-atom", required=True,
               help='reactive receptor/cofactor atom, "RES:ATOM" or "CHAIN:RESSEQ:ATOM" (e.g. SAM:CE)')
 @click.option("--ligand-smarts", required=True,
-              help="SMARTS whose first atom is the reactive ligand atom (several equivalent atoms: the closest counts)")
+              help="SMARTS whose first atom is the reactive ligand atom (several equivalent atoms: distance and "
+                   "angle are measured for each, and the closest one that meets both limits counts)")
 @click.option("--angle-atom", default=None,
               help='atom bonded to --receptor-atom for the attack angle '
                    '(angle-atom - receptor-atom ... ligand-atom, e.g. SAM:SD)')
@@ -1820,22 +1822,26 @@ def check_stereo_cli(pdb_in: Path, resname: str, smiles: str, chain: str | None,
                    "substrate, e.g. --ligand-smarts '[CX4]Cl' --angle-ligand-index 1 for OD2...C-Cl)")
 @click.option("--max-distance", type=float, default=5.0, show_default=True,
               help="keep poses with reactive distance <= this (A)")
+@click.option("--min-angle", type=float, default=None,
+              help="keep poses with an attack angle >= this (degrees), if an angle is measured "
+                   f"[default: {DEFAULT_IN_LINE_ANGLE_MIN_DEG:g}, for an in-line displacement]")
 @click.option("--min-clearance", type=float, default=2.0, show_default=True,
               help="minimum clearance (A) for heavy atoms. Metal-donor pairs use validate's cutoff.")
 @click.option("--max-affinity", type=float, default=0.0, show_default=True,
               help="keep poses whose gnina affinity (kcal/mol) is <= this")
-@click.option("--rank", type=click.Choice(["angle", "distance", "affinity"]),
-              default=None, help="order among kept poses (default: angle if --angle-atom, else distance)")
+@click.option("--rank", type=click.Choice(["score", "angle", "distance", "affinity"]),
+              default="score", show_default=True,
+              help="order among kept poses; score: affinity + 1 kcal/mol per A between the distance and 3.0 A")
 @click.option("--pose", "pose_key", default=None,
               help='write a pose by "FILE:SEED:MODE", or "SEED:MODE" if unique')
 @click.option("--resname", default="LIG", show_default=True, help="ligand residue name in the output")
 @click.option("--chain", default="X", show_default=True, help="ligand chain ID in the output")
 @click.option("--out", type=click.Path(path_type=Path), required=True, help="output dir")
 def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, angle_ligand_index,
-                    max_distance, min_clearance, max_affinity, rank, pose_key, resname, chain, out):
+                    max_distance, min_angle, min_clearance, max_affinity, rank, pose_key, resname, chain, out):
     """Measure every multiseed pose and write one as a receptor complex.
 
-    Writes ``poses.json`` (seed, mode, affinity, distance, angle, clearance
+    Writes ``poses.json`` (seed, mode, affinity, distance, angle, score, clearance
     for every pose), ``complex.pdb`` (receptor + pose with hydrogens and
     CONECT records whose bond orders come from the SMILES, ready for
     ``validate`` / ``handoff``) and ``selection.json``. Exit code 1 if no
@@ -1855,15 +1861,18 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
         raise click.ClickException(f"no _multipass/multipass_seed*.pdbqt under {docked}")
     if angle_atom and angle_ligand_index is not None:
         raise click.ClickException("give --angle-atom or --angle-ligand-index, not both")
+    has_angle = bool(angle_atom) or angle_ligand_index is not None
+    if not has_angle and (min_angle is not None or rank == "angle"):
+        raise click.UsageError("--min-angle and --rank angle need --angle-atom or --angle-ligand-index")
+    if has_angle and min_angle is None:
+        min_angle = DEFAULT_IN_LINE_ANGLE_MIN_DEG
     try:
         rows, by_key = scan_poses(files, receptor, receptor_atom, ligand_smarts, angle_atom,
-                                  angle_ligand_index)
+                                  angle_ligand_index, max_distance, min_angle)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     out.mkdir(parents=True, exist_ok=True)
     (out / "poses.json").write_text(json.dumps(rows, indent=1))
-    if rank is None:
-        rank = "angle" if (angle_atom or angle_ligand_index is not None) else "distance"
     if pose_key:
         parts = pose_key.rsplit(":", 2)
         try:
@@ -1878,11 +1887,12 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
                                      param_hint="--pose")
         pick = hits[0]
     else:
-        pick = choose(rows, max_distance, min_clearance, rank, max_affinity)
-    n_ok = sum(1 for r in rows if keep(r, max_distance, min_clearance, max_affinity))
+        pick = choose(rows, max_distance, min_clearance, rank, max_affinity, min_angle)
+    n_ok = sum(1 for r in rows if keep(r, max_distance, min_clearance, max_affinity, min_angle))
+    limit = f", angle >= {min_angle:g} deg" if has_angle else ""
     click.echo(f"select-pose: {len(rows)} poses from {len(files)} files; {n_ok} within "
-               f"{max_distance} A, non-coordination clearance > {min_clearance} A, affinity <= {max_affinity}")
-    sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance,
+               f"{max_distance} A{limit}, non-coordination clearance > {min_clearance} A, affinity <= {max_affinity}")
+    sel = {"n_poses": len(rows), "n_kept": n_ok, "rank": rank, "max_distance": max_distance, "min_angle": min_angle,
            "min_clearance": min_clearance, "max_affinity": max_affinity,
            "receptor_atom": receptor_atom,
            "angle_atom": angle_atom, "angle_ligand_index": angle_ligand_index,
@@ -1890,6 +1900,11 @@ def select_pose_cli(docked, receptor, receptor_atom, ligand_smarts, angle_atom, 
     if pick is None:
         (out / "selection.json").write_text(json.dumps(sel, indent=1))
         click.echo("  no pose passes the filters", err=True)
+        others = [r for r in rows if keep(r, max_distance, min_clearance, max_affinity)] if has_angle else []
+        if others:
+            click.echo(f"  {len(others)} pass without the angle; the largest angle is "
+                       f"{max(r['angle'] for r in others):.1f} deg. For an attack that is not in line, set "
+                       "--min-angle to the angle of the mechanism", err=True)
         sys.exit(1)
     info = write_complex(by_key[(pick["file"], pick["seed"], pick["mode"])], receptor, out / "complex.pdb",
                          resname=resname, chain=chain)

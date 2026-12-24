@@ -78,6 +78,10 @@ DEFAULT_ASSEMBLY_NAC_TARGET_A = 3.0
 DEFAULT_ASSEMBLY_NAC_SCORE_WEIGHT = 1.0
 """kcal/mol per Angstrom away from the target distance (as multipass)."""
 
+DEFAULT_IN_LINE_ANGLE_MIN_DEG = 165.0
+"""Smallest attack angle that `select-pose` accepts: S-C-O > 165 degrees for COMT (Lau and Bruice 1998),
+180 +- 15 degrees for PRMT1 (Price 2021)."""
+
 DEFAULT_ASSEMBLY_CONFORMERS = 30
 """Starting conformers per molecule of the other state."""
 

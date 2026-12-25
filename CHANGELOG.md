@@ -27,6 +27,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Docking adds the missing hydrogens to the receptor before gnina scores it. gnina takes a nitrogen without a hydrogen as an
+  acceptor, so the N–H groups of the backbone, Lys and Arg were scored as acceptors, not as donors. The scores of 12 poses in
+  three test enzymes changed by up to 2.1 kcal/mol, and the ranking can change with them.
 - `mdflow-input` keeps the hydrogens of a component on their atoms. They could move to an equivalent atom, such as the other
   oxygen of an acid. If the structure does not show where a proton is, the command stops.
 - `mdflow-input` accepts diphosphates in dictionary geometry and SMILES with a written hydrogen (`[H]/N=C`), and no longer

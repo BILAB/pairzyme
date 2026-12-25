@@ -63,6 +63,10 @@ def receptor_pdb_to_pdbqt(
 ) -> Path:
     """Convert receptor PDB to rigid PDBQT via openbabel (``-xr`` rigid flag).
 
+    Missing hydrogens are added (``-h``). gnina adds none to a PDBQT, and types a
+    nitrogen without a hydrogen as an acceptor, so the N-H groups of the backbone,
+    Lys and Arg would score as acceptors. Hydrogens in the file are kept.
+
     With ``strip=True`` (default), HETATM ligand / water / unfamiliar
     residues are first removed via :func:`strip_to_protein` (= protein-only
     path). This avoids the obabel ``-xr`` atom-typing failure that produces
@@ -93,7 +97,7 @@ def receptor_pdb_to_pdbqt(
     try:
         from .gnina import obabel
 
-        cmd = [obabel(), str(pdb_for_obabel), "-O", str(out_pdbqt), "-xr"]
+        cmd = [obabel(), str(pdb_for_obabel), "-O", str(out_pdbqt), "-xr", "-h"]
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if proc.returncode != 0 or not out_pdbqt.exists():
             raise RuntimeError(

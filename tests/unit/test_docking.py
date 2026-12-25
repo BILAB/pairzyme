@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -199,7 +200,7 @@ def test_receptor_pdb_to_pdbqt_strip_default(tmp_path: Path, monkeypatch) -> Non
     captured: dict[str, str] = {}
 
     def fake_run(cmd, **kwargs):
-        # cmd = ["obabel", in_pdb, "-O", out_pdbqt, "-xr"]
+        # cmd = ["obabel", in_pdb, "-O", out_pdbqt, "-xr", "-h"]
         captured["in_pdb"] = cmd[1]
         # Touch the out path with a fake PDBQT payload.
         out_idx = cmd.index("-O") + 1
@@ -216,6 +217,39 @@ def test_receptor_pdb_to_pdbqt_strip_default(tmp_path: Path, monkeypatch) -> Non
     assert captured["in_pdb"] != str(src)
     # And the temp file is cleaned up after success.
     assert all(not p.name.endswith(".pdb") or p == src for p in tmp_path.iterdir())
+
+
+LYS_WITHOUT_HYDROGENS = """\
+ATOM      1  N   LYS A   5     -32.036  54.148  37.964  1.00  0.00           N
+ATOM      2  CA  LYS A   5     -31.913  55.300  38.850  1.00  0.00           C
+ATOM      3  C   LYS A   5     -30.790  56.220  38.390  1.00  0.00           C
+ATOM      4  O   LYS A   5     -29.840  56.450  39.130  1.00  0.00           O
+ATOM      5  CB  LYS A   5     -31.660  54.860  40.290  1.00  0.00           C
+ATOM      6  CG  LYS A   5     -31.530  56.010  41.280  1.00  0.00           C
+ATOM      7  CD  LYS A   5     -31.270  55.510  42.690  1.00  0.00           C
+ATOM      8  CE  LYS A   5     -31.140  56.660  43.670  1.00  0.00           C
+ATOM      9  NZ  LYS A   5     -30.880  56.180  45.050  1.00  0.00           N
+END
+"""
+
+
+@pytest.mark.skipif(shutil.which("obabel") is None, reason="needs Open Babel")
+def test_receptor_pdbqt_marks_the_lysine_nitrogen_as_a_donor(tmp_path: Path) -> None:
+    """gnina reads a donor from the polar hydrogens of the PDBQT; without them NZ is an acceptor."""
+    from pairzyme.docking.receptor_prep import receptor_pdb_to_pdbqt
+
+    src = tmp_path / "lys.pdb"
+    src.write_text(LYS_WITHOUT_HYDROGENS)
+    out = receptor_pdb_to_pdbqt(src, tmp_path / "lys.pdbqt", strip=False)
+    atoms = [ln for ln in out.read_text().splitlines() if ln.startswith(("ATOM", "HETATM"))]
+
+    def xyz(ln):
+        return [float(ln[k : k + 8]) for k in (30, 38, 46)]
+
+    nz = next(xyz(ln) for ln in atoms if ln[12:16].strip() == "NZ")
+    near = [ln for ln in atoms if ln[77:].strip() == "HD"
+            and sum((a - b) ** 2 for a, b in zip(xyz(ln), nz, strict=True)) < 1.25**2]
+    assert near, "no polar hydrogen on NZ"
 
 
 def test_receptor_pdb_to_pdbqt_no_strip_passes_through(tmp_path: Path, monkeypatch) -> None:

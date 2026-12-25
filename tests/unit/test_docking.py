@@ -208,6 +208,7 @@ def test_receptor_pdb_to_pdbqt_strip_default(tmp_path: Path, monkeypatch) -> Non
         return _FakeProc(returncode=0)
 
     monkeypatch.setattr(receptor_prep.subprocess, "run", fake_run)
+    monkeypatch.setattr(receptor_prep, "set_hydrogen_bond_roles", lambda pdb, pdbqt, roles: pdbqt)
 
     out = tmp_path / "rec.pdbqt"
     receptor_prep.receptor_pdb_to_pdbqt(src, out)  # strip=True default
@@ -269,6 +270,7 @@ def test_receptor_pdb_to_pdbqt_no_strip_passes_through(tmp_path: Path, monkeypat
         return _FakeProc(returncode=0)
 
     monkeypatch.setattr(receptor_prep.subprocess, "run", fake_run)
+    monkeypatch.setattr(receptor_prep, "set_hydrogen_bond_roles", lambda pdb, pdbqt, roles: pdbqt)
 
     receptor_prep.receptor_pdb_to_pdbqt(src, tmp_path / "rec.pdbqt", strip=False)
     assert captured["in_pdb"] == str(src)

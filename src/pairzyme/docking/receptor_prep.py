@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from ..validation.qmmm_oracle import STANDARD_AMINO_ACIDS, WATER_RESNAMES, parse_pdb
+from .receptor_hbond import set_hydrogen_bond_roles
 
 
 def strip_to_protein(
@@ -60,12 +61,16 @@ def receptor_pdb_to_pdbqt(
     *,
     strip: bool = True,
     keep_resnames: list[str] | None = None,
+    roles: dict[tuple[str, str, str], tuple[bool, bool]] | None = None,
 ) -> Path:
     """Convert receptor PDB to rigid PDBQT via openbabel (``-xr`` rigid flag).
 
-    Missing hydrogens are added (``-h``). gnina adds none to a PDBQT, and types a
-    nitrogen without a hydrogen as an acceptor, so the N-H groups of the backbone,
-    Lys and Arg would score as acceptors. Hydrogens in the file are kept.
+    gnina adds no hydrogens to a PDBQT, and reads from them which atoms donate a
+    hydrogen bond. Open Babel adds them (``-h``), and
+    :func:`~pairzyme.docking.receptor_hbond.set_hydrogen_bond_roles` corrects
+    them: standard residues follow their names (states at pH 7), and the acids of
+    other molecules are ionised. Hydrogens in the file are kept. ``roles`` sets
+    single atoms.
 
     With ``strip=True`` (default), HETATM ligand / water / unfamiliar
     residues are first removed via :func:`strip_to_protein` (= protein-only
@@ -104,8 +109,10 @@ def receptor_pdb_to_pdbqt(
                 f"obabel failed: rc={proc.returncode} "
                 f"stdout={proc.stdout[:300]} stderr={proc.stderr[:300]}"
             )
-        if not out_pdbqt.read_text().strip():
+        pdbqt = out_pdbqt.read_text()
+        if not pdbqt.strip():
             raise RuntimeError(f"obabel read no atoms from {in_pdb}")
+        out_pdbqt.write_text(set_hydrogen_bond_roles(pdb_for_obabel.read_text(), pdbqt, roles))
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)

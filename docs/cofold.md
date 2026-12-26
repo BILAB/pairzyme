@@ -1,17 +1,20 @@
 # Co-folding the Reactant Complex
 
-`pairzyme cofold` predicts the protein with its substrate, cofactors and metals by Boltz-2, and accepts a model only if the reacting atoms are in place. Use it if you have the sequence and know which atoms react.
+`pairzyme cofold` predicts the protein with its substrate, cofactors and metals by Boltz-2. It accepts a model only if the reacting atoms are in place and the predictions agree on where the substrate binds. Use it if you have the sequence and know which atoms react.
 
 ```bash
 pairzyme cofold --config reaction.yaml --out cofold/ --boltz-python /<path>/envs/<boltz_env>/bin/python
 ```
 
 1. **Free prediction.** Boltz-2 runs without restraints: 5 seeds with 5 models each.
-2. **Check.** A model is accepted if every contact and angle of the definition is within its [limit](#limits), the molecules have the stereochemistry of their SMILES, and no heavy atom of a ligand is closer than 2.3 Å to another molecule (metal ions excepted).
-3. **Restrained prediction, only if no free model is accepted.** Boltz-2 runs again with restraints on the reacting atoms, on the shape of the ligands and against overlaps. The models are checked in the same way.
-4. **Choice.** The accepted model with the highest Boltz-2 confidence is written. If there is none, the command stops with exit code 1 and reports the closest model.
+2. **Check.** A model fits if every contact and angle of the definition is within its [limit](#limits), the molecules have the stereochemistry of their SMILES, and no heavy atom of a ligand is closer than 2.3 Å to another molecule (metal ions excepted).
+3. **Restrained prediction, only if no free model fits.** Boltz-2 runs again with restraints on the reacting atoms, on the shape of the ligands and against overlaps. The models are checked in the same way.
+4. **Choice.** The model that fits and has the highest Boltz-2 confidence is chosen. If none fits, the command stops with exit code 1 and reports the closest model.
+5. **Agreement.** The substrate of the chosen model is compared with that of every free model, after a fit of the Cα atoms within 10 Å of the substrate. The chosen model is accepted if the median RMSD is at most 1.0 Å. Otherwise the place of the substrate is uncertain: the model goes to `uncertain/`, and the exit code is 1.
 
-A wrong reaction can also meet the restraints, so an accepted model is no evidence for the mechanism. The substrate can still be in the wrong place: compare the model with known structures and mutants. The success rate on new reactions has not been measured.
+The limit of 1.0 Å was chosen with reactions of known structure. It removes most models with the substrate in the wrong place, and some right ones. The success rate on new reactions has not been measured.
+
+A wrong reaction can also meet the restraints, so an accepted model is no evidence for the mechanism. Compare it with known structures and mutants.
 
 ## Definition of the reaction
 
@@ -46,7 +49,7 @@ Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mappin
 
 ## Limits
 
-| Type | Accepted | Restraint |
+| Type | Fits | Restraint |
 |---|---|---|
 | `form`: atoms that will be bonded | ≤ 4.0 Å | 2.8–3.6 Å |
 | `hydride`: donor carbon to acceptor carbon | ≤ 4.0 Å and C–H···C ≥ 120° | 3.0–3.8 Å |
@@ -64,7 +67,8 @@ Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mappin
 | `complex_R.pdb` | The accepted model with the author's residue numbers and the hydrogens of the ligands. Keys of one letter become the chain names |
 | `components.json` | Residue, SMILES and atom names of every ligand, for `handoff --components` |
 | `pocket.json` | Box around the substrate |
-| `result.json` | Stage that gave the model, and the geometry, confidence and checks of every model |
+| `uncertain/` | The same three files for a model that fits but is not accepted |
+| `result.json` | `status` (`accepted`, `uncertain` or `no_model`), the stage that gave the model, the median RMSD to the free models (`spread_A`), and the geometry, confidence and checks of every model |
 | `free/`, `restrained/` | Boltz-2 inputs, models and logs |
 
 The bonds of a molecule that contains a metal, such as haem, are not checked. `result.json` lists warnings for a ligand atom closer than 2.0 Å to a metal ion, which needs relaxation before MD, and for protein chains that overlap.

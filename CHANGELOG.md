@@ -7,9 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `cofold` predicts the reactant complex from the sequence and the reacting atoms with Boltz-2. It accepts a model only with
-  the reactive geometry, the stereochemistry of the SMILES and no clash. If no free model is accepted, it runs again with
-  restraints from RGI-toolkit, and stops if none of those models is accepted.
+- `cofold` predicts the reactant complex from the sequence and the reacting atoms with Boltz-2. A model fits if it has
+  the reactive geometry, the stereochemistry of the SMILES and no clash. If no free model fits, Boltz-2 runs again with
+  restraints from RGI-toolkit. The model is accepted if the free models agree with it on the place of the substrate.
 
 ### Changed
 

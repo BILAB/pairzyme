@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..defaults import COFOLD_SAMPLES, COFOLD_SEEDS, IONIC_RADII_A
+from ..defaults import COFOLD_SAMPLES, COFOLD_SEEDS, COFOLD_SPREAD_A, IONIC_RADII_A
 from .inputs import boltz_input
 from .reaction import DefinitionError, Reaction, load_definition, read_model
 
@@ -80,7 +80,10 @@ def choose(rows: list[dict], write) -> tuple[dict, dict] | None:
 def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Path = Path("~/.boltz"),
            seeds: tuple[int, ...] = COFOLD_SEEDS, samples: int = COFOLD_SAMPLES, msa_server: bool = False,
            prepare_only: bool = False, extra: tuple[str, ...] = (), predict_fn=predict) -> dict:
-    """Run the stages until a model is accepted. Writes ``result.json`` and, on success, the complex."""
+    """Run the stages until a model fits, and accept it if the free models agree on its place.
+
+    Writes ``result.json`` and the complex: into ``out_dir`` if it is accepted, else into
+    ``out_dir/uncertain``."""
     import yaml
 
     if not seeds or len(set(seeds)) != len(seeds) or samples < 1:
@@ -122,15 +125,33 @@ def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Pa
                     atoms = read_model(model)
                     rx.check_names(atoms)
                     rows.append({"model": str(model), "seed": seed, "confidence": _confidence(model), **rx.check(atoms)})
-            found = choose(rows, lambda row: write_complex(rx, row, out_dir))
-            result["stages"][stage] = {"models": len(rows), "accepted": sum(r["ok"] for r in rows), "rows": rows}
+            found = choose(rows, lambda row: write_complex(rx, row, out_dir / "uncertain"))
+            result["stages"][stage] = {"models": len(rows), "fit": sum(r["ok"] for r in rows), "rows": rows}
             if found:
                 chosen, result["complex"] = found
                 break
-        else:
-            for name in COMPLEX_FILES:             # of models that did not pass
-                (out_dir / name).unlink(missing_ok=True)
-        result.update(status="accepted" if chosen else "no_model", stage=stage if chosen else None, chosen=chosen)
+        result.update(status="no_model", stage=stage if chosen else None, chosen=chosen)
+        if chosen:
+            free = [r["model"] for r in result["stages"]["free"]["rows"] if r["model"] != chosen["model"]]
+            spread = rx.placement_distances(read_model(Path(chosen["model"])), [read_model(Path(f)) for f in free])
+            chosen["spread_A"] = round(float(np.median(spread)), 2) if spread else None
+            agreed = bool(spread) and float(np.median(spread)) <= COFOLD_SPREAD_A
+            result["status"] = "accepted" if agreed else "uncertain"
+            n, usual = len(result["stages"]["free"]["rows"]), len(COFOLD_SEEDS) * COFOLD_SAMPLES
+            if n < usual:
+                warnings.append(f"the place of the substrate was compared in {n} free model(s); the limit was chosen "
+                                f"with {usual}")
+        for name in COMPLEX_FILES:                 # of an earlier run, or of a model that did not pass
+            (out_dir / name).unlink(missing_ok=True)
+            if not chosen:
+                (out_dir / "uncertain" / name).unlink(missing_ok=True)
+        if result["status"] == "accepted":
+            for name in COMPLEX_FILES:
+                (out_dir / "uncertain" / name).replace(out_dir / name)
+            result["complex"] = {k: v.replace(str(out_dir / "uncertain"), str(out_dir)) if isinstance(v, str) else v
+                                 for k, v in result["complex"].items()}
+        if (out_dir / "uncertain").is_dir() and not any((out_dir / "uncertain").iterdir()):
+            (out_dir / "uncertain").rmdir()
     if chosen:
         if rx.bonds:
             warnings.append("complex_R.pdb does not record the bond(s) to the protein: "
@@ -183,6 +204,7 @@ def write_complex(rx: Reaction, chosen: dict, out_dir: Path) -> dict:
     from ..docking.assembly import Component, _component_table, _names, _pdb_name, write_state
     from ..validation.structure_check import validate_component
 
+    out_dir.mkdir(exist_ok=True)
     model = read_model(Path(chosen["model"]))
     chain = _output_chains(rx)
     lines, serial = [], 0
@@ -242,20 +264,25 @@ def write_complex(rx: Reaction, chosen: dict, out_dir: Path) -> dict:
 
 def summary(result: dict) -> str:
     """A few lines for the terminal."""
-    out = [f"{name}: {s['accepted']} of {s['models']} models have the reactive geometry, the right stereochemistry and no clash"
+    out = [f"{name}: {s['fit']} of {s['models']} models have the reactive geometry, the right stereochemistry and no clash"
            for name, s in result["stages"].items()]
     if result["status"] == "prepared":
         out.append("inputs written: " + ", ".join(result["inputs"].values()))
     elif result.get("chosen"):
         c = result["chosen"]
         out.append(f"chosen: {c['model']} (confidence {c['confidence']:.3f}; {c['geometry']})")
+        if result["status"] == "uncertain":
+            out.append(f"NOT accepted: the free models do not agree on the place of the substrate (median distance "
+                       f"{c['spread_A']} A, limit {COFOLD_SPREAD_A} A). The model is only a candidate")
+        else:
+            out.append(f"the free models agree on the place of the substrate (median distance {c['spread_A']} A)")
         out.append(f"complex: {result['complex']['pdb']}")
         if result["stage"] == "restrained":
             out.append(result["note"])
     else:
         best = min((r for s in result["stages"].values() for r in s["rows"]),
                    key=lambda r: (r["missed"], r["clashes"], len(r["wrong_stereo"]), -r["confidence"]))
-        out.append(f"no model was accepted; the closest misses {best['missed']} condition(s) and has {best['clashes']} "
+        out.append(f"no model fits; the closest misses {best['missed']} condition(s) and has {best['clashes']} "
                    f"clash(es) and {len(best['wrong_stereo'])} wrong stereocentre(s): {best['geometry']} "
                    f"({best['model']}). The limits are in docs/cofold.md")
     return "\n".join(out + [f"warning: {w}" for w in result["warnings"]])

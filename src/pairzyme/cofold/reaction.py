@@ -504,6 +504,54 @@ class Reaction:
                 n += int((d < COFOLD_CLASH_A).sum())
         return n, nearest
 
+    def _substrate_symmetry(self) -> list[list[int]]:
+        """Exchanges of equal atoms of the substrate. End atoms N, O and S at one neighbour are equal
+        whatever their charge and bond order."""
+        from rdkit import Chem
+
+        mol, graph = self.ligands[self.substrate].mol, Chem.RWMol()
+        for a in mol.GetAtoms():
+            b = Chem.Atom(a.GetAtomicNum())
+            end = a.GetDegree() == 1 and a.GetSymbol() in "NOS"
+            b.SetIsotope(1 if end else 10 + 5 * a.GetDegree() + a.GetTotalNumHs())
+            b.SetNoImplicit(True)
+            graph.AddAtom(b)
+        for b in mol.GetBonds():
+            graph.AddBond(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), Chem.BondType.SINGLE)
+        g = graph.GetMol()
+        return [list(m) for m in g.GetSubstructMatches(g, uniquify=False, maxMatches=2000)]
+
+    def placement_distances(self, model: dict, others: list[dict]) -> list[float]:
+        """RMSD (A) of the substrate between ``model`` and each of ``others``, after a fit of the CA atoms
+        within 10 A of the substrate, or of the whole protein if there are fewer than 4. Equal atoms and equal
+        chains may change places."""
+        lig, chain = self.ligands[self.substrate], self.ligand_chain[self.substrate]
+        symmetry = self._substrate_symmetry()
+
+        def place(m):
+            return np.array([m[chain][0][1][n] for n in lig.names])
+
+        def alphas(m, c):
+            return np.array([r[1].get("CA", np.full(3, np.nan)) for r in m[c]])
+        x = place(model)
+        near = {k: np.flatnonzero(np.nanmin(np.linalg.norm(alphas(model, c)[:, None] - x[None], axis=2), axis=1) < 10)
+                for k, c in self.protein_chain.items()}
+        if sum(len(v) for v in near.values()) < 4:
+            near = {k: np.arange(len(alphas(model, c))) for k, c in self.protein_chain.items()}
+        goal = np.vstack([alphas(model, c)[near[k]] for k, c in self.protein_chain.items()])
+        out = []
+        for m in others:
+            y, found = place(m), []
+            for chains in self._same_chains():
+                p = np.vstack([alphas(m, chains[k])[near[k]] for k in self.protein_chain])
+                pc, qc = p.mean(0), goal.mean(0)
+                u, _, vt = np.linalg.svd((p - pc).T @ (goal - qc))
+                r = vt.T @ np.diag([1, 1, np.sign(np.linalg.det(vt.T @ u.T))]) @ u.T
+                moved = (y - pc) @ r.T + qc
+                found += [float(np.sqrt(((moved[s] - x) ** 2).sum(1).mean())) for s in symmetry]
+            out.append(min(found))
+        return out
+
     def chain_contacts(self, model: dict) -> int:
         """Pairs of atoms of two protein chains closer than 2 A, without the sulfur pairs of disulfides."""
         from scipy.spatial import cKDTree

@@ -18,7 +18,7 @@ from pairzyme.cli import cli
 from pairzyme.cofold import launch
 from pairzyme.cofold.inputs import boltz_input, restraints
 from pairzyme.cofold.reaction import DefinitionError, Reaction, boltz_atom_names, read_model
-from pairzyme.cofold.run import choose, cofold, predict
+from pairzyme.cofold.run import choose, cofold, predict, summary
 
 SEQUENCE = "GASH"
 ALA, MECL = "[NH3+:1][C@@H:2]([CH3:3])[C:4](=[O:5])[O-:6]", "[CH3:11][Cl:12]"
@@ -80,7 +80,7 @@ def model(rx, path, distance=3.2, bend=180.0, mirror=False, shift=0.0, confidenc
 
     for k, (key, p) in enumerate(rx.proteins.items()):
         for i, one in enumerate(p["sequence"], 1):
-            o = np.array([4.0 * i - 1.0, 12.0 + shift + step * k, 0])
+            o = np.array([4.0 * i - 1.0, 12.0 + shift + step * k, 2.0 * ((i - 1) % 2)])
             add(rx.protein_chain[key], gemmi.expand_one_letter(one, gemmi.ResidueKind.AA), i,
                 [("N", "N", o), ("CA", "C", o + [1.45, 0, 0]), ("C", "C", o + [2.0, 1.4, 0]), ("O", "O", o + [1.3, 2.4, 0])])
     add(rx.ligand_chain["S"], "LIG1", 1,
@@ -377,9 +377,44 @@ def test_a_good_free_model_ends_the_search(cache, tmp_path):
 
 
 def test_restraints_follow_if_no_free_model_fits(cache, tmp_path):
-    r, ran = stages(tmp_path, cache, [{"bend": 100}, {"mirror": True}], [{}])
+    r, ran = stages(tmp_path, cache, [{"bend": 100}, {"bend": 100}, {"mirror": True}], [{}])
     assert ran == ["free", "restrained"] and r["stage"] == "restrained" and r["status"] == "accepted"
-    assert r["stages"]["free"]["accepted"] == 0
+    assert r["stages"]["free"]["fit"] == 0
+
+
+@pytest.mark.parametrize("free, held", [([{"confidence": 0.9}, {"shift": 3.0}, {"shift": 3.0}], []),
+                                        ([{"bend": 100, "shift": 3.0}, {"bend": 100, "shift": 3.0}], [{}])])
+def test_a_place_that_the_free_models_do_not_share_is_not_accepted(cache, tmp_path, free, held):
+    r, _ = stages(tmp_path, cache, free, held)
+    assert r["status"] == "uncertain" and r["chosen"]["spread_A"] == pytest.approx(3.0, abs=0.05)
+    out = tmp_path / "out"
+    assert Path(r["complex"]["pdb"]) == out / "uncertain" / "complex_R.pdb" and (out / "uncertain" / "components.json").exists()
+    assert not (out / "complex_R.pdb").exists() and "NOT accepted" in summary(r)
+
+
+def test_an_accepted_model_leaves_no_uncertain_one(cache, tmp_path):
+    r, _ = stages(tmp_path, cache, [{}, {}], [])
+    out = tmp_path / "out"
+    assert r["status"] == "accepted" and Path(r["complex"]["components_json"]) == out / "components.json"
+    assert (out / "pocket.json").exists() and not (out / "uncertain").exists()
+    assert any("compared in 2 free model(s)" in w for w in r["warnings"])
+
+
+def test_one_free_model_agrees_with_nothing(cache, tmp_path):
+    r, _ = stages(tmp_path, cache, [{}], [])
+    assert r["status"] == "uncertain" and r["chosen"]["spread_A"] is None
+
+
+def test_placement_ignores_equal_atoms_and_the_frame(cache, tmp_path):
+    rx = Reaction(definition(), cache / "mols")
+    assert len(rx._substrate_symmetry()) == 2                 # the oxygens of the carboxylate
+    a = read_model(model(rx, tmp_path / "a_model_0.cif"))
+    turn = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    moved = {c: [(n, {k: x @ turn.T + 7 for k, x in atoms.items()}, *rest) for n, atoms, *rest in rs] for c, rs in a.items()}
+    s, lig = rx.ligand_chain["S"], rx.ligands["S"]
+    atoms, o1, o2 = moved[s][0][1], lig.name("5"), lig.name("6")
+    atoms[o1], atoms[o2] = atoms[o2], atoms[o1]
+    assert rx.placement_distances(a, [moved])[0] == pytest.approx(0, abs=0.01)
 
 
 def test_no_model_is_better_than_a_wrong_one(cache, tmp_path):
@@ -389,7 +424,7 @@ def test_no_model_is_better_than_a_wrong_one(cache, tmp_path):
 
 
 def test_the_accepted_complex_passes_the_handoff(cache, tmp_path):
-    r, _ = stages(tmp_path, cache, [{}], [])
+    r, _ = stages(tmp_path, cache, [{}, {}], [])
     done = CliRunner().invoke(cli, ["handoff", "--complex-pdb", r["complex"]["pdb"], "--components",
                                     r["complex"]["components_json"], "--state", "R", "--source",
                                     str(tmp_path / "out" / "result.json"), "--out", str(tmp_path / "handoff")])

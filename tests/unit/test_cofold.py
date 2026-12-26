@@ -409,6 +409,41 @@ def test_an_accepted_model_leaves_no_uncertain_one(cache, tmp_path):
     assert any("compared in 2 free model(s)" in w for w in r["warnings"])
 
 
+def test_files_of_an_earlier_run_do_not_stay(cache, tmp_path):
+    stages(tmp_path, cache, [{}, {}], [])
+    out = tmp_path / "out"
+    assert (out / "complex_R.pdb").exists()
+    cofold(tmp_path / "reaction.yaml", out, cache=cache, seeds=(0,), prepare_only=True)
+    assert not (out / "complex_R.pdb").exists() and json.loads((out / "result.json").read_text())["status"] == "prepared"
+
+
+def test_phosphates_and_bonded_atoms_in_the_placement(cache, tmp_path):
+    six = Chem.MolFromSmiles("OC1C(O)C(O)C(O)C(O)C1O")
+    six = Chem.ReplaceSubstructs(six, Chem.MolFromSmarts("[OX2H]"), Chem.MolFromSmiles("OP(=O)([O-])[O-]"), replaceAll=True)[0]
+    rx = Reaction(definition(substrate="P", ligands=[{"key": "S", "smiles": ALA}, {"key": "D", "smiles": MECL},
+                                                     {"key": "P", "smiles": Chem.MolToSmiles(six)}]), cache / "mols")
+    exchanges, groups = rx._substrate_symmetry()
+    assert len(exchanges) <= 12 and [len(g) for g in groups] == [3] * 6
+    two = {"key": "S", "smiles": "[SH:1][CH2:2][CH2:3][SH:4]"}
+    free = Reaction(definition(ligands=[two, {"key": "D", "smiles": MECL}], angles=[]), cache / "mols")
+    held = Reaction(definition(ligands=[two, {"key": "D", "smiles": MECL}], angles=[], bonds=[["S@1", "A:S103@OG"]]), cache / "mols")
+    assert len(free._substrate_symmetry()[0]) == 2 and len(held._substrate_symmetry()[0]) == 1
+
+
+def test_chains_with_other_modifications_do_not_change_places(cache):
+    def chains(**more):
+        two = [{"key": "A", "sequence": SEQUENCE, "msa": "empty"}, {"key": "B", "sequence": SEQUENCE, "msa": "empty", **more}]
+        return len(Reaction(definition(proteins=two), cache / "mols")._same_chains())
+    assert chains() == 2 and chains(modifications=[{"index": 3, "ccd": "SEP"}]) == 1
+
+
+def test_a_missing_atom_of_the_protein_does_not_stop_the_comparison(cache, tmp_path):
+    rx = Reaction(definition(), cache / "mols")
+    a, b = (read_model(model(rx, tmp_path / f"{i}_model_0.cif")) for i in "ab")
+    b[rx.protein_chain["A"]][0][1].pop("CA")
+    assert rx.placement_distances(a, [b])[0] == pytest.approx(0, abs=0.01)
+
+
 def test_one_free_model_agrees_with_nothing(cache, tmp_path):
     r, _ = stages(tmp_path, cache, [{}], [])
     assert r["status"] == "uncertain" and r["chosen"]["spread_A"] is None
@@ -416,7 +451,8 @@ def test_one_free_model_agrees_with_nothing(cache, tmp_path):
 
 def test_placement_ignores_equal_atoms_and_the_frame(cache, tmp_path):
     rx = Reaction(definition(), cache / "mols")
-    assert len(rx._substrate_symmetry()) == 2                 # the oxygens of the carboxylate
+    exchanges, groups = rx._substrate_symmetry()
+    assert len(exchanges) == 1 and [len(g) for g in groups] == [2]           # the oxygens of the carboxylate
     a = read_model(model(rx, tmp_path / "a_model_0.cif"))
     turn = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
     moved = {c: [(n, {k: x @ turn.T + 7 for k, x in atoms.items()}, *rest) for n, atoms, *rest in rs] for c, rs in a.items()}

@@ -374,9 +374,11 @@ class Reaction:
         """Chains of one sequence may come out in any order, except those that a ligand is bonded to."""
         keys = list(self.proteins)
         bonded = {b.split(":")[0] for _, b in self.bonds}
+
+        def what(k):
+            return self.proteins[k]["sequence"], self.proteins[k].get("modifications") or []
         return [{a: self.protein_chain[b] for a, b in zip(keys, p)} for p in itertools.permutations(keys)
-                if all(self.proteins[a]["sequence"] == self.proteins[b]["sequence"] and (a == b or a not in bonded)
-                       for a, b in zip(keys, p))]
+                if all(what(a) == what(b) and (a == b or a not in bonded) for a, b in zip(keys, p))]
 
     def wrong_stereo(self, model: dict) -> list[str]:
         """Stereocentres and double bonds, as LIGAND@ATOM, that differ from the SMILES.
@@ -510,29 +512,41 @@ class Reaction:
                 n += int((d < COFOLD_CLASH_A).sum())
         return n, nearest
 
-    def _substrate_symmetry(self) -> list[list[int]]:
-        """Exchanges of equal atoms of the substrate. End atoms N, O and S at one neighbour are equal
-        whatever their charge and bond order."""
+    def _substrate_symmetry(self) -> tuple[list[list[int]], list[list[int]]]:
+        """(exchanges of equal atoms, groups of end atoms that may change places in each of them).
+
+        End atoms N, O and S at one neighbour are equal whatever their charge and bond order. They are kept
+        apart from the exchanges, because a molecule with six phosphates has more than 100,000 of these."""
         from rdkit import Chem
 
-        mol, graph = self.ligands[self.substrate].mol, Chem.RWMol()
+        mol, graph, ends = self.ligands[self.substrate].mol, Chem.RWMol(), {}
+        for a in mol.GetAtoms():
+            if a.GetDegree() == 1 and a.GetSymbol() in "NOS":
+                ends.setdefault((a.GetNeighbors()[0].GetIdx(), a.GetSymbol()), []).append(a.GetIdx())
+        groups = [g for g in ends.values() if len(g) > 1]
+        rank = {i: k for g in groups for k, i in enumerate(g, 1)}
         for a in mol.GetAtoms():
             b = Chem.Atom(a.GetAtomicNum())
             end = a.GetDegree() == 1 and a.GetSymbol() in "NOS"
-            b.SetIsotope(1 if end else 10 + 5 * a.GetDegree() + a.GetTotalNumHs())
+            b.SetIsotope(rank.get(a.GetIdx(), 1) if end else 10 + 5 * a.GetDegree() + a.GetTotalNumHs())
             b.SetNoImplicit(True)
             graph.AddAtom(b)
         for b in mol.GetBonds():
             graph.AddBond(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), Chem.BondType.SINGLE)
         g = graph.GetMol()
-        return [list(m) for m in g.GetSubstructMatches(g, uniquify=False, maxMatches=2000)]
+        lig = self.ligands[self.substrate]
+        fixed = [lig.names.index(lig.name(t.split("@", 1)[1])) for b in self.bonds for t in b
+                 if t.split("@", 1)[0] == self.substrate]
+        exchanges = [list(m) for m in g.GetSubstructMatches(g, uniquify=False, maxMatches=5000)]
+        return [m for m in exchanges if all(m[i] == i for i in fixed)], [x for x in groups if not set(x) & set(fixed)]
 
     def placement_distances(self, model: dict, others: list[dict]) -> list[float]:
         """RMSD (A) of the substrate between ``model`` and each of ``others``, after a fit of the CA atoms
         within 10 A of the substrate, or of the whole protein if there are fewer than 4. Equal atoms and equal
         chains may change places."""
         lig, chain = self.ligands[self.substrate], self.ligand_chain[self.substrate]
-        symmetry = self._substrate_symmetry()
+        exchanges, groups = self._substrate_symmetry()
+        single = [i for i in range(len(lig.names)) if not any(i in g for g in groups)]
 
         def place(m):
             return np.array([m[chain][0][1][n] for n in lig.names])
@@ -540,7 +554,7 @@ class Reaction:
         def alphas(m, c):
             return np.array([r[1].get("CA", np.full(3, np.nan)) for r in m[c]])
         x = place(model)
-        near = {k: np.flatnonzero(np.nanmin(np.linalg.norm(alphas(model, c)[:, None] - x[None], axis=2), axis=1) < 10)
+        near = {k: np.flatnonzero((np.linalg.norm(alphas(model, c)[:, None] - x[None], axis=2) < 10).any(1))
                 for k, c in self.protein_chain.items()}
         if sum(len(v) for v in near.values()) < 4:
             near = {k: np.arange(len(alphas(model, c))) for k, c in self.protein_chain.items()}
@@ -550,11 +564,15 @@ class Reaction:
             y, found = place(m), []
             for chains in self._same_chains():
                 p = np.vstack([alphas(m, chains[k])[near[k]] for k in self.protein_chain])
-                pc, qc = p.mean(0), goal.mean(0)
-                u, _, vt = np.linalg.svd((p - pc).T @ (goal - qc))
+                known = np.isfinite(p).all(1) & np.isfinite(goal).all(1)
+                pc, qc = p[known].mean(0), goal[known].mean(0)
+                u, _, vt = np.linalg.svd((p[known] - pc).T @ (goal[known] - qc))
                 r = vt.T @ np.diag([1, 1, np.sign(np.linalg.det(vt.T @ u.T))]) @ u.T
-                moved = (y - pc) @ r.T + qc
-                found += [float(np.sqrt(((moved[s] - x) ** 2).sum(1).mean())) for s in symmetry]
+                d = ((((y - pc) @ r.T + qc)[:, None] - x[None]) ** 2).sum(2)        # atoms of m, atoms of model
+                for s in exchanges:
+                    total = sum(d[s[i], i] for i in single)
+                    total += sum(min(sum(d[s[a], b] for a, b in zip(g, q)) for q in itertools.permutations(g)) for g in groups)
+                    found.append(float(np.sqrt(total / len(x))))
             out.append(min(found))
         return out
 

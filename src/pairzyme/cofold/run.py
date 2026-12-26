@@ -114,6 +114,9 @@ def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Pa
     result = {"case": rx.case, "status": "prepared", "stage": None, "seeds": list(seeds), "samples": samples,
               "inputs": {k: str(v) for k, v in documents.items()}, "warnings": warnings, "stages": {}, "note": NOTE}
     chosen = None
+    spare = out_dir / "uncertain"
+    for old in [out_dir / "result.json", *(d / name for d in (out_dir, spare) for name in COMPLEX_FILES)]:
+        old.unlink(missing_ok=True)                # of an earlier run
     if not prepare_only:
         python = boltz_python(python)
         extra = (*(("--use_msa_server",) if msa_server else ()), *extra)
@@ -125,7 +128,7 @@ def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Pa
                     atoms = read_model(model)
                     rx.check_names(atoms)
                     rows.append({"model": str(model), "seed": seed, "confidence": _confidence(model), **rx.check(atoms)})
-            found = choose(rows, lambda row: write_complex(rx, row, out_dir / "uncertain"))
+            found = choose(rows, lambda row: write_complex(rx, row, spare))
             result["stages"][stage] = {"models": len(rows), "fit": sum(r["ok"] for r in rows), "rows": rows}
             if found:
                 chosen, result["complex"] = found
@@ -135,23 +138,21 @@ def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Pa
             free = [r["model"] for r in result["stages"]["free"]["rows"] if r["model"] != chosen["model"]]
             spread = rx.placement_distances(read_model(Path(chosen["model"])), [read_model(Path(f)) for f in free])
             chosen["spread_A"] = round(float(np.median(spread)), 2) if spread else None
-            agreed = bool(spread) and float(np.median(spread)) <= COFOLD_SPREAD_A
-            result["status"] = "accepted" if agreed else "uncertain"
+            result["status"] = "accepted" if spread and chosen["spread_A"] <= COFOLD_SPREAD_A else "uncertain"
             n, usual = len(result["stages"]["free"]["rows"]), len(COFOLD_SEEDS) * COFOLD_SAMPLES
             if n < usual:
                 warnings.append(f"the place of the substrate was compared in {n} free model(s); the limit was chosen "
                                 f"with {usual}")
-        for name in COMPLEX_FILES:                 # of an earlier run, or of a model that did not pass
-            (out_dir / name).unlink(missing_ok=True)
-            if not chosen:
-                (out_dir / "uncertain" / name).unlink(missing_ok=True)
+        for name in COMPLEX_FILES:
+            if result["status"] == "accepted":
+                (spare / name).replace(out_dir / name)
+            elif not chosen:                       # of a model that did not pass
+                (spare / name).unlink(missing_ok=True)
         if result["status"] == "accepted":
-            for name in COMPLEX_FILES:
-                (out_dir / "uncertain" / name).replace(out_dir / name)
-            result["complex"] = {k: v.replace(str(out_dir / "uncertain"), str(out_dir)) if isinstance(v, str) else v
+            result["complex"] = {k: v.replace(str(spare), str(out_dir)) if isinstance(v, str) else v
                                  for k, v in result["complex"].items()}
-        if (out_dir / "uncertain").is_dir() and not any((out_dir / "uncertain").iterdir()):
-            (out_dir / "uncertain").rmdir()
+        if spare.is_dir() and not any(spare.iterdir()):
+            spare.rmdir()
     if chosen:
         if rx.bonds:
             warnings.append("complex_R.pdb does not record the bond(s) to the protein: "

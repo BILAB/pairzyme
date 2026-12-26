@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `cofold` predicts the reactant complex from the sequence and the reacting atoms with Boltz-2. It accepts a model only with
+  the reactive geometry, the stereochemistry of the SMILES and no clash. If no free model is accepted, it runs again with
+  restraints from RGI-toolkit, and stops if none of those models is accepted.
+
 ### Changed
 
 - `mdflow-input` keeps mdflow's restrained NPT (`rest_pr`) and stepwise release (`pre_pr`) when restraints are given.
@@ -32,6 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   and Glu ionised, Lys and Arg protonated) or the hydrogens in the file. The acids of other molecules are ionised unless the
   file has their protons. The scores of 36 poses in nine test enzymes changed by up to 4.0 kcal/mol, and the ranking can
   change with them.
+- Docking accepts ligands with a ring of seven or more atoms. Meeko opened the ring with an atom type that gnina cannot
+  read, and gnina stopped. The ring now keeps its input conformation.
 - `mdflow-input` keeps the hydrogens of a component on their atoms. They could move to an equivalent atom, such as the other
   oxygen of an acid. If the structure does not show where a proton is, the command stops.
 - `mdflow-input` accepts diphosphates in dictionary geometry and SMILES with a written hydrogen (`[H]/N=C`), and no longer

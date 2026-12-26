@@ -22,6 +22,7 @@ pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 
 - RXNMapper（既定）、SLAP、共通部分構造の探索、またはこれらの投票で反応の原子を対応付け、切れる結合とできる結合を列挙する（[Atom mapping](docs/atom_mapping.md)）。
 - 受容体とポケットを、AF3 または Boltz の予測（[Structure prediction](docs/structure_prediction.md)）か、既存の構造から 5 つの入力モードで用意する（[Receptor source modes](docs/receptor_modes.md)）。
+- Boltz-2 で配列から R を予測し、反応する原子が正しい配置にある場合だけ採用する（[Co-folding](docs/cofold.md)）。
 - gnina で R をドッキングし、P は再びドッキングせず、R での同じ原子の位置から配置する（[Docking](docs/docking.md)）。
 - 複数の分子が関わる反応を扱う。基質が 2 つ以上の反応、補因子、水、脱離基、反応するタンパク質の残基に対応する（[States with several molecules](docs/docking.md#states-with-several-molecules)）。
 - 各複合体を SMILES と照合し、原子の対応表と入力ファイルとともに確認用にまとめる（[Validation and handoff](docs/validation_and_handoff.md)）。
@@ -49,6 +50,7 @@ extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/in
 | `run` | map → build → validate を 1 つのコマンドで実行 | [workflow](docs/workflow.md) |
 | `map` | 反応 SMILES からの原子の対応付けと結合の変化 | [atom mapping](docs/atom_mapping.md) |
 | `predict` | AF3 / Boltz による構造予測：prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
+| `cofold` | 配列と反応する原子からの、Boltz-2 による反応物の複合体の予測。条件に合う構造が無いときだけ拘束をかける | [co-folding](docs/cofold.md) |
 | `curate` | 既存の構造からの受容体とポケット（`af3 / apo / analogue / homologue / product`） | [receptor modes](docs/receptor_modes.md) |
 | `build` | build YAML からの R のドッキングと P の配置 | [docking](docs/docking.md) |
 | `validate` | 複合体 1 つの化学構造と配置の検査。残基は `CHAIN:RESSEQ` で指定 | [validation and handoff](docs/validation_and_handoff.md) |

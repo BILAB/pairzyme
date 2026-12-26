@@ -1,0 +1,82 @@
+# Co-folding the Reactant Complex
+
+`pairzyme cofold` predicts the protein with its substrate, cofactors and metals by Boltz-2, and accepts a model only if the reacting atoms are in place. Use it if you have the sequence and know which atoms react.
+
+```bash
+pairzyme cofold --config reaction.yaml --out cofold/ --boltz-python /<path>/envs/<boltz_env>/bin/python
+```
+
+1. **Free prediction.** Boltz-2 runs without restraints: 5 seeds with 5 models each.
+2. **Check.** A model is accepted if every contact and angle of the definition is within its [limit](#limits), the molecules have the stereochemistry of their SMILES, and no heavy atom of a ligand is closer than 2.3 Å to another molecule (metal ions excepted).
+3. **Restrained prediction, only if no free model is accepted.** Boltz-2 runs again with restraints on the reacting atoms, on the shape of the ligands and against overlaps. The models are checked in the same way.
+4. **Choice.** The accepted model with the highest Boltz-2 confidence is written. If there is none, the command stops with exit code 1 and reports the closest model.
+
+A wrong reaction can also meet the restraints, so an accepted model is no evidence for the mechanism. The substrate can still be in the wrong place: compare the model with known structures and mutants. The success rate on new reactions has not been measured.
+
+## Definition of the reaction
+
+```yaml
+case: methyl_transfer
+substrate: S                          # given to Boltz-2 as SMILES
+proteins:
+  - {key: A, sequence: MSKLVAGH..., first_residue: 1, msa: enzyme.a3m}
+ligands:
+  - {key: S, smiles: "[CH3:8][S:7][CH2:6][CH2:5][C@H:2]([NH3+:1])[C:3](=[O:4])[O-:9]"}
+  - {key: D, ccd: SAM}
+contacts:
+  - {type: form, a: S@7, b: D@CE}
+angles:
+  - {type: inline, a: S@7, b: D@CE, c: D@SD}
+```
+
+An atom is written as `S@7` (map number 7 in the SMILES of ligand `S`), `D@CE` (atom name in the chemical component dictionary, CCD) or `A:H319@NE2` (NE2 of His319 in protein `A`).
+
+| Key | Meaning |
+|---|---|
+| `proteins` | One entry per chain. `first_residue` is the author's number of the first residue. For a numbering with gaps, `numbering_offsets: [[1, 10], [35, 60]]` lists positions in the sequence with their author's number. `msa` is an a3m file, or `empty` for a less accurate prediction without an alignment |
+| `ligands` | `smiles`, `ccd` or both. List each metal ion as a ligand. With both keys, Boltz-2 gets the CCD component (for the substrate, the SMILES), and the SMILES sets the charges and hydrogens in the output |
+| `contacts` | Pairs of atoms that must be close, by type (see [Limits](#limits)). `a_any_of: [S@4, S@9]` asks for the closest of several atoms. In a `hydride` contact, `a` is the donor |
+| `angles` | `inline`: attacking atom, centre, leaving atom. `carbonyl`: attacking atom, carbon, oxygen |
+| `stereo` | `product_smiles`, the product with the map numbers of the reactant. The new bond must come to the face that gives this product. For a hydride transfer, write the moved hydrogen as `[2H]` |
+| `equivalent_atoms` | Atoms that may take each other's place, e.g. `[[S@4, S@9]]` for a carboxylate |
+| `equivalent_together` | Groups of pairs that change places together, e.g. `[[[S@1, S@2], [S@3, S@4]]]` |
+| `bonds` | Bonds between a ligand and the protein, `[["P@3", "B:T502@N"]]`. They are predicted but not recorded in `complex_R.pdb` |
+
+Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mapping.md)). If two ligands share a number, all atoms get new numbers in `components.json`.
+
+## Limits
+
+| Type | Accepted | Restraint |
+|---|---|---|
+| `form`: atoms that will be bonded | ≤ 4.0 Å | 2.8–3.6 Å |
+| `hydride`: donor carbon to acceptor carbon | ≤ 4.0 Å and C–H···C ≥ 120° | 3.0–3.8 Å |
+| `proton`: donor to acceptor | ≤ 3.5 Å | 2.6–3.4 Å |
+| `metal`: ligand atom to metal | ≤ 2.6 Å | 1.9–2.4 Å |
+| `hat`: carbon that loses a hydrogen, to a metal centre | ≤ 5.0 Å | 3.6–4.8 Å |
+| `hat`: carbon that loses a hydrogen, to a carbon radical | ≤ 4.0 Å | 3.2–3.8 Å |
+| `inline` | ≥ 150° | ≥ 160° |
+| `carbonyl` | 75–120° | 85–115° |
+
+## Output
+
+| File | Content |
+|---|---|
+| `complex_R.pdb` | The accepted model with the author's residue numbers and the hydrogens of the ligands. Keys of one letter become the chain names |
+| `components.json` | Residue, SMILES and atom names of every ligand, for `handoff --components` |
+| `pocket.json` | Box around the substrate |
+| `result.json` | Stage that gave the model, and the geometry, confidence and checks of every model |
+| `free/`, `restrained/` | Boltz-2 inputs, models and logs |
+
+The bonds of a molecule that contains a metal, such as haem, are not checked. `result.json` lists warnings for a ligand atom closer than 2.0 Å to a metal ion, which needs relaxation before MD, and for protein chains that overlap.
+
+To build the product, name `complex_R.pdb` as the receptor of the build YAML and list its molecules as `receptor:S:1` ([States with several molecules](docking.md#states-with-several-molecules)). R stays as predicted, and P is placed from it.
+
+## Installation
+
+The restrained prediction needs [boltz_restr](https://github.com/cddlab/boltz_restr), a version of Boltz-2 that reads the restraints of [RGI-toolkit](https://github.com/cddlab/rgi_toolkit). Both stages are tested with its commit 93b07e7 and RGI-toolkit v1.0.0. The environment of Boltz-2 can be separate from that of PairZyme.
+
+- RGI-toolkit gives metal ions their van der Waals radii, which pushes ligands off a metal. PairZyme sets ionic radii when it starts Boltz-2 and leaves the installed files unchanged.
+- The atom names of a SMILES depend on the RDKit version. If the names in a model do not fit the molecule, the command stops.
+- `--prepare-only` checks the definition and writes the inputs without a GPU.
+- Finished seeds are kept, so the same command continues a run that was stopped.
+- If a protein has no `msa`, the command stops. `--use-msa-server` sends such sequences to the ColabFold server.

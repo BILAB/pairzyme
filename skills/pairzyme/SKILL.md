@@ -27,6 +27,11 @@ Before choosing settings or interpreting scores, read
    expensive execution. Collect only successful prediction outputs. AF3
    prediction, docking, and reaction calculations require their own resources
    and authorization; preparing files does not authorize execution.
+   If the reacting atoms are known, `pairzyme cofold` predicts the reactant
+   complex with its cofactors and checks the reactive geometry (`docs/cofold.md`
+   in the repository). Take the reacting atoms from cited mechanism evidence and
+   report whether the restrained stage was used. An accepted model is no
+   evidence for the mechanism.
 4. Map the reaction with `pairzyme map`. Prefer a supplied curated
    mapping when supported by the mechanism; inspect forming/breaking bonds
    and symmetric atom identities. Existing specialist skills provide CLI,

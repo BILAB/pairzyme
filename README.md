@@ -22,6 +22,7 @@ Results go to `out_dir/` (`map/mapping.json`, `build/`, `validate/`, `REPORT.md`
 
 - Map the atoms of the reaction with RXNMapper (default), SLAP or a common-substructure search, or a vote across them, and list the bonds that break and form ([Atom mapping](docs/atom_mapping.md)).
 - Get the receptor and pocket from an AF3 or Boltz prediction ([Structure prediction](docs/structure_prediction.md)) or from an existing structure in five source modes ([Receptor source modes](docs/receptor_modes.md)).
+- Predict R from the sequence with Boltz-2 and accept it only if the reacting atoms are in place ([Co-folding](docs/cofold.md)).
 - Dock R with gnina, then place P from the R positions of the same atoms instead of docking it again ([Docking](docs/docking.md)).
 - Build reactions of several molecules: co-substrates, cofactors, waters, leaving groups and reacting protein residues ([States with several molecules](docs/docking.md#states-with-several-molecules)).
 - Check each complex against its SMILES and package it with its atom mapping and sources for review ([Validation and handoff](docs/validation_and_handoff.md)).
@@ -49,6 +50,7 @@ Extras, preflight modes and the AF3 configuration: [docs/installation.md](docs/i
 | `run` | map → build → validate in one command | [workflow](docs/workflow.md) |
 | `map` | Atom mapping and bond changes from a reaction SMILES | [atom mapping](docs/atom_mapping.md) |
 | `predict` | AF3 / Boltz structure prediction: prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
+| `cofold` | Reactant complex from the sequence and the reacting atoms with Boltz-2, restrained only if no free model fits | [co-folding](docs/cofold.md) |
 | `curate` | Receptor and pocket from an existing structure (`af3 / apo / analogue / homologue / product`) | [receptor modes](docs/receptor_modes.md) |
 | `build` | R docking and P placement from a build YAML | [docking](docs/docking.md) |
 | `validate` | Chemical and structural checks of one complex, with residue selection by `CHAIN:RESSEQ` | [validation and handoff](docs/validation_and_handoff.md) |

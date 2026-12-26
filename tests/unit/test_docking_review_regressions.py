@@ -258,12 +258,17 @@ def test_verified_pose_rejects_coordinates_with_inverted_defined_stereo():
 
 @pytest.mark.usefixtures("meeko_available")
 def test_verified_pose_keeps_macrocycle_atoms_separate_from_meeko_glue():
+    from meeko import MoleculePreparation, PDBQTWriterLegacy
+
     native = molecule("C1CCCCCCCCCCC1")
-    block = meeko_prep.mol_to_pdbqt_string(native)
-    assert any(ln.startswith(("ATOM", "HETATM")) and ln[77:].strip().startswith("G")
-               for ln in block.splitlines())
-    xyz = coupled._pdbqt_coordinates_by_source(native, block, pose(block, reverse=True))
-    assert set(xyz) == {a.GetIdx() for a in native.GetAtoms() if a.GetAtomicNum() != 1}
+    opened = PDBQTWriterLegacy.write_string(MoleculePreparation().prepare(native)[0])[0]
+    ours = meeko_prep.mol_to_pdbqt_string(native)
+    glue = [any(ln.startswith(("ATOM", "HETATM")) and ln[77:].strip().startswith("G") for ln in block.splitlines())
+            for block in (opened, ours)]
+    assert glue == [True, False]
+    for block in (opened, ours):
+        xyz = coupled._pdbqt_coordinates_by_source(native, block, pose(block, reverse=True))
+        assert set(xyz) == {a.GetIdx() for a in native.GetAtoms() if a.GetAtomicNum() != 1}
 
 
 def test_sdf_row_coordinates_accept_standard_pdb_halogen_capitalization(tmp_path):

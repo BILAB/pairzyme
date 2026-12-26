@@ -4,12 +4,14 @@ Each sub-command is intentionally thin — argument plumbing only — and
 delegates the actual chemistry to module-level functions in `aam/`,
 `docking/`, `scoring/`, `validation/`, `receptor/`, `af3/`.
 
-Current surface (6 verbs, fully flat — no sub-sub-cmds):
+Main commands (flat, no sub-commands):
     map        — AAM mapping (RXNMapper / SLAPMapper / MCS / auto)
     predict    — single cmd with `--steps prepare,run,collect`
                  (AF3 / Boltz backend; backend-agnostic collect)
     build      — end-to-end coupled-multistate dock (yaml `backend:` field
                  dispatches to AF3 / Boltz)
+    cofold     — reactant complex from Boltz-2, with reaction restraints only
+                 if no free model has the reactive geometry
     curate     — receptor curation (AF3-skip mode for apo / analogue /
                  homologue / product PDBs) + optional `--verify-smiles`
                  for atom-order substruct check
@@ -28,6 +30,8 @@ import click
 
 from . import __version__
 from .defaults import (
+    COFOLD_SAMPLES,
+    COFOLD_SEEDS,
     DEFAULT_HEAVY_ATOM_RMSD_THRESH_A,
     DEFAULT_IN_LINE_ANGLE_MIN_DEG,
     DEFAULT_RXN_CENTER_RMSD_THRESH_A,
@@ -522,6 +526,50 @@ def predict(
 
     click.echo(json.dumps(summary, indent=2))
     if "collect" in requested and collection["n_collected"] == 0:
+        raise SystemExit(1)
+
+
+@cli.command("cofold")
+@click.option("--config", "config_path", required=True, type=click.Path(path_type=Path, exists=True),
+              help="definition of the reaction: proteins, ligands, and the contacts and angles of the reacting atoms")
+@click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path), help="output directory")
+@click.option("--seeds", default=",".join(str(s) for s in COFOLD_SEEDS), show_default=True,
+              help="random seeds, separated by commas")
+@click.option("--samples", type=click.IntRange(min=1), default=COFOLD_SAMPLES, show_default=True,
+              help="models per seed")
+@click.option("--boltz-python", type=click.Path(path_type=Path, exists=True), default=None,
+              help="Python of the environment that has Boltz-2 (default: the one next to `boltz` on PATH)")
+@click.option("--cache", type=click.Path(path_type=Path), default=Path("~/.boltz"), show_default=True,
+              help="weights and molecule dictionary of Boltz-2")
+@click.option("--use-msa-server", is_flag=True,
+              help="make missing alignments on the ColabFold server; the sequences are sent there")
+@click.option("--boltz-arg", "extra", multiple=True, help="one more argument for `boltz predict`; repeatable")
+@click.option("--prepare-only", is_flag=True, help="check the definition and write the Boltz-2 inputs")
+def cofold_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz_python: Path | None, cache: Path,
+               use_msa_server: bool, extra: tuple[str, ...], prepare_only: bool) -> None:
+    """Predict the reactant complex with Boltz-2 and keep it only if it can react.
+
+    The complex is first predicted without restraints. If no model has the
+    reactive geometry, the right stereochemistry and no clash, it is predicted
+    again with restraints on the reacting atoms (needs RGI-toolkit). If none of
+    those fits either, the command stops with exit code 1.
+
+    Writes <out>/result.json, and for an accepted model <out>/complex_R.pdb,
+    components.json and pocket.json. Finished seeds are kept on a second run.
+    """
+    from .cofold.run import cofold, summary
+
+    try:
+        numbers = tuple(int(s) for s in seeds.split(","))
+    except ValueError:
+        raise click.BadParameter("whole numbers separated by commas, e.g. 0,1,2", param_hint="--seeds") from None
+    try:
+        result = cofold(config_path, out_dir, python=boltz_python, cache=cache, seeds=numbers, samples=samples,
+                        msa_server=use_msa_server, prepare_only=prepare_only, extra=extra)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(summary(result))
+    if result["status"] not in ("accepted", "prepared"):
         raise SystemExit(1)
 
 

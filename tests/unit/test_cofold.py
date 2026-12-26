@@ -110,6 +110,8 @@ def test_names_follow_the_rank_until_they_are_too_long():
     ({"contacts": [{"type": "form", "a": "S@99", "b": "D@11"}]}, "no atom 99"),
     ({"contacts": [{"type": "form", "a": "A:H101@N", "b": "D@11"}]}, "the sequence has G there"),
     ({"contacts": [{"type": "near", "a": "S@1", "b": "D@11"}]}, "one of the types"),
+    ({"contacts": [{"type": "form", "a": "S@1", "b": "D@11", "any_of": ["S@1"]}]}, "unknown key.*any_of"),
+    ({"angles": [{"type": "inline", "a": "S@1", "b": "D@11", "c": "D@12", "min": 150}]}, "unknown key.*min"),
     ({"contacts": []}, "needs contacts"),
     ({"substrate": "Q"}, "not one of the ligands"),
     ({"contact": []}, "unknown key"),
@@ -118,6 +120,13 @@ def test_names_follow_the_rank_until_they_are_too_long():
 def test_a_wrong_definition_is_refused(cache, changes, text):
     with pytest.raises(DefinitionError, match=text):
         Reaction(definition(**changes), cache / "mols")
+
+
+def test_what_takes_the_hydrogen_sets_the_limit(cache):
+    rx = Reaction(definition(proteins=[{"key": "A", "sequence": "CYKG", "first_residue": 1, "msa": "empty"}]), cache / "mols")
+    kinds = {b: rx.contact_kind({"type": "hat", "a": "S@2", "b": b}) for b in ("A:C1@SG", "A:Y2@OH", "A:K3@NZ", "A:G4@CA", "D@11")}
+    assert kinds == {"A:C1@SG": "hat_radical", "A:Y2@OH": "hat_radical", "A:K3@NZ": "hat_metal", "A:G4@CA": "hat_radical",
+                     "D@11": "hat_radical"}
 
 
 def test_residues_use_the_numbers_of_the_author(cache):

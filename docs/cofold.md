@@ -55,8 +55,8 @@ Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mappin
 | `hydride`: donor carbon to acceptor carbon | ≤ 4.0 Å and C–H···C ≥ 120° | 3.0–3.8 Å |
 | `proton`: donor to acceptor | ≤ 3.5 Å | 2.6–3.4 Å |
 | `metal`: ligand atom to metal | ≤ 2.6 Å | 1.9–2.4 Å |
-| `hat`: carbon that loses a hydrogen, to a metal centre | ≤ 5.0 Å | 3.6–4.8 Å |
-| `hat`: carbon that loses a hydrogen, to a carbon radical | ≤ 4.0 Å | 3.2–3.8 Å |
+| `hat`: atom that loses a hydrogen, to a metal centre, or to the lysine N that passes on HOCl or HOBr | ≤ 5.0 Å | 3.6–4.8 Å |
+| `hat`: atom that loses a hydrogen, to a radical (C of a ligand; C, O or S of a residue) | ≤ 4.0 Å | 3.2–3.8 Å |
 | `inline` | ≥ 150° | ≥ 160° |
 | `carbonyl` | 75–120° | 85–115° |
 

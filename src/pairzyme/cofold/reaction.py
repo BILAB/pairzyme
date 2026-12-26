@@ -26,6 +26,7 @@ CONTACT_TYPES = ("form", "hydride", "proton", "metal", "hat")
 ANGLE_TYPES = ("inline", "carbonyl")
 _KEYS = {"case", "proteins", "ligands", "substrate", "contacts", "angles", "stereo", "equivalent_atoms",
          "equivalent_together", "bonds"}
+_CONTACT_KEYS = {"type", "a", "b", "a_any_of", "a_alternatives", "b_alternatives", "note"}
 _NO_CLASH = {"MG", "ZN", "MN", "FE", "CA", "NA", "K", "CO", "NI", "CU", "H", "D"}
 _CCD_ALIAS = {"COB": "B12"}     # not in the dictionary of Boltz-2 under its own name
 
@@ -194,9 +195,14 @@ class Reaction:
         for c in self.contacts:
             if c.get("type") not in CONTACT_TYPES or "a" not in c or "b" not in c:
                 raise DefinitionError(f"a contact needs a, b and one of the types {CONTACT_TYPES}: {c}")
+            if set(c) - _CONTACT_KEYS:
+                raise DefinitionError(f"unknown key(s) {sorted(set(c) - _CONTACT_KEYS)} in contact {c}; "
+                                      f"known: {sorted(_CONTACT_KEYS)}")
         for a in self.angles:
             if a.get("type") not in ANGLE_TYPES or not {"a", "b", "c"} <= set(a):
                 raise DefinitionError(f"an angle needs a, b, c and one of the types {ANGLE_TYPES}: {a}")
+            if set(a) - {"type", "a", "b", "c", "note"}:
+                raise DefinitionError(f"unknown key(s) {sorted(set(a) - {'type', 'a', 'b', 'c', 'note'})} in angle {a}")
         for g in data.get("equivalent_together") or []:
             if not all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in g):
                 raise DefinitionError("equivalent_together is a list of groups, each a list of pairs: "
@@ -256,8 +262,8 @@ class Reaction:
         if c["type"] != "hat":
             return c["type"]
         where, name = c["b"].split("@", 1)
-        if ":" in where:
-            return "hat_metal"
+        if ":" in where:       # a Cys, Tyr or Gly radical; the lysine of a halogenase passes on HOCl or HOBr, which needs room
+            return "hat_metal" if name.startswith("N") else "hat_radical"
         lig = self.ligands[where]
         element = lig.mol.GetAtomWithIdx(lig.names.index(lig.name(name))).GetSymbol()
         return "hat_radical" if element == "C" else "hat_metal"

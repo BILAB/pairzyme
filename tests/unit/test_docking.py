@@ -287,3 +287,12 @@ def test_empty_gnina_output_reports_the_message_of_gnina(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
     with pytest.raises(RuntimeError, match="Unable to find OpenBabel plugins"):
         gnina.run_gnina("r.pdbqt", "l.pdbqt", tmp_path / "out.pdbqt", center=(0, 0, 0), size=(10, 10, 10))
+
+
+def test_macrocycles_keep_atom_types_that_gnina_reads():
+    pytest.importorskip("meeko")
+    from pairzyme.docking.meeko_prep import mol_to_pdbqt_string, smiles_to_3d_mol
+
+    text = mol_to_pdbqt_string(smiles_to_3d_mol("O=C1CCCCCCCCCCCCCCO1"))
+    types = {ln.split()[-1] for ln in text.splitlines() if ln.startswith(("ATOM", "HETATM"))}
+    assert types <= {"C", "OA", "O", "HD", "H"}, types

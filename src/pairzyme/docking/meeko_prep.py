@@ -55,7 +55,8 @@ def mol_to_pdbqt_string(mol) -> str:
 
     from meeko import MoleculePreparation, PDBQTWriterLegacy
 
-    prep = MoleculePreparation()
+    # an opened macrocycle gets the atom type CG0 at the cut bond, which gnina cannot read: its ring stays rigid
+    prep = MoleculePreparation(rigid_macrocycles=True)
     setups = prep.prepare(mol)
     if not setups:
         raise RuntimeError("meeko returned no setups")

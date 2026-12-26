@@ -139,3 +139,32 @@ DEFAULT_WEIGHTS = {
     },
 }
 
+
+# --- co-folding of the reactant complex (cofold/) ---
+COFOLD_LIMIT_A = {"form": 4.0, "hydride": 4.0, "proton": 3.5, "metal": 2.6, "hat_metal": 5.0, "hat_radical": 4.0}
+"""Largest distance (Å) of a contact in an accepted model, by type. ``hat`` is a hydrogen abstraction, by a metal
+centre (distance to the metal) or by a carbon radical."""
+
+COFOLD_WINDOW_A = {"form": (2.8, 3.6), "hydride": (3.0, 3.8), "proton": (2.6, 3.4), "metal": (1.9, 2.4),
+                   "hat_metal": (3.6, 4.8), "hat_radical": (3.2, 3.8)}
+"""Flat bottom (Å) of the restraint, inside the limit above. The same for every reaction."""
+
+COFOLD_CARBONYL_DEG = (75.0, 120.0)
+"""Accepted angle attacking atom - C=O carbon - oxygen. The restraint is flat from 85 to 115 degrees."""
+
+COFOLD_HYDRIDE_MIN_DEG = 120.0
+"""Smallest C-H...C angle of a hydride transfer."""
+
+COFOLD_IN_LINE_TARGET_DEG = 160.0
+"""The in-line restraint pushes angles below this up; `DEFAULT_IN_LINE_ANGLE_MIN_DEG` decides on acceptance."""
+
+COFOLD_CLASH_A = 2.3
+"""Heavy atoms of two molecules closer than this clash. Metal ions are not counted."""
+
+COFOLD_SEEDS = (0, 1, 2, 3, 4)
+COFOLD_SAMPLES = 5
+
+IONIC_RADII_A = {11: 1.02, 12: 0.72, 19: 1.38, 20: 1.00, 25: 0.83, 26: 0.78, 27: 0.745, 28: 0.69, 29: 0.73, 30: 0.74,
+                 48: 0.95}
+"""Effective ionic radii of six-coordinate metal ions by atomic number (Shannon 1976, doi:10.1107/S0567739476001551).
+They replace the van der Waals radii in the overlap term, which would push ligands off a metal."""

@@ -1,0 +1,513 @@
+"""Definition of a reacting complex, and the check of a predicted model against it.
+
+Atoms are written as ``S@7`` (ligand S, map number 7 of its SMILES), ``D@CE`` (ligand D, atom name of the chemical
+component dictionary) or ``A:H319@NE2`` (protein chain A, residue in the author's numbering).
+"""
+from __future__ import annotations
+
+import itertools
+import json
+import math
+import pickle
+from pathlib import Path
+
+import numpy as np
+
+from ..defaults import (
+    COFOLD_CARBONYL_DEG,
+    COFOLD_CLASH_A,
+    COFOLD_HYDRIDE_MIN_DEG,
+    COFOLD_LIMIT_A,
+    DEFAULT_IN_LINE_ANGLE_MIN_DEG,
+    IONIC_RADII_A,
+)
+
+CONTACT_TYPES = ("form", "hydride", "proton", "metal", "hat")
+ANGLE_TYPES = ("inline", "carbonyl")
+_KEYS = {"case", "proteins", "ligands", "substrate", "contacts", "angles", "stereo", "equivalent_atoms",
+         "equivalent_together", "bonds"}
+_NO_CLASH = {"MG", "ZN", "MN", "FE", "CA", "NA", "K", "CO", "NI", "CU", "H", "D"}
+_CCD_ALIAS = {"COB": "B12"}     # not in the dictionary of Boltz-2 under its own name
+
+
+class DefinitionError(ValueError):
+    """The definition of the reaction is incomplete or contradicts itself."""
+
+
+def boltz_atom_names(symbols: list[str], ranks: list[int]) -> list[str]:
+    """Atom names that Boltz-2 gives to a ligand written as SMILES (its ``schema.py``, MIT licence)."""
+    symbols = [s.upper() for s in symbols]
+    names = [f"{s}{int(r) + 1}" for s, r in zip(symbols, ranks, strict=True)]
+    if all(len(n) <= 4 for n in names):
+        return names
+    count: dict[str, int] = {}
+    for i in sorted(range(len(symbols)), key=ranks.__getitem__):
+        count[symbols[i]] = count.get(symbols[i], 0) + 1
+        names[i] = f"{symbols[i]}{count[symbols[i]]}"
+        if len(names[i]) > 4:
+            raise DefinitionError(f"more atoms of {symbols[i]} than a PDB atom name can count")
+    return names
+
+
+def dihedral(p0, p1, p2, p3) -> float:
+    b0, b1, b2 = p0 - p1, p2 - p1, p3 - p2
+    b1 = b1 / np.linalg.norm(b1)
+    v, w = b0 - b0 @ b1 * b1, b2 - b2 @ b1 * b1
+    return math.atan2(np.cross(b1, v) @ w, v @ w)
+
+
+def angle(a, b, c) -> float:
+    u, v = a - b, c - b
+    return math.degrees(math.acos(np.clip(u @ v / np.linalg.norm(u) / np.linalg.norm(v), -1, 1)))
+
+
+def _side_sign() -> int:
+    """Sign of dihedral(S, C, x, y) for an atom S on the side of x cross y."""
+    c, x, y = np.zeros(3), np.array([1.0, 0, 0]), np.array([-0.5, 0.866, 0])
+    return int(np.sign(dihedral(np.cross(x, y) * 3.4, c, x, y)))
+
+
+_SIDE = _side_sign()
+
+
+class Ligand:
+    """One molecule besides the protein, with the atom names it has in the output of Boltz-2."""
+
+    def __init__(self, d: dict, substrate: str, dictionary: Path):
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+
+        self.key = d["key"]
+        ccd = _CCD_ALIAS.get(d.get("ccd"), d.get("ccd"))
+        entry = dictionary / f"{ccd}.pkl" if ccd else None
+        smiles = d.get("smiles")
+        self.numbers: dict[str, str] = {}      # map number -> atom name
+        self.state = None                      # the molecule as given: charges and hydrogens
+        self.state_names: list[str | None] = []
+        if smiles:
+            state = Chem.MolFromSmiles(smiles)
+            if state is None:
+                raise DefinitionError(f"ligand {self.key}: cannot read the SMILES {smiles}")
+            numbers = [a.GetAtomMapNum() for a in state.GetAtoms()]
+            used = [n for n in numbers if n]
+            if len(set(used)) != len(used):
+                raise DefinitionError(f"ligand {self.key}: a map number occurs twice")
+            for a in state.GetAtoms():
+                a.SetAtomMapNum(0)
+            self.state = state
+        if entry is not None and entry.exists() and (self.key != substrate or not smiles):
+            self.kind, self.value = "ccd", ccd
+            with entry.open("rb") as handle:
+                mol = Chem.RemoveHs(pickle.load(handle), sanitize=False)
+            Chem.SanitizeMol(mol)
+            self.mol, self.names = mol, [a.GetProp("name") for a in mol.GetAtoms()]
+            if smiles:
+                given = {str(k): v for k, v in (d.get("ccd_atom_map") or {}).items()}
+                self.state_names = self._match(state, numbers, given)
+                self.numbers = {str(n): x for n, x in zip(numbers, self.state_names) if n and x} | given
+        elif smiles:
+            self.kind, self.value = "smiles", Chem.MolToSmiles(state)
+            order = list(state.GetPropsAsDict(True, True)["_smilesAtomOutputOrder"])
+            full = AllChem.AddHs(AllChem.MolFromSmiles(self.value))      # as Boltz-2 does
+            for a, n in zip(full.GetAtoms(), boltz_atom_names([a.GetSymbol() for a in full.GetAtoms()],
+                                                              list(AllChem.CanonicalRankAtoms(full)))):
+                a.SetProp("name", n)
+            mol = Chem.RemoveHs(full)
+            self.mol, self.names = mol, [a.GetProp("name") for a in mol.GetAtoms()]
+            if mol.GetNumAtoms() != len(order):
+                raise DefinitionError(f"ligand {self.key}: write the SMILES without separate hydrogen atoms")
+            self.state_names = [None] * len(order)
+            for i, o in enumerate(order):
+                self.state_names[o] = self.names[i]
+            self.numbers = {str(n): x for n, x in zip(numbers, self.state_names) if n}
+        else:
+            raise DefinitionError(f"ligand {self.key}: {ccd or 'no component'} is not in {dictionary}; give its SMILES")
+        self.ion = self.mol.GetNumAtoms() == 1
+
+    def _match(self, state, numbers: list[int], given: dict[str, str]) -> list[str | None]:
+        """Name of the dictionary per atom of the state; bond orders and charges may differ."""
+        from rdkit import Chem
+        from rdkit.Chem import rdFMCS
+
+        if given and all(str(n) in given for n in numbers):
+            return [given[str(n)] for n in numbers]
+        found = rdFMCS.FindMCS([state, self.mol], bondCompare=rdFMCS.BondCompare.CompareAny, ringMatchesRingOnly=True,
+                               timeout=30)
+        if found.numAtoms < state.GetNumAtoms() - 1:
+            raise DefinitionError(f"ligand {self.key}: the SMILES and the component {self.value} are different molecules")
+        pattern = Chem.MolFromSmarts(found.smartsString)
+        out: list[str | None] = [None] * state.GetNumAtoms()
+        for i, j in zip(state.GetSubstructMatch(pattern), self.mol.GetSubstructMatch(pattern)):
+            out[i] = self.names[j]
+        return out
+
+    def name(self, atom: str) -> str:
+        if atom in self.numbers:
+            return self.numbers[atom]
+        if atom in self.names:
+            return atom
+        if self.ion:
+            return self.names[0]
+        raise DefinitionError(f"ligand {self.key} has no atom {atom}; names: {', '.join(self.names)}")
+
+
+class Reaction:
+    """The proteins, the ligands and the geometry that a reactive complex must have."""
+
+    def __init__(self, data: dict, dictionary: Path):
+        unknown = set(data) - _KEYS
+        if unknown:
+            raise DefinitionError(f"unknown key(s) {sorted(unknown)}; known: {sorted(_KEYS)}")
+        for key in ("case", "proteins", "ligands", "contacts"):
+            if not data.get(key):
+                raise DefinitionError(f"the definition needs {key}")
+        self.data = data
+        self.case = str(data["case"])
+        keys = [x["key"] for x in [*data["proteins"], *data["ligands"]]]
+        if len(set(keys)) != len(keys) or len(keys) > 26:
+            raise DefinitionError("proteins and ligands need different keys, 26 at most")
+        substrate = data.get("substrate")
+        if substrate is not None and substrate not in [d["key"] for d in data["ligands"]]:
+            raise DefinitionError(f"substrate {substrate} is not one of the ligands")
+        letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        self.proteins = {p["key"]: p for p in data["proteins"]}
+        self.protein_chain = {k: next(letters) for k in self.proteins}
+        self.ligands = {d["key"]: Ligand(d, substrate, dictionary) for d in data["ligands"]}
+        self.ligand_chain = {k: next(letters) for k in self.ligands}
+        self.substrate = substrate or next(iter(self.ligands))
+        self.contacts = [dict(c) for c in data["contacts"]]
+        self.angles = [dict(a) for a in data.get("angles") or []]
+        self.bonds = data.get("bonds") or []       # [["P@3", "B:T502@N"]]: a group of the enzyme written as a ligand
+        for c in self.contacts:
+            if c.get("type") not in CONTACT_TYPES or "a" not in c or "b" not in c:
+                raise DefinitionError(f"a contact needs a, b and one of the types {CONTACT_TYPES}: {c}")
+        for a in self.angles:
+            if a.get("type") not in ANGLE_TYPES or not {"a", "b", "c"} <= set(a):
+                raise DefinitionError(f"an angle needs a, b, c and one of the types {ANGLE_TYPES}: {a}")
+        for m in self.readings():                  # every atom that is named must exist
+            for t in [*(c[k] for c in self.contacts for k in "ab"), *(a[k] for a in self.angles for k in "abc")]:
+                self.atom(m.get(t, t))
+        for c in self.contacts:
+            for t in c.get("a_any_of") or []:
+                self.atom(t)
+        self._faces = self._find_faces()
+        stereo = data.get("stereo") or {}
+        self.face_undecided = bool(stereo.get("product_smiles")) and not self._faces
+
+    # ---- atoms
+    def _numbering(self, key: str) -> list[tuple[int, int]]:
+        p = self.proteins[key]
+        return [tuple(x) for x in p.get("numbering_offsets") or [[1, int(p.get("first_residue", 1))]]]
+
+    def index(self, key: str, author: int) -> int:
+        """Position in the sequence, from 1, of a residue in the author's numbering."""
+        for start, number in reversed(self._numbering(key)):
+            if author >= number:
+                return start + author - number
+        raise DefinitionError(f"protein {key} has no residue {author}")
+
+    def author_number(self, key: str, index: int) -> int:
+        start, number = [x for x in self._numbering(key) if x[0] <= index][-1]
+        return number + index - start
+
+    def atom(self, t: str) -> tuple[str, int, str]:
+        """(chain in the model, position in the chain, atom name)"""
+        where, sep, name = t.partition("@")
+        if not sep:
+            raise DefinitionError(f"atom {t}: write it as LIGAND@ATOM or CHAIN:RESIDUE@ATOM")
+        if ":" in where:
+            key, residue = where.split(":")
+            if key not in self.proteins:
+                raise DefinitionError(f"atom {t}: there is no protein {key}")
+            i, sequence = self.index(key, int(residue[1:])), self.proteins[key]["sequence"]
+            if not 1 <= i <= len(sequence) or sequence[i - 1] != residue[0]:
+                found = sequence[i - 1] if 1 <= i <= len(sequence) else "no residue"
+                raise DefinitionError(f"atom {t}: the sequence has {found} there")
+            return self.protein_chain[key], i, name
+        if where not in self.ligands:
+            raise DefinitionError(f"atom {t}: there is no ligand {where}")
+        return self.ligand_chain[where], 1, self.ligands[where].name(name)
+
+    def contact_kind(self, c: dict) -> str:
+        """The key of the distance limits: a hydrogen abstraction depends on what takes the hydrogen."""
+        if c["type"] != "hat":
+            return c["type"]
+        where, name = c["b"].split("@", 1)
+        if ":" in where:
+            return "hat_metal"
+        lig = self.ligands[where]
+        element = lig.mol.GetAtomWithIdx(lig.names.index(lig.name(name))).GetSymbol()
+        return "hat_radical" if element == "C" else "hat_metal"
+
+    def readings(self) -> list[dict[str, str]]:
+        """Ways to read the atoms: {atom of the definition: equivalent atom}."""
+        used = {c[k] for c in self.contacts for k in "ab"} | {a[k] for a in self.angles for k in "abc"}
+        groups = []
+        for g in self.data.get("equivalent_atoms") or []:
+            hit = [x for x in g if x in used]
+            if hit:
+                groups.append([dict(zip(hit, p)) for p in itertools.permutations(g, len(hit))])
+        for c in self.contacts:
+            for k in "ab":
+                other = c.get(k + "_alternatives")
+                if other:
+                    groups.append([{}] + [{c[k]: x} for x in other if x != c[k]])
+        for g in self.data.get("equivalent_together") or []:     # [["C1", "C2"], ["CL1", "CL2"]]
+            groups.append([{}, {k: v for a, b in g for k, v in ((a, b), (b, a))}])
+        out: list[dict[str, str]] = []
+        for combo in itertools.product(*groups):
+            m: dict[str, str] = {}
+            for g in combo:
+                m.update(g)
+            if m not in out:
+                out.append(m)
+        return out or [{}]
+
+    # ---- the face that the new bond comes to
+    def faces(self) -> list[tuple[str, str, str, str, int]]:
+        """(centre, arriving atom, x, y, sign of dihedral(arriving, centre, x, y))"""
+        return self._faces
+
+    def _find_faces(self) -> list[tuple[str, str, str, str, int]]:
+        from rdkit import Chem
+        from rdkit.Chem import AllChem, rdFMCS
+
+        stereo = self.data.get("stereo")
+        if not stereo or not stereo.get("product_smiles"):
+            return []
+        product = Chem.MolFromSmiles(stereo["product_smiles"])
+        if product is None:
+            raise DefinitionError("cannot read stereo.product_smiles")
+        full = Chem.AddHs(product)
+        if AllChem.EmbedMolecule(full, randomSeed=7) != 0 and \
+                AllChem.EmbedMolecule(full, randomSeed=7, useRandomCoords=True) != 0:
+            raise DefinitionError("no 3D structure for stereo.product_smiles")
+        xyz = full.GetConformer().GetPositions()
+
+        def sign(c, new, x, y) -> int:
+            o = xyz[c.GetIdx()]
+            return int(np.sign((xyz[new.GetIdx()] - o) @ np.cross(xyz[x.GetIdx()] - o, xyz[y.GetIdx()] - o))) * _SIDE
+
+        moved = [a for a in full.GetAtoms() if a.GetIsotope() == 2 and a.GetSymbol() == "H"]
+        if moved:                                  # hydride transfer: the side of the hydrogen written as 2H
+            c = moved[0].GetNeighbors()[0]
+            keys = [k for k, lig in self.ligands.items()
+                    if str(c.GetAtomMapNum()) in lig.numbers and k != self.substrate]
+            hydride = [x for x in self.contacts if x["type"] == "hydride"]
+            if len(keys) != 1 or len(hydride) != 1:
+                return []
+            pair = (hydride[0]["a"], hydride[0]["b"])
+            centre = [t for t in pair if t.split("@")[0] == keys[0]][0]
+            source = [t for t in pair if t != centre][0]
+            x, y = [n for n in c.GetNeighbors() if n.GetSymbol() != "H"][:2]
+            return [(centre, source, f"{keys[0]}@{x.GetAtomMapNum()}", f"{keys[0]}@{y.GetAtomMapNum()}",
+                     sign(c, moved[0], x, y))]
+        # a trigonal carbon of the substrate that becomes a stereocentre
+        out = []
+        lig = self.ligands[self.substrate]
+        number = {v: k for k, v in lig.numbers.items()}
+        found = rdFMCS.FindMCS([lig.mol, product], bondCompare=rdFMCS.BondCompare.CompareAny, timeout=30)
+        pattern = Chem.MolFromSmarts(found.smartsString)
+        before = {b: a for a, b in zip(lig.mol.GetSubstructMatch(pattern), product.GetSubstructMatch(pattern))}
+        for ct in self.contacts:
+            if ct["type"] != "form":
+                continue
+            for centre, source in ((ct["a"], ct["b"]), (ct["b"], ct["a"])):
+                if centre.split("@")[0] != self.substrate or ":" in source:
+                    continue
+                name = lig.name(centre.split("@", 1)[1])
+                rows = [b for b, a in before.items() if lig.names[a] == name]
+                if not rows:
+                    continue
+                old = lig.mol.GetAtomWithIdx(before[rows[0]])
+                if old.GetHybridization() != Chem.HybridizationType.SP2 or \
+                        product.GetAtomWithIdx(rows[0]).GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED:
+                    continue
+                c = full.GetAtomWithIdx(rows[0])
+                old_neighbours = {x.GetIdx() for x in old.GetNeighbors()}
+                near = [x for x in c.GetNeighbors() if x.GetSymbol() != "H"]
+                keep = [x for x in near if before.get(x.GetIdx()) in old_neighbours]
+                new = [x for x in near if x.GetIdx() not in {k.GetIdx() for k in keep}]
+                if len(new) != 1 or len(keep) < 2:
+                    continue
+                x, y = keep[:2]
+                nx, ny = (f"{self.substrate}@{number.get(lig.names[before[v.GetIdx()]], lig.names[before[v.GetIdx()]])}"
+                          for v in (x, y))
+                out.append((centre, source, nx, ny, sign(c, new[0], x, y)))
+        return out
+
+    # ---- check of a model
+    def _same_chains(self) -> list[dict[str, str]]:
+        """Chains of one sequence may come out in any order."""
+        keys = list(self.proteins)
+        return [{a: self.protein_chain[b] for a, b in zip(keys, p)} for p in itertools.permutations(keys)
+                if all(self.proteins[a]["sequence"] == self.proteins[b]["sequence"] for a, b in zip(keys, p))]
+
+    def wrong_stereo(self, model: dict) -> list[str]:
+        """Stereocentres and double bonds, as LIGAND@ATOM, that differ from the SMILES.
+
+        Without conformer restraints, Boltz-2 often inverts centres. Phosphorus is left out, because the SMILES cannot
+        tell its equivalent oxygens apart in a model, and so are molecules that contain a metal.
+        """
+        from rdkit import Chem
+        from rdkit.Geometry import Point3D
+
+        cis = (Chem.BondStereo.STEREOZ, Chem.BondStereo.STEREOCIS)
+        trans = (Chem.BondStereo.STEREOE, Chem.BondStereo.STEREOTRANS)
+        out = []
+        for key, lig in self.ligands.items():
+            mol, names = (lig.state, lig.state_names) if lig.state is not None and None not in lig.state_names \
+                else (lig.mol, lig.names)
+            if lig.ion or any(a.GetAtomicNum() in IONIC_RADII_A for a in mol.GetAtoms()):
+                continue
+            residue = model[self.ligand_chain[key]][0][1]
+            xyz = [residue[n] for n in names]
+            found = Chem.Mol(mol)
+            conformer = Chem.Conformer(mol.GetNumAtoms())
+            for i, x in enumerate(xyz):
+                conformer.SetAtomPosition(i, Point3D(*(float(v) for v in x)))
+            found.RemoveAllConformers()
+            found.AddConformer(conformer, assignId=True)
+            Chem.AssignAtomChiralTagsFromStructure(found, replaceExistingTags=True)
+            for a, b in zip(mol.GetAtoms(), found.GetAtoms()):
+                if a.GetSymbol() in ("C", "S") and a.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED \
+                        and a.GetChiralTag() != b.GetChiralTag():
+                    out.append(f"{key}@{names[a.GetIdx()]}")
+            for b in mol.GetBonds():
+                if b.GetStereo() in cis + trans:
+                    first, last = b.GetStereoAtoms()
+                    i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+                    if (abs(dihedral(xyz[first], xyz[i], xyz[j], xyz[last])) < math.pi / 2) != (b.GetStereo() in cis):
+                        out.append(f"{key}@{names[i]}={names[j]}")
+        return out
+
+    def check(self, model: dict) -> dict:
+        """Conditions that ``model`` (see `read_model`) misses, the measured values, clashes and the chain order."""
+        first, rows = self.protein_chain, []
+        clashes, nearest = self.clashes(model)
+        try:
+            for chains in self._same_chains():
+                self.protein_chain = chains
+                missed, text = self._geometry(model)
+                rows.append((missed, text, chains))
+        finally:
+            self.protein_chain = first
+        missed, text, chains = min(rows, key=lambda r: r[:2])
+        stereo = self.wrong_stereo(model)
+        return {"missed": missed, "geometry": text, "clashes": clashes, "closest_contact_A": round(nearest, 2),
+                "wrong_stereo": stereo, "chains": chains, "ok": missed == 0 and clashes == 0 and not stereo}
+
+    def _geometry(self, model: dict) -> tuple[int, str]:
+        def xyz(t):
+            chain, i, name = self.atom(t)
+            return model[chain][i - 1][1][name]
+
+        best = None
+        for m in self.readings():
+            def q(t, m=m):
+                return xyz(m.get(t, t))
+            text, missed, total = [], 0, 0.0
+            for c in self.contacts:
+                kind = self.contact_kind(c)
+                d = min(float(np.linalg.norm(q(a) - q(c["b"]))) for a in c.get("a_any_of") or [c["a"]])
+                text.append(f"{kind} {d:.2f}")
+                missed += d > COFOLD_LIMIT_A[kind]
+                total += d
+            for a in self.angles:
+                v = angle(q(a["a"]), q(a["b"]), q(a["c"]))
+                text.append(f"{a['type']} {v:.0f}")
+                if a["type"] == "inline":
+                    missed += v < DEFAULT_IN_LINE_ANGLE_MIN_DEG
+                else:
+                    missed += not COFOLD_CARBONYL_DEG[0] <= v <= COFOLD_CARBONYL_DEG[1]
+            for centre, source, x, y, sign in self._faces:
+                v = math.degrees(dihedral(q(source), q(centre), q(x), q(y)))
+                text.append(f"face {v:.0f}")
+                missed += v * sign <= 0
+            for c in self.contacts:
+                if c["type"] == "hydride":
+                    v = self._hydride_angle(model, m.get(c["a"], c["a"]), q(c["b"]))
+                    if v is not None:
+                        text.append(f"CHC {v:.0f}")
+                        missed += v < COFOLD_HYDRIDE_MIN_DEG
+            if best is None or (missed, total) < best[:2]:
+                best = (missed, total, "; ".join(text))
+        return best[0], best[2]
+
+    def _hydride_angle(self, model: dict, donor: str, acceptor) -> float | None:
+        """C-H...C with the hydrogen at its ideal place on the donor; the better one of a CH2."""
+        where, name = donor.split("@", 1)
+        if ":" in where:
+            return None
+        lig = self.ligands[where]
+        i = lig.names.index(lig.name(name))
+        residue = model[self.ligand_chain[where]][0][1]
+        o = residue[lig.names[i]]
+        v = [residue[lig.names[n.GetIdx()]] - o for n in lig.mol.GetAtomWithIdx(i).GetNeighbors()]
+        v = [x / np.linalg.norm(x) for x in v]
+        if len(v) == 3:
+            hydrogens = [-sum(v)]
+        elif len(v) == 2:
+            b, p = -(v[0] + v[1]), np.cross(v[0], v[1])
+            b, p = b / np.linalg.norm(b), p / np.linalg.norm(p)
+            hydrogens = [b * 0.577 + p * 0.816, b * 0.577 - p * 0.816]
+        else:
+            return None
+        return max(angle(o, o + 1.09 * h / np.linalg.norm(h), acceptor) for h in hydrogens)
+
+    def clashes(self, model: dict) -> tuple[int, float]:
+        """Close contacts of the ligands with any other molecule, and the closest one."""
+        ligand_chains = set(self.ligand_chain.values())
+        joined = {self.atom(a)[0]: self.atom(b)[0] for a, b in self.bonds}     # one molecule with the protein
+        atoms = [(chain, x) for chain, residues in model.items() for _, xyz, elements in residues
+                 for name, x in xyz.items() if elements[name] not in _NO_CLASH]
+        xyz = np.array([x for _, x in atoms])
+        molecule = np.array([joined.get(c, c) for c, _ in atoms])
+        n, nearest = 0, 99.0
+        for chain, x in atoms:
+            if chain in ligand_chains:
+                d = np.linalg.norm(xyz - x, axis=1)[molecule != joined.get(chain, chain)]
+                nearest = min(nearest, float(d.min()))
+                n += int((d < COFOLD_CLASH_A).sum())
+        return n, nearest
+
+    def check_names(self, model: dict) -> None:
+        """Stop if the atom names of a ligand do not fit its bonds: the restraints would hold other atoms."""
+        for key, lig in self.ligands.items():
+            residue = model.get(self.ligand_chain[key], [(None, {}, {})])[0]
+            missing = [n for n in lig.names if n not in residue[1]]
+            wrong = [f"{lig.names[b.GetBeginAtomIdx()]}-{lig.names[b.GetEndAtomIdx()]}" for b in lig.mol.GetBonds()
+                     if not missing and np.linalg.norm(residue[1][lig.names[b.GetBeginAtomIdx()]]
+                                                       - residue[1][lig.names[b.GetEndAtomIdx()]]) > 2.8]
+            if (missing and len(missing) == len(lig.names)) or len(wrong) > max(1, lig.mol.GetNumBonds() // 10):
+                raise RuntimeError(f"ligand {key}: the atom names in the model do not fit its bonds "
+                                   f"({', '.join((missing or wrong)[:5])}). Boltz-2 names the atoms by their RDKit rank; "
+                                   "use the same RDKit version in both environments")
+
+
+def read_model(path: Path) -> dict:
+    """{chain: [(residue name, {atom: xyz}, {atom: element})]} of the first model."""
+    import gemmi
+
+    out: dict[str, list] = {}
+    for chain in gemmi.read_structure(str(path))[0]:
+        for res in chain:
+            out.setdefault(chain.name, []).append(
+                (res.name, {a.name: np.array(a.pos.tolist()) for a in res},
+                 {a.name: a.element.name.upper() for a in res}))
+    return out
+
+
+def load_definition(path: Path) -> dict:
+    """The YAML or JSON file, with paths of alignments resolved against its directory."""
+    import yaml
+
+    text = Path(path).read_text()
+    data = json.loads(text) if Path(path).suffix == ".json" else yaml.safe_load(text)
+    if not isinstance(data, dict):
+        raise DefinitionError(f"{path} is not a mapping")
+    for p in data.get("proteins") or []:
+        msa = p.get("msa")
+        if msa and msa != "empty" and not Path(msa).is_absolute():
+            p["msa"] = str((Path(path).parent / msa).resolve())
+    return data

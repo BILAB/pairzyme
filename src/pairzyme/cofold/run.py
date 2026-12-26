@@ -17,8 +17,8 @@ from .reaction import DefinitionError, Reaction, load_definition, read_model
 log = logging.getLogger(__name__)
 
 STAGES = (("free", False), ("restrained", True))
-_THREE = dict(zip("ARNDCQEGHILKMFPSTWYV",
-                  "ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL".split()))
+COMPLEX_FILES = ("complex_R.pdb", "components.json", "pocket.json")
+_AMINO_ACIDS = set("ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL".split())
 NOTE = ("The restraints can also be met by a wrong reaction. Meeting them is no evidence for the mechanism, "
         "and an accepted model can still have the substrate in the wrong place.")
 
@@ -33,15 +33,15 @@ def boltz_python(given: Path | None = None) -> Path:
     return Path(found).resolve().parent / "python"
 
 
-def _models(folder: Path) -> list[Path]:
-    return sorted(folder.glob("**/predictions/**/*_model_*.cif"),
+def _models(folder: Path, name: str) -> list[Path]:
+    return sorted((folder / f"boltz_results_{name}" / "predictions" / name).glob(f"{name}_model_*.cif"),
                   key=lambda p: int(re.search(r"_model_(\d+)$", p.stem)[1]))
 
 
 def predict(document: Path, folder: Path, seed: int, samples: int, *, python: Path, cache: Path,
             restrained: bool, extra: tuple[str, ...] = ()) -> list[Path]:
     """Models of one seed. A finished seed is not computed again."""
-    done = _models(folder)
+    done = _models(folder, document.stem)
     if len(done) == samples:
         return done
     folder.mkdir(parents=True, exist_ok=True)
@@ -53,7 +53,7 @@ def predict(document: Path, folder: Path, seed: int, samples: int, *, python: Pa
     output = folder / "boltz.log"
     with output.open("w") as handle:
         code = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
-    done = _models(folder)
+    done = _models(folder, document.stem)
     if len(done) != samples:            # Boltz-2 also ends with 0 when the GPU memory was too small
         text = output.read_text(errors="replace")
         reason = "the GPU memory is too small" if "out of memory" in text.lower() else f"exit code {code}"
@@ -66,10 +66,15 @@ def _confidence(model: Path) -> float:
     return float(data["confidence_score"])
 
 
-def choose(rows: list[dict]) -> dict | None:
-    """The most confident model of the right molecules that has the reactive geometry and no clash."""
-    fit = [r for r in rows if r["ok"]]
-    return max(fit, key=lambda r: r["confidence"]) if fit else None
+def choose(rows: list[dict], write) -> tuple[dict, dict] | None:
+    """The most confident model that is ``ok`` and whose complex, made by ``write``, holds the right molecules."""
+    for row in sorted((r for r in rows if r["ok"]), key=lambda r: -r["confidence"]):
+        made = write(row)
+        wrong = {c["residue"]: sorted(c["failed"]) for c in made["checks"] if set(c["failed"]) - {"clash"}}
+        if not wrong:
+            return row, made
+        row.update(ok=False, wrong_molecules=wrong)
+    return None
 
 
 def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Path = Path("~/.boltz"),
@@ -98,7 +103,7 @@ def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Pa
         path.parent.mkdir(exist_ok=True)
         path.write_text(text)
         documents[stage] = path
-    settings = {"samples": samples, "boltz_arguments": list(extra)}
+    settings = {"case": rx.case, "samples": samples, "boltz_arguments": list(extra)}
     kept = out_dir / "settings.json"
     if kept.exists() and json.loads(kept.read_text()) != settings:
         raise ValueError(f"{kept} has other settings for the models in this directory; use another output directory")
@@ -117,23 +122,26 @@ def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Pa
                     atoms = read_model(model)
                     rx.check_names(atoms)
                     rows.append({"model": str(model), "seed": seed, "confidence": _confidence(model), **rx.check(atoms)})
+            found = choose(rows, lambda row: write_complex(rx, row, out_dir))
             result["stages"][stage] = {"models": len(rows), "accepted": sum(r["ok"] for r in rows), "rows": rows}
-            chosen = choose(rows)
-            if chosen:
+            if found:
+                chosen, result["complex"] = found
                 break
+        else:
+            for name in COMPLEX_FILES:             # of models that did not pass
+                (out_dir / name).unlink(missing_ok=True)
         result.update(status="accepted" if chosen else "no_model", stage=stage if chosen else None, chosen=chosen)
     if chosen:
-        result["complex"] = write_complex(rx, chosen, out_dir)
         if rx.bonds:
             warnings.append("complex_R.pdb does not record the bond(s) to the protein: "
                             + ", ".join("-".join(b) for b in rx.bonds))
         for c in result["complex"]["checks"]:
-            if set(c["failed"]) == {"clash"}:       # other molecules are 2.3 A away, so this is a metal ion
+            if c["failed"]:                       # other molecules are 2.3 A away, so this is a metal ion
                 near = min(x["d_aa"] for x in c["failed"]["clash"]["sample"])
                 warnings.append(f"residue {c['residue']} is {near:.2f} A from a metal ion; relax the contact before MD")
-            elif c["failed"]:
-                result["status"] = "wrong_molecule"
-                warnings.append(f"residue {c['residue']} differs from its SMILES: {', '.join(c['failed'])}")
+        overlap = rx.chain_contacts(read_model(Path(chosen["model"])))
+        if overlap:
+            warnings.append(f"protein chains overlap: {overlap} pair(s) of atoms are closer than 2 A")
     (out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 
@@ -195,7 +203,7 @@ def write_complex(rx: Reaction, chosen: dict, out_dir: Path) -> dict:
     numbers = [int(n) for lig in rx.ligands.values() for n in lig.numbers if n.isdigit()]
     unique = len(set(numbers)) == len(numbers)       # map numbers of one reaction SMILES stay as they are
     fresh = iter(range(max(numbers, default=0) + 1, 100000))
-    parts, taken = [], set(_THREE.values())
+    parts, taken = [], set(_AMINO_ACIDS)
     for key, lig in rx.ligands.items():
         residue = model[rx.ligand_chain[key]][0][1]
         mol, names = _molecule(lig, residue)

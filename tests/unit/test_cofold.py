@@ -47,7 +47,7 @@ def definition(**changes):
     return data
 
 
-def model(rx, path, distance=3.2, bend=180.0, mirror=False, shift=0.0, confidence=0.5):
+def model(rx, path, distance=3.2, bend=180.0, mirror=False, shift=0.0, confidence=0.5, bond=1.78, step=30.0):
     """An mmCIF file as Boltz-2 writes it: the acceptor at ``distance`` and ``bend`` from the nucleophile."""
     lig = rx.ligands["S"]
     m = Chem.AddHs(lig.state)
@@ -63,7 +63,7 @@ def model(rx, path, distance=3.2, bend=180.0, mirror=False, shift=0.0, confidenc
         xyz = xyz * [1, 1, -1]
     carbon = np.array([distance, 0, 0])
     t = np.radians(180 - bend)
-    chlorine = carbon + 1.78 * np.array([np.cos(t), np.sin(t), 0])
+    chlorine = carbon + bond * np.array([np.cos(t), np.sin(t), 0])
     st = gemmi.Structure()
     st.add_model(gemmi.Model("1"))
 
@@ -80,7 +80,7 @@ def model(rx, path, distance=3.2, bend=180.0, mirror=False, shift=0.0, confidenc
 
     for k, (key, p) in enumerate(rx.proteins.items()):
         for i, one in enumerate(p["sequence"], 1):
-            o = np.array([4.0 * i - 1.0, 12.0 + shift + 30 * k, 0])
+            o = np.array([4.0 * i - 1.0, 12.0 + shift + step * k, 0])
             add(rx.protein_chain[key], gemmi.expand_one_letter(one, gemmi.ResidueKind.AA), i,
                 [("N", "N", o), ("CA", "C", o + [1.45, 0, 0]), ("C", "C", o + [2.0, 1.4, 0]), ("O", "O", o + [1.3, 2.4, 0])])
     add(rx.ligand_chain["S"], "LIG1", 1,
@@ -128,6 +128,44 @@ def test_residues_use_the_numbers_of_the_author(cache):
     rx = Reaction(gap, cache / "mols")
     assert [rx.author_number("A", i) for i in (1, 2, 3, 4)] == [10, 11, 50, 51]
     assert rx.index("A", 51) == 4
+    for author in (9, 12, 49, 52):
+        with pytest.raises(DefinitionError, match="no residue"):
+            rx.index("A", author)
+
+
+def named(smiles, names):
+    mol = Chem.MolFromSmiles(smiles)
+    for a, n in zip(mol.GetAtoms(), names):
+        a.SetProp("name", n)
+    return pickle.dumps(mol)
+
+
+def test_a_partial_atom_map_decides_between_equal_atoms(cache):
+    (cache / "mols" / "ACT.pkl").write_bytes(named("CC(=O)[O-]", ["CH3", "C", "O1", "O2"]))
+    acetate = {"key": "Q", "ccd": "ACT", "smiles": "[CH3:21][C:22](=[O:23])[O-:24]"}
+
+    def names(**given):
+        ligands = [*definition()["ligands"], {**acetate, **given}]
+        return Reaction(definition(ligands=ligands), cache / "mols").ligands["Q"]
+    for oxygen, other in (("O2", "O1"), ("O1", "O2")):
+        lig = names(ccd_atom_map={23: oxygen})
+        assert lig.numbers["23"] == oxygen and lig.numbers["24"] == other and lig.state_names == ["CH3", "C", oxygen, other]
+    for wrong in ({23: "O9"}, {99: "O1"}, {23: "O1", 24: "O1"}, {23: "CH3"}):
+        with pytest.raises(DefinitionError, match="ccd_atom_map does not fit"):
+            names(ccd_atom_map=wrong)
+
+
+def test_the_example_of_the_docs_is_valid(cache):
+    """Also the keys that the table explains by example."""
+    text = (Path(__file__).parents[2] / "docs" / "cofold.md").read_text()
+    data = yaml.safe_load(text.split("```yaml")[1].split("```")[0])
+    data["proteins"][0]["sequence"] = SEQUENCE
+    (cache / "mols" / "SAM.pkl").write_bytes(named("C[S+](C)C", ["CE", "SD", "CG", "C5'"]))
+    rx = Reaction({**data, "equivalent_together": [[["S@6", "S@8"], ["S@5", "S@3"]]]}, cache / "mols")
+    assert rx.atom("S@7")[0] == "B" and rx.atom("D@CE")[2] == "CE" and len(rx.readings()) == 2
+    assert "[[[S@1, S@2], [S@3, S@4]]]" in text
+    with pytest.raises(DefinitionError, match="list of groups"):
+        Reaction({**data, "equivalent_together": [["S@6", "S@8"], ["S@5", "S@3"]]}, cache / "mols")
 
 
 # ---- check of a model
@@ -170,6 +208,53 @@ def test_equal_chains_may_change_places(cache, tmp_path):
     rx = Reaction(definition(proteins=two, contacts=[{"type": "proton", "a": "S@1", "b": "A:G1@N"}], angles=[]), cache / "mols")
     r = rx.check(read_model(model(rx, tmp_path / "m_model_0.cif", shift=-42.0)))
     assert r["missed"] == 0 and r["chains"] == {"A": "B", "B": "A"}
+    bonded = definition(proteins=two, contacts=rx.contacts, angles=[], bonds=[["D@11", "A:G1@CA"]])
+    r = Reaction(bonded, cache / "mols").check(read_model(tmp_path / "m_model_0.cif"))
+    assert r["missed"] == 1 and r["chains"] == {"A": "A", "B": "B"}
+
+
+def test_overlapping_protein_chains_are_counted(cache, tmp_path):
+    two = [{"key": k, "sequence": SEQUENCE, "msa": "empty"} for k in "AB"]
+    rx = Reaction(definition(proteins=two), cache / "mols")
+    assert rx.chain_contacts(read_model(model(rx, tmp_path / "far_model_0.cif"))) == 0
+    assert rx.chain_contacts(read_model(model(rx, tmp_path / "near_model_0.cif", step=1.0))) >= 16
+
+
+def test_a_methyl_donor_needs_the_hydride_angle(cache):
+    data = {"case": "h", "substrate": "S", "proteins": definition()["proteins"],
+            "ligands": [{"key": "S", "smiles": "[CH3:1][OH:2]"}, {"key": "D", "smiles": "[CH2:11]=[O:12]"}],
+            "contacts": [{"type": "hydride", "a": "S@1", "b": "D@11"}]}
+    rx = Reaction(data, cache / "mols")
+    s, d = rx.ligands["S"], rx.ligands["D"]
+
+    def check(acceptor):
+        acceptor = np.array(acceptor, float)
+        return rx.check({
+            "A": [("GLY", {"CA": np.array([50.0, 0, 0])}, {"CA": "C"})],
+            "B": [("L", {s.name("1"): np.zeros(3), s.name("2"): np.array([1.43, 0, 0])}, {s.name("1"): "C", s.name("2"): "O"})],
+            "C": [("L", {d.name("11"): acceptor, d.name("12"): acceptor + [0, 0, 1.2]}, {d.name("11"): "C", d.name("12"): "O"})]})
+    along = 3.5 * np.array([np.cos(np.radians(109.5)), np.sin(np.radians(109.5)), 0])
+    good, behind = check(along), check([3.95, 0, 0])
+    assert good["ok"] and good["geometry"].endswith("CHC 180")
+    assert behind["missed"] == 1 and float(behind["geometry"].split()[-1]) < 60
+    with pytest.raises(DefinitionError, match="gives the hydride"):
+        Reaction({**data, "contacts": [{"type": "hydride", "a": "A:G101@CA", "b": "D@11"}]}, cache / "mols")
+
+
+def test_carbon_centres_of_a_metal_complex_are_checked(cache, tmp_path):
+    ligands = [{"key": "S", "smiles": ALA + ".[Zn+2:7]"}, definition()["ligands"][1]]
+    zinc = "[Zn:7]<-[NH2:1][C@@H:2]([CH3:3])[C:4](=[O:5])[O-:6]"
+    ligands[0]["smiles"] = zinc
+    rx = Reaction(definition(ligands=ligands), cache / "mols")
+    lig = rx.ligands["S"]
+    m = Chem.AddHs(lig.state)
+    assert AllChem.EmbedMolecule(m, randomSeed=5) == 0
+    xyz = m.GetConformer().GetPositions()
+    for sign in (1, -1):
+        residue = {n: xyz[i] * [1, 1, sign] for i, n in enumerate(lig.state_names)}
+        other = {n: np.array([20.0 + i, 0, 0]) for i, n in enumerate(rx.ligands["D"].names)}
+        found = rx.wrong_stereo({"B": [("L", residue, {})], "C": [("L", other, {})]})
+        assert found == ([] if sign == 1 else [f"S@{lig.name('2')}"])
 
 
 def test_names_that_do_not_fit_the_bonds_stop_the_run(cache, tmp_path):
@@ -235,11 +320,40 @@ def test_the_face_follows_the_product(cache, tmp_path):
     assert signs[0] == -signs[1] != 0
 
 
+def test_the_face_of_a_hydride_transfer_to_the_substrate(cache):
+    signs = []
+    for tag in ("@", "@@"):
+        data = {"case": "red", "substrate": "S", "proteins": definition()["proteins"],
+                "ligands": [{"key": "S", "smiles": "[CH3:1][CH:2]=[O:3]"}, {"key": "D", "smiles": "[CH3:11][NH2:12]"}],
+                "contacts": [{"type": "hydride", "a": "D@11", "b": "S@2"}],
+                "stereo": {"product_smiles": f"[CH3:1][C{tag}:2]([OH:3])([H])[2H]"}}
+        rx = Reaction(data, cache / "mols")
+        assert [f[:4] for f in rx.faces()] == [("S@2", "D@11", "S@1", "S@3")]
+        signs.append(rx.faces()[0][4])
+    assert signs[0] == -signs[1] != 0
+
+
+def test_equal_ends_of_a_substrate_keep_their_faces(cache):
+    """Addition to either aldehyde of glutaraldehyde: the map numbers name the end."""
+    for end in (2, 6):
+        near, far = (3, 5) if end == 2 else (5, 3)
+        oxygen, other, last = (1, 7, 6) if end == 2 else (7, 1, 2)
+        data = {"case": "add", "substrate": "S", "proteins": definition()["proteins"],
+                "ligands": [{"key": "S", "smiles": "[O:1]=[CH:2][CH2:3][CH2:4][CH2:5][CH:6]=[O:7]"},
+                            {"key": "D", "smiles": "[CH3:11][SH:12]"}],
+                "contacts": [{"type": "form", "a": f"S@{end}", "b": "D@12"}],
+                "stereo": {"product_smiles": f"[OH:{oxygen}][C@H:{end}]([S:12][CH3:11])[CH2:{near}][CH2:4][CH2:{far}]"
+                                             f"[CH:{last}]=[O:{other}]"}}
+        rx = Reaction(data, cache / "mols")
+        assert len(rx.faces()) == 1 and rx.faces()[0][0] == f"S@{end}"
+
+
 # ---- stages
 
 
 def stages(tmp_path, cache, free, held, **kwargs):
     """Run with models made from the given settings; returns the result and the stages that ran."""
+    tmp_path.mkdir(exist_ok=True)
     config = tmp_path / "reaction.yaml"
     config.write_text(yaml.safe_dump(definition()))
     rx, ran = Reaction(definition(), cache / "mols"), []
@@ -290,6 +404,9 @@ def test_an_output_directory_belongs_to_one_definition(cache, tmp_path):
     config.write_text(yaml.safe_dump(definition(contacts=[{"type": "proton", "a": "S@1", "b": "D@11"}])))
     with pytest.raises(ValueError, match="another definition"):
         cofold(config, tmp_path / "out", cache=cache, prepare_only=True)
+    config.write_text(yaml.safe_dump(definition(case="other")))
+    with pytest.raises(ValueError, match="other settings"):
+        cofold(config, tmp_path / "out", cache=cache, prepare_only=True)
 
 
 def test_models_of_other_settings_are_not_reused(cache, tmp_path):
@@ -301,8 +418,22 @@ def test_models_of_other_settings_are_not_reused(cache, tmp_path):
         stages(tmp_path, cache, [{}], [], extra=("--recycling_steps", "10"))
 
 
-def test_choice_needs_an_accepted_model():
-    assert choose([{"ok": False, "confidence": 1.0}]) is None
+def test_the_next_model_is_taken_if_the_best_one_is_not_the_molecule():
+    rows = [{"ok": False, "confidence": 1.0}, {"ok": True, "confidence": 0.9}, {"ok": True, "confidence": 0.7}]
+
+    def write(row):
+        failed = {"valence": {}} if row["confidence"] == 0.9 else {"clash": {}}     # a clash is a metal ion here
+        return {"checks": [{"residue": "S:1", "failed": failed}]}
+    row, _ = choose(rows, write)
+    assert row["confidence"] == 0.7 and rows[1]["ok"] is False and rows[1]["wrong_molecules"] == {"S:1": ["valence"]}
+    assert choose(rows[:2], write) is None
+
+
+def test_a_stretched_bond_leads_to_the_restrained_stage(cache, tmp_path):
+    r, ran = stages(tmp_path, cache, [{"bond": 2.7}], [{}])
+    assert ran == ["free", "restrained"] and r["stage"] == "restrained"
+    r, _ = stages(tmp_path / "2", cache, [{"bond": 2.7}], [{"bond": 2.7}])
+    assert r["status"] == "no_model" and not (tmp_path / "2" / "out" / "complex_R.pdb").exists()
 
 
 def test_missing_models_stop_the_run_and_finished_seeds_stay(tmp_path):
@@ -313,6 +444,12 @@ def test_missing_models_stop_the_run_and_finished_seeds_stay(tmp_path):
     args = dict(python=python, cache=tmp_path, restrained=True)
     with pytest.raises(RuntimeError, match="0 of 2 models for seed 0 .the GPU memory is too small"):
         predict(tmp_path / "x.yaml", tmp_path / "seed0", 0, 2, **args)
+    other = tmp_path / "seed1" / "boltz_results_old" / "predictions" / "old"
+    other.mkdir(parents=True)
+    for i in (0, 1):                     # another case is not taken for this one
+        (other / f"old_model_{i}.cif").write_text("")
+    with pytest.raises(RuntimeError, match="0 of 2 models"):
+        predict(tmp_path / "x.yaml", tmp_path / "seed1", 1, 2, **args)
     folder = tmp_path / "seed1" / "boltz_results_x" / "predictions" / "x"
     folder.mkdir(parents=True)
     for i in (0, 1):

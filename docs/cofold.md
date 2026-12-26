@@ -7,7 +7,7 @@ pairzyme cofold --config reaction.yaml --out cofold/ --boltz-python /<path>/envs
 ```
 
 1. **Free prediction.** Boltz-2 runs without restraints: 5 seeds with 5 models each.
-2. **Check.** A model is accepted if every contact and angle of the definition is within its [limit](#limits), the molecules have the stereochemistry of their SMILES, and no heavy atoms of different molecules are closer than 2.3 Å.
+2. **Check.** A model is accepted if every contact and angle of the definition is within its [limit](#limits), the molecules have the stereochemistry of their SMILES, and no heavy atom of a ligand is closer than 2.3 Å to another molecule (metal ions excepted).
 3. **Restrained prediction, only if no free model is accepted.** Boltz-2 runs again with restraints on the reacting atoms, on the shape of the ligands and against overlaps. The models are checked in the same way.
 4. **Choice.** The accepted model with the highest Boltz-2 confidence is written. If there is none, the command stops with exit code 1 and reports the closest model.
 
@@ -19,7 +19,7 @@ A wrong reaction can also meet the restraints, so an accepted model is no eviden
 case: methyl_transfer
 substrate: S                          # given to Boltz-2 as SMILES
 proteins:
-  - {key: A, sequence: MTITLIEP..., first_residue: 1, msa: enzyme.a3m}
+  - {key: A, sequence: MSKLVAGH..., first_residue: 1, msa: enzyme.a3m}
 ligands:
   - {key: S, smiles: "[CH3:8][S:7][CH2:6][CH2:5][C@H:2]([NH3+:1])[C:3](=[O:4])[O-:9]"}
   - {key: D, ccd: SAM}
@@ -35,11 +35,11 @@ An atom is written as `S@7` (map number 7 in the SMILES of ligand `S`), `D@CE` (
 |---|---|
 | `proteins` | One entry per chain. `first_residue` is the author's number of the first residue. For a numbering with gaps, `numbering_offsets: [[1, 10], [35, 60]]` lists positions in the sequence with their author's number. `msa` is an a3m file, or `empty` for a less accurate prediction without an alignment |
 | `ligands` | `smiles`, `ccd` or both. List each metal ion as a ligand. With both keys, Boltz-2 gets the CCD component (for the substrate, the SMILES), and the SMILES sets the charges and hydrogens in the output |
-| `contacts` | Pairs of atoms that must be close, by type (see [Limits](#limits)). `a_any_of: [S@4, S@9]` asks for the closest of several atoms |
+| `contacts` | Pairs of atoms that must be close, by type (see [Limits](#limits)). `a_any_of: [S@4, S@9]` asks for the closest of several atoms. In a `hydride` contact, `a` is the donor |
 | `angles` | `inline`: attacking atom, centre, leaving atom. `carbonyl`: attacking atom, carbon, oxygen |
 | `stereo` | `product_smiles`, the product with the map numbers of the reactant. The new bond must come to the face that gives this product. For a hydride transfer, write the moved hydrogen as `[2H]` |
 | `equivalent_atoms` | Atoms that may take each other's place, e.g. `[[S@4, S@9]]` for a carboxylate |
-| `equivalent_together` | Pairs of atoms that change places together, e.g. `[[S@1, S@2], [S@3, S@4]]` |
+| `equivalent_together` | Groups of pairs that change places together, e.g. `[[[S@1, S@2], [S@3, S@4]]]` |
 | `bonds` | Bonds between a ligand and the protein, `[["P@3", "B:T502@N"]]`. They are predicted but not recorded in `complex_R.pdb` |
 
 Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mapping.md)). If two ligands share a number, all atoms get new numbers in `components.json`.
@@ -67,7 +67,7 @@ Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mappin
 | `result.json` | Stage that gave the model, and the geometry, confidence and checks of every model |
 | `free/`, `restrained/` | Boltz-2 inputs, models and logs |
 
-The bonds of a molecule that contains a metal, such as haem, are not checked. If a ligand atom is closer than 2.0 Å to a metal ion, a warning says so; relax the contact before MD.
+The bonds of a molecule that contains a metal, such as haem, are not checked. `result.json` lists warnings for a ligand atom closer than 2.0 Å to a metal ion, which needs relaxation before MD, and for protein chains that overlap.
 
 To build the product, name `complex_R.pdb` as the receptor of the build YAML and list its molecules as `receptor:S:1` ([States with several molecules](docking.md#states-with-several-molecules)). R stays as predicted, and P is placed from it.
 

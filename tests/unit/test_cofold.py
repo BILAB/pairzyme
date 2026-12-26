@@ -18,7 +18,7 @@ from pairzyme.cli import cli
 from pairzyme.cofold import launch
 from pairzyme.cofold.inputs import boltz_input, restraints
 from pairzyme.cofold.reaction import DefinitionError, Reaction, boltz_atom_names, read_model
-from pairzyme.cofold.run import choose, cofold, predict
+from pairzyme.cofold.run import choose, cofold, predict, summary
 
 SEQUENCE = "GASH"
 ALA, MECL = "[NH3+:1][C@@H:2]([CH3:3])[C:4](=[O:5])[O-:6]", "[CH3:11][Cl:12]"
@@ -80,7 +80,7 @@ def model(rx, path, distance=3.2, bend=180.0, mirror=False, shift=0.0, confidenc
 
     for k, (key, p) in enumerate(rx.proteins.items()):
         for i, one in enumerate(p["sequence"], 1):
-            o = np.array([4.0 * i - 1.0, 12.0 + shift + step * k, 0])
+            o = np.array([4.0 * i - 1.0, 12.0 + shift + step * k, 2.0 * ((i - 1) % 2)])
             add(rx.protein_chain[key], gemmi.expand_one_letter(one, gemmi.ResidueKind.AA), i,
                 [("N", "N", o), ("CA", "C", o + [1.45, 0, 0]), ("C", "C", o + [2.0, 1.4, 0]), ("O", "O", o + [1.3, 2.4, 0])])
     add(rx.ligand_chain["S"], "LIG1", 1,
@@ -110,6 +110,8 @@ def test_names_follow_the_rank_until_they_are_too_long():
     ({"contacts": [{"type": "form", "a": "S@99", "b": "D@11"}]}, "no atom 99"),
     ({"contacts": [{"type": "form", "a": "A:H101@N", "b": "D@11"}]}, "the sequence has G there"),
     ({"contacts": [{"type": "near", "a": "S@1", "b": "D@11"}]}, "one of the types"),
+    ({"contacts": [{"type": "form", "a": "S@1", "b": "D@11", "any_of": ["S@1"]}]}, "unknown key.*any_of"),
+    ({"angles": [{"type": "inline", "a": "S@1", "b": "D@11", "c": "D@12", "min": 150}]}, "unknown key.*min"),
     ({"contacts": []}, "needs contacts"),
     ({"substrate": "Q"}, "not one of the ligands"),
     ({"contact": []}, "unknown key"),
@@ -118,6 +120,13 @@ def test_names_follow_the_rank_until_they_are_too_long():
 def test_a_wrong_definition_is_refused(cache, changes, text):
     with pytest.raises(DefinitionError, match=text):
         Reaction(definition(**changes), cache / "mols")
+
+
+def test_what_takes_the_hydrogen_sets_the_limit(cache):
+    rx = Reaction(definition(proteins=[{"key": "A", "sequence": "CYKG", "first_residue": 1, "msa": "empty"}]), cache / "mols")
+    kinds = {b: rx.contact_kind({"type": "hat", "a": "S@2", "b": b}) for b in ("A:C1@SG", "A:Y2@OH", "A:K3@NZ", "A:G4@CA", "D@11")}
+    assert kinds == {"A:C1@SG": "hat_radical", "A:Y2@OH": "hat_radical", "A:K3@NZ": "hat_metal", "A:G4@CA": "hat_radical",
+                     "D@11": "hat_radical"}
 
 
 def test_residues_use_the_numbers_of_the_author(cache):
@@ -377,9 +386,80 @@ def test_a_good_free_model_ends_the_search(cache, tmp_path):
 
 
 def test_restraints_follow_if_no_free_model_fits(cache, tmp_path):
-    r, ran = stages(tmp_path, cache, [{"bend": 100}, {"mirror": True}], [{}])
+    r, ran = stages(tmp_path, cache, [{"bend": 100}, {"bend": 100}, {"mirror": True}], [{}])
     assert ran == ["free", "restrained"] and r["stage"] == "restrained" and r["status"] == "accepted"
-    assert r["stages"]["free"]["accepted"] == 0
+    assert r["stages"]["free"]["fit"] == 0
+
+
+@pytest.mark.parametrize("free, held", [([{"confidence": 0.9}, {"shift": 3.0}, {"shift": 3.0}], []),
+                                        ([{"bend": 100, "shift": 3.0}, {"bend": 100, "shift": 3.0}], [{}])])
+def test_a_place_that_the_free_models_do_not_share_is_not_accepted(cache, tmp_path, free, held):
+    r, _ = stages(tmp_path, cache, free, held)
+    assert r["status"] == "uncertain" and r["chosen"]["spread_A"] == pytest.approx(3.0, abs=0.05)
+    out = tmp_path / "out"
+    assert Path(r["complex"]["pdb"]) == out / "uncertain" / "complex_R.pdb" and (out / "uncertain" / "components.json").exists()
+    assert not (out / "complex_R.pdb").exists() and "NOT accepted" in summary(r)
+
+
+def test_an_accepted_model_leaves_no_uncertain_one(cache, tmp_path):
+    r, _ = stages(tmp_path, cache, [{}, {}], [])
+    out = tmp_path / "out"
+    assert r["status"] == "accepted" and Path(r["complex"]["components_json"]) == out / "components.json"
+    assert (out / "pocket.json").exists() and not (out / "uncertain").exists()
+    assert any("compared in 2 free model(s)" in w for w in r["warnings"])
+
+
+def test_files_of_an_earlier_run_do_not_stay(cache, tmp_path):
+    stages(tmp_path, cache, [{}, {}], [])
+    out = tmp_path / "out"
+    assert (out / "complex_R.pdb").exists()
+    cofold(tmp_path / "reaction.yaml", out, cache=cache, seeds=(0,), prepare_only=True)
+    assert not (out / "complex_R.pdb").exists() and json.loads((out / "result.json").read_text())["status"] == "prepared"
+
+
+def test_phosphates_and_bonded_atoms_in_the_placement(cache, tmp_path):
+    six = Chem.MolFromSmiles("OC1C(O)C(O)C(O)C(O)C1O")
+    six = Chem.ReplaceSubstructs(six, Chem.MolFromSmarts("[OX2H]"), Chem.MolFromSmiles("OP(=O)([O-])[O-]"), replaceAll=True)[0]
+    rx = Reaction(definition(substrate="P", ligands=[{"key": "S", "smiles": ALA}, {"key": "D", "smiles": MECL},
+                                                     {"key": "P", "smiles": Chem.MolToSmiles(six)}]), cache / "mols")
+    exchanges, groups = rx._substrate_symmetry()
+    assert len(exchanges) <= 12 and [len(g) for g in groups] == [3] * 6
+    two = {"key": "S", "smiles": "[SH:1][CH2:2][CH2:3][SH:4]"}
+    free = Reaction(definition(ligands=[two, {"key": "D", "smiles": MECL}], angles=[]), cache / "mols")
+    held = Reaction(definition(ligands=[two, {"key": "D", "smiles": MECL}], angles=[], bonds=[["S@1", "A:S103@OG"]]), cache / "mols")
+    assert len(free._substrate_symmetry()[0]) == 2 and len(held._substrate_symmetry()[0]) == 1
+
+
+def test_chains_with_other_modifications_do_not_change_places(cache):
+    def chains(**more):
+        two = [{"key": "A", "sequence": SEQUENCE, "msa": "empty"}, {"key": "B", "sequence": SEQUENCE, "msa": "empty", **more}]
+        return len(Reaction(definition(proteins=two), cache / "mols")._same_chains())
+    assert chains() == 2 and chains(modifications=[{"index": 3, "ccd": "SEP"}]) == 1
+
+
+def test_a_missing_atom_of_the_protein_does_not_stop_the_comparison(cache, tmp_path):
+    rx = Reaction(definition(), cache / "mols")
+    a, b = (read_model(model(rx, tmp_path / f"{i}_model_0.cif")) for i in "ab")
+    b[rx.protein_chain["A"]][0][1].pop("CA")
+    assert rx.placement_distances(a, [b])[0] == pytest.approx(0, abs=0.01)
+
+
+def test_one_free_model_agrees_with_nothing(cache, tmp_path):
+    r, _ = stages(tmp_path, cache, [{}], [])
+    assert r["status"] == "uncertain" and r["chosen"]["spread_A"] is None
+
+
+def test_placement_ignores_equal_atoms_and_the_frame(cache, tmp_path):
+    rx = Reaction(definition(), cache / "mols")
+    exchanges, groups = rx._substrate_symmetry()
+    assert len(exchanges) == 1 and [len(g) for g in groups] == [2]           # the oxygens of the carboxylate
+    a = read_model(model(rx, tmp_path / "a_model_0.cif"))
+    turn = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    moved = {c: [(n, {k: x @ turn.T + 7 for k, x in atoms.items()}, *rest) for n, atoms, *rest in rs] for c, rs in a.items()}
+    s, lig = rx.ligand_chain["S"], rx.ligands["S"]
+    atoms, o1, o2 = moved[s][0][1], lig.name("5"), lig.name("6")
+    atoms[o1], atoms[o2] = atoms[o2], atoms[o1]
+    assert rx.placement_distances(a, [moved])[0] == pytest.approx(0, abs=0.01)
 
 
 def test_no_model_is_better_than_a_wrong_one(cache, tmp_path):
@@ -389,7 +469,7 @@ def test_no_model_is_better_than_a_wrong_one(cache, tmp_path):
 
 
 def test_the_accepted_complex_passes_the_handoff(cache, tmp_path):
-    r, _ = stages(tmp_path, cache, [{}], [])
+    r, _ = stages(tmp_path, cache, [{}, {}], [])
     done = CliRunner().invoke(cli, ["handoff", "--complex-pdb", r["complex"]["pdb"], "--components",
                                     r["complex"]["components_json"], "--state", "R", "--source",
                                     str(tmp_path / "out" / "result.json"), "--out", str(tmp_path / "handoff")])

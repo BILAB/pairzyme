@@ -30,7 +30,8 @@ Before choosing settings or interpreting scores, read
    If the reacting atoms are known, `pairzyme cofold` predicts the reactant
    complex with its cofactors and checks the reactive geometry (`docs/cofold.md`
    in the repository). Take the reacting atoms from cited mechanism evidence and
-   report whether the restrained stage was used. An accepted model is no
+   report whether the restrained stage was used. Do not continue with a model
+   from `uncertain/` unless the user decides so. An accepted model is no
    evidence for the mechanism.
 4. Map the reaction with `pairzyme map`. Prefer a supplied curated
    mapping when supported by the mechanism; inspect forming/breaking bonds

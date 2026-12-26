@@ -554,6 +554,9 @@ def cofold_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz
     again with restraints on the reacting atoms (needs RGI-toolkit). If none of
     those fits either, the command stops with exit code 1.
 
+    A model that fits is accepted if the free models agree on the place of the
+    substrate. If not, it is written to <out>/uncertain and the exit code is 1.
+
     Writes <out>/result.json, and for an accepted model <out>/complex_R.pdb,
     components.json and pocket.json. Finished seeds are kept on a second run.
     """

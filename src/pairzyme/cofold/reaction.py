@@ -26,6 +26,7 @@ CONTACT_TYPES = ("form", "hydride", "proton", "metal", "hat")
 ANGLE_TYPES = ("inline", "carbonyl")
 _KEYS = {"case", "proteins", "ligands", "substrate", "contacts", "angles", "stereo", "equivalent_atoms",
          "equivalent_together", "bonds"}
+_CONTACT_KEYS = {"type", "a", "b", "a_any_of", "a_alternatives", "b_alternatives", "note"}
 _NO_CLASH = {"MG", "ZN", "MN", "FE", "CA", "NA", "K", "CO", "NI", "CU", "H", "D"}
 _CCD_ALIAS = {"COB": "B12"}     # not in the dictionary of Boltz-2 under its own name
 
@@ -194,9 +195,14 @@ class Reaction:
         for c in self.contacts:
             if c.get("type") not in CONTACT_TYPES or "a" not in c or "b" not in c:
                 raise DefinitionError(f"a contact needs a, b and one of the types {CONTACT_TYPES}: {c}")
+            if set(c) - _CONTACT_KEYS:
+                raise DefinitionError(f"unknown key(s) {sorted(set(c) - _CONTACT_KEYS)} in contact {c}; "
+                                      f"known: {sorted(_CONTACT_KEYS)}")
         for a in self.angles:
             if a.get("type") not in ANGLE_TYPES or not {"a", "b", "c"} <= set(a):
                 raise DefinitionError(f"an angle needs a, b, c and one of the types {ANGLE_TYPES}: {a}")
+            if set(a) - {"type", "a", "b", "c", "note"}:
+                raise DefinitionError(f"unknown key(s) {sorted(set(a) - {'type', 'a', 'b', 'c', 'note'})} in angle {a}")
         for g in data.get("equivalent_together") or []:
             if not all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in g):
                 raise DefinitionError("equivalent_together is a list of groups, each a list of pairs: "
@@ -256,8 +262,8 @@ class Reaction:
         if c["type"] != "hat":
             return c["type"]
         where, name = c["b"].split("@", 1)
-        if ":" in where:
-            return "hat_metal"
+        if ":" in where:       # a Cys, Tyr or Gly radical; the lysine of a halogenase passes on HOCl or HOBr, which needs room
+            return "hat_metal" if name.startswith("N") else "hat_radical"
         lig = self.ligands[where]
         element = lig.mol.GetAtomWithIdx(lig.names.index(lig.name(name))).GetSymbol()
         return "hat_radical" if element == "C" else "hat_metal"
@@ -368,9 +374,11 @@ class Reaction:
         """Chains of one sequence may come out in any order, except those that a ligand is bonded to."""
         keys = list(self.proteins)
         bonded = {b.split(":")[0] for _, b in self.bonds}
+
+        def what(k):
+            return self.proteins[k]["sequence"], self.proteins[k].get("modifications") or []
         return [{a: self.protein_chain[b] for a, b in zip(keys, p)} for p in itertools.permutations(keys)
-                if all(self.proteins[a]["sequence"] == self.proteins[b]["sequence"] and (a == b or a not in bonded)
-                       for a, b in zip(keys, p))]
+                if all(what(a) == what(b) and (a == b or a not in bonded) for a, b in zip(keys, p))]
 
     def wrong_stereo(self, model: dict) -> list[str]:
         """Stereocentres and double bonds, as LIGAND@ATOM, that differ from the SMILES.
@@ -503,6 +511,70 @@ class Reaction:
                 nearest = min(nearest, float(d.min()))
                 n += int((d < COFOLD_CLASH_A).sum())
         return n, nearest
+
+    def _substrate_symmetry(self) -> tuple[list[list[int]], list[list[int]]]:
+        """(exchanges of equal atoms, groups of end atoms that may change places in each of them).
+
+        End atoms N, O and S at one neighbour are equal whatever their charge and bond order. They are kept
+        apart from the exchanges, because a molecule with six phosphates has more than 100,000 of these."""
+        from rdkit import Chem
+
+        mol, graph, ends = self.ligands[self.substrate].mol, Chem.RWMol(), {}
+        for a in mol.GetAtoms():
+            if a.GetDegree() == 1 and a.GetSymbol() in "NOS":
+                ends.setdefault((a.GetNeighbors()[0].GetIdx(), a.GetSymbol()), []).append(a.GetIdx())
+        groups = [g for g in ends.values() if len(g) > 1]
+        rank = {i: k for g in groups for k, i in enumerate(g, 1)}
+        for a in mol.GetAtoms():
+            b = Chem.Atom(a.GetAtomicNum())
+            end = a.GetDegree() == 1 and a.GetSymbol() in "NOS"
+            b.SetIsotope(rank.get(a.GetIdx(), 1) if end else 10 + 5 * a.GetDegree() + a.GetTotalNumHs())
+            b.SetNoImplicit(True)
+            graph.AddAtom(b)
+        for b in mol.GetBonds():
+            graph.AddBond(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), Chem.BondType.SINGLE)
+        g = graph.GetMol()
+        lig = self.ligands[self.substrate]
+        fixed = [lig.names.index(lig.name(t.split("@", 1)[1])) for b in self.bonds for t in b
+                 if t.split("@", 1)[0] == self.substrate]
+        exchanges = [list(m) for m in g.GetSubstructMatches(g, uniquify=False, maxMatches=5000)]
+        return [m for m in exchanges if all(m[i] == i for i in fixed)], [x for x in groups if not set(x) & set(fixed)]
+
+    def placement_distances(self, model: dict, others: list[dict]) -> list[float]:
+        """RMSD (A) of the substrate between ``model`` and each of ``others``, after a fit of the CA atoms
+        within 10 A of the substrate, or of the whole protein if there are fewer than 4. Equal atoms and equal
+        chains may change places."""
+        lig, chain = self.ligands[self.substrate], self.ligand_chain[self.substrate]
+        exchanges, groups = self._substrate_symmetry()
+        single = [i for i in range(len(lig.names)) if not any(i in g for g in groups)]
+
+        def place(m):
+            return np.array([m[chain][0][1][n] for n in lig.names])
+
+        def alphas(m, c):
+            return np.array([r[1].get("CA", np.full(3, np.nan)) for r in m[c]])
+        x = place(model)
+        near = {k: np.flatnonzero((np.linalg.norm(alphas(model, c)[:, None] - x[None], axis=2) < 10).any(1))
+                for k, c in self.protein_chain.items()}
+        if sum(len(v) for v in near.values()) < 4:
+            near = {k: np.arange(len(alphas(model, c))) for k, c in self.protein_chain.items()}
+        goal = np.vstack([alphas(model, c)[near[k]] for k, c in self.protein_chain.items()])
+        out = []
+        for m in others:
+            y, found = place(m), []
+            for chains in self._same_chains():
+                p = np.vstack([alphas(m, chains[k])[near[k]] for k in self.protein_chain])
+                known = np.isfinite(p).all(1) & np.isfinite(goal).all(1)
+                pc, qc = p[known].mean(0), goal[known].mean(0)
+                u, _, vt = np.linalg.svd((p[known] - pc).T @ (goal[known] - qc))
+                r = vt.T @ np.diag([1, 1, np.sign(np.linalg.det(vt.T @ u.T))]) @ u.T
+                d = ((((y - pc) @ r.T + qc)[:, None] - x[None]) ** 2).sum(2)        # atoms of m, atoms of model
+                for s in exchanges:
+                    total = sum(d[s[i], i] for i in single)
+                    total += sum(min(sum(d[s[a], b] for a, b in zip(g, q)) for q in itertools.permutations(g)) for g in groups)
+                    found.append(float(np.sqrt(total / len(x))))
+            out.append(min(found))
+        return out
 
     def chain_contacts(self, model: dict) -> int:
         """Pairs of atoms of two protein chains closer than 2 A, without the sulfur pairs of disulfides."""

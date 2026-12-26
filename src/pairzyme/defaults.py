@@ -161,6 +161,10 @@ COFOLD_IN_LINE_TARGET_DEG = 160.0
 COFOLD_CLASH_A = 2.3
 """Heavy atoms of two molecules closer than this clash. Metal ions are not counted."""
 
+COFOLD_SPREAD_A = 1.0
+"""Largest median distance (Å, RMSD of the substrate after a fit of the pocket) between the chosen model and the free
+models. Above it, the predictions do not agree on the place of the substrate, and the model is not accepted."""
+
 COFOLD_SEEDS = (0, 1, 2, 3, 4)
 COFOLD_SAMPLES = 5
 

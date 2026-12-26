@@ -13,6 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- `mdflow-input` checks the windows of the restraints at the start. Before, a window that mdflow refuses, such as an angle above
+  180°, stopped the run only after the charges and the topology were made.
 - `mdflow-input` keeps mdflow's restrained NPT (`rest_pr`) and stepwise release (`pre_pr`) when restraints are given.
   Both stages were switched off, so the restraints ended with the equilibration. `restrained_production: false` in the spec
   gives the former behaviour. The production run itself is never restrained.

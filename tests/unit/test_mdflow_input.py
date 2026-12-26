@@ -1028,6 +1028,7 @@ def test_two_charge_methods_of_different_force_fields_stop(tmp_path):
     ({"components": [{"from": "X:1", "smiles": "CCO", "charges": 0}]}, "components\\[0\\].charges .* charge"),
     ({"components": [{"from": {"chain": "X", "resnum": 1}, "smiles": "CCO"}]}, "components\\[0\\].from.resnum"),
     ({"omit": [{"resi": "SO4"}]}, "omit\\[0\\].resi"),
+    ({"restraints": [{"atoms": ["A:12@O", "X:1@O1"], "rk2": 5}]}, "restraints\\[0\\].rk2"),
     ({"placed": {"source": "x", "citation": "y", "atoms": [{"select": {}, "adjust": {"donor": []}}]}},
      "placed.atoms\\[0\\].adjust.donor in the spec; did you mean donors"),
     ({"restrained-production": False}, "restrained-production in the spec; did you mean restrained_production")])
@@ -1146,3 +1147,22 @@ def test_output_says_which_stages_the_restraints_act_in(tmp_path, held):
     m = build_mdflow_input(spec, tmp_path / "out")
     for text in (m["restraint_stages"], (tmp_path / "out/system.yaml").read_text()):
         assert "The production run is not restrained" in text and ("equilibrate only" in text) is not held
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"atoms": ["A:12@O"]}, "needs 2 different atoms"),
+    ({"atoms": ["A:12@O", "A:12@O"], "r3": 3.0}, "needs 2 different atoms"),
+    ({"atoms": ["A:12@O", "X:1@O1", "X:1@C1"], "r3": 180}, "an angle needs r2, r3 and k"),
+    ({"atoms": ["A:12@O", "X:1@O1", "X:1@C1"], "r2": 150, "r3": 180, "r4": 181, "k": 20}, "no value above 180"),
+    ({"atoms": ["A:12@O", "X:1@O1"], "r2": 3.5, "r3": 3.0}, "r1 <= r2 <= r3 <= r4"),
+    ({"atoms": ["A:12@O", "X:1@O1"], "k": 0}, "k must be positive"),
+    ({"atoms": ["A:12@O", "X:1@O1"], "r2": 4.0}, "r1 <= r2 <= r3 <= r4"),
+    ({"atoms": ["A:12@O", "X:1@O1"], "r3": 3.0, "r4": 3.0}, "no force on one side"),
+    ({"atoms": ["A:12@O", "X:1@O1"], "r3": "3.0"}, "finite numbers")])
+def test_a_restraint_that_mdflow_refuses_stops_at_once(tmp_path, entry, message):
+    """mdflow reads the restraints only after the charges and the topology are made."""
+    spec = _spec(tmp_path, _protein() + _ligand_atoms("CCO", "ETH", "X", 1), [{"from": {"chain": "X"}, "smiles": "CCO"}],
+                 restraints=[entry])
+    with pytest.raises(ValueError, match=message):
+        build_mdflow_input(spec, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

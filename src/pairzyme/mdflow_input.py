@@ -30,6 +30,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1191,7 +1192,7 @@ _SPEC = {
                "atoms": [{"select": {**_SELECTOR, "near": _SELECTOR, "within": None},
                           "adjust": dict.fromkeys(("donors", "target", "min_other")),
                           **dict.fromkeys(("chain", "resseq", "name", "resname", "element"))}]},
-    "restraints": None,        # passed to mdflow, which checks the keys
+    "restraints": [dict.fromkeys(("atoms", "r1", "r2", "r3", "r4", "k", "comment"))],
     "restrained_production": None,
     "mdflow": None,            # merged into system.yaml; mdflow checks the keys
 }
@@ -1212,6 +1213,27 @@ def _check_keys(value, known, where: str = "") -> None:
             _check_keys(item, known[key], here)
 
 
+def _check_window(r: dict, where: str) -> None:
+    """The conditions that mdflow sets for r1..r4 and k. It reads them only after the topology is built."""
+    atoms, given = r.get("atoms") or [], {k: r[k] for k in ("r1", "r2", "r3", "r4", "k") if r.get(k) is not None}
+    if len(atoms) not in (2, 3) or len(set(atoms)) != len(atoms):
+        raise ValueError(f"{where} needs 2 different atoms (distance) or 3 (angle), got {atoms}")
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in given.values()):
+        raise ValueError(f"{where}: r1..r4 and k must be finite numbers, got {given}")
+    if len(atoms) == 3 and not {"r2", "r3", "k"} <= set(given):
+        raise ValueError(f"{where}: an angle needs r2, r3 and k (degrees, kcal/mol/rad^2)")
+    if len(atoms) == 3 and max(given[k] for k in ("r2", "r3", "r4") if k in given) > 180:
+        raise ValueError(f"{where}: an angle has no value above 180 degrees; leave out r4 for a window that ends at 180")
+    upper = given.get("r3", 3.2)            # below: the values that mdflow takes for what is left out
+    usual = {"r1": 0.0, "r4": 180.0} if len(atoms) == 3 else \
+        {"r1": 0.0, "r2": 0.5, "r3": 3.2, "r4": 8.0 if upper <= 5.0 else upper + 3.0, "k": 2.0}
+    r1, r2, r3, r4, k = ({**usual, **given}[x] for x in ("r1", "r2", "r3", "r4", "k"))
+    if not 0 <= r1 <= r2 <= r3 <= r4:
+        raise ValueError(f"{where} needs 0 <= r1 <= r2 <= r3 <= r4, got {r1}, {r2}, {r3}, {r4}")
+    if k <= 0 or r1 == r2 > 0 or (r3 == r4 and not (len(atoms) == 3 and r3 == 180)):
+        raise ValueError(f"{where} exerts no force on one side: k must be positive, r1 < r2 and r3 < r4")
+
+
 def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_components: bool = False,
                        amber_bin: Path | None = None) -> dict:
     spec_path = Path(spec_path)
@@ -1219,6 +1241,8 @@ def build_mdflow_input(spec_path: Path, out_dir: Path, *, parameterize_component
         raise ValueError(f"refusing populated output directory: {out_dir}")
     spec = yaml.safe_load(spec_path.read_text())
     _check_keys(spec, _SPEC)
+    for i, r in enumerate(spec.get("restraints") or []):
+        _check_window(r, f"restraints[{i}]")
     held = spec.get("restrained_production", True)
     if not isinstance(held, bool):
         raise ValueError(f"restrained_production must be true or false, not {held!r}: whether the stages rest_pr and "

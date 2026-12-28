@@ -1,6 +1,7 @@
 """Paths of least motion: the states, the exact choice, and the run from candidates to files."""
 import itertools
 import json
+from pathlib import Path
 
 import gemmi
 import numpy as np
@@ -150,6 +151,16 @@ def test_a_centre_that_changes_without_reacting_is_reported(cache):  # noqa: F81
     states = {"R": R, "P": R | {"ligands": [{"key": "S", "smiles": ALA.replace("@@", "@")}, R["ligands"][1]]}}
     path = ReactionPath(definition(states=states), cache / "mols")
     assert "configuration of atom(s) 2 differs between R and P" in path.warnings[0]
+
+
+def test_the_example_of_the_docs_is_valid(cache):  # noqa: F811
+    text = (Path(__file__).parents[2] / "docs" / "paths.md").read_text()
+    data = yaml.safe_load(text.split("```yaml")[1].split("```")[0])
+    data["proteins"][0].update(sequence="S" * 120)
+    path = ReactionPath(data, cache / "mols")
+    assert list(path.states) == ["R", "IM", "P"] and path.warnings == []
+    assert len(path.shared("R", "IM")) == len(path.shared("IM", "P")) == 13
+    assert pull.substrate_bond(path.states["IM"]) and not pull.substrate_bond(path.states["R"])
 
 
 # ---- choice

@@ -12,10 +12,11 @@ PairZyme is a reaction-aware multistate initializer for enzyme complexes. It tak
 | 2. Receptor + pocket | `predict` or `curate` | Predicts the complex with AF3 or Boltz, or curates an existing structure, and writes `receptor.pdb` and `pocket.json`. |
 | 3. R/P pair | `build` | Docks the seed state R with gnina, then places P from the R positions of the mapped atoms. |
 | 2–3 from the sequence | `cofold`, then `build` | Predicts R with its cofactors by Boltz-2 and accepts it only if the reacting atoms are in place. `build` places P. |
+| 2–3 for all states | `paths` | Builds R, intermediates and P separately with Boltz-2 and gnina, and chooses the combination along which the substrate moves least. |
 | 4. Validate | `validate` | Compares the ligand with its SMILES and counts clashes. |
 | 5. Handoff | `handoff` | Packages one complex with its atom mapping and sources as `candidate_for_review` or `rejected`. |
 
-Stage pages: [Atom mapping](atom_mapping.md) · [Structure prediction](structure_prediction.md) · [Co-folding](cofold.md) · [Receptor source modes](receptor_modes.md) · [Docking](docking.md) · [Validation and handoff](validation_and_handoff.md).
+Stage pages: [Atom mapping](atom_mapping.md) · [Structure prediction](structure_prediction.md) · [Co-folding](cofold.md) · [Paths of least motion](paths.md) · [Receptor source modes](receptor_modes.md) · [Docking](docking.md) · [Validation and handoff](validation_and_handoff.md).
 
 ## One-command pipeline: `run`
 

@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `cofold` predicts the reactant complex from the sequence and the reacting atoms with Boltz-2. A model fits if it has
   the reactive geometry, the stereochemistry of the SMILES and no clash. If no free model fits, Boltz-2 runs again with
   restraints from RGI-toolkit. The model is accepted if the free models agree with it on the place of the substrate.
+- `paths` builds the complex of every state of a reaction from restrained Boltz-2 models and gnina poses, and chooses the
+  combination along which the substrate moves least. It also writes paths through other places. The substrate may be bonded
+  to the protein in some of the states.
 
 ### Changed
 
@@ -35,6 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- The restrained stage of `cofold` holds the `bonds` between a ligand and the protein at their length. The overlap term kept
+  the two atoms 2.5 Å apart.
 - Docking gives the receptor atoms their hydrogen-bond roles before gnina scores it. The receptor had no hydrogens, so the N–H
   groups of the backbone, Lys and Arg were scored as acceptors, not as donors. Standard residues now follow their names (Asp
   and Glu ionised, Lys and Arg protonated) or the hydrogens in the file. The acids of other molecules are ionised unless the

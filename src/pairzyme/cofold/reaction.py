@@ -172,9 +172,11 @@ class Reaction:
         unknown = set(data) - _KEYS
         if unknown:
             raise DefinitionError(f"unknown key(s) {sorted(unknown)}; known: {sorted(_KEYS)}")
-        for key in ("case", "proteins", "ligands", "contacts"):
+        for key in ("case", "proteins", "ligands"):
             if not data.get(key):
                 raise DefinitionError(f"the definition needs {key}")
+        if not data.get("contacts") and not data.get("bonds"):
+            raise DefinitionError("the definition needs contacts, or bonds to the protein")
         self.data = data
         self.case = str(data["case"])
         keys = [x["key"] for x in [*data["proteins"], *data["ligands"]]]
@@ -189,7 +191,7 @@ class Reaction:
         self.ligands = {d["key"]: Ligand(d, substrate, dictionary) for d in data["ligands"]}
         self.ligand_chain = {k: next(letters) for k in self.ligands}
         self.substrate = substrate or next(iter(self.ligands))
-        self.contacts = [dict(c) for c in data["contacts"]]
+        self.contacts = [dict(c) for c in data.get("contacts") or []]
         self.angles = [dict(a) for a in data.get("angles") or []]
         self.bonds = data.get("bonds") or []       # [["P@3", "B:T502@N"]]: a group of the enzyme written as a ligand
         for c in self.contacts:
@@ -421,8 +423,15 @@ class Reaction:
 
     def check(self, model: dict) -> dict:
         """Conditions that ``model`` (see `read_model`) misses, the measured values, clashes and the chain order."""
-        first, rows = self.protein_chain, []
         clashes, nearest = self.clashes(model)
+        missed, text, chains = min(self.chain_orders(model), key=lambda r: r[:2])
+        stereo = self.wrong_stereo(model)
+        return {"missed": missed, "geometry": text, "clashes": clashes, "closest_contact_A": round(nearest, 2),
+                "wrong_stereo": stereo, "chains": chains, "ok": missed == 0 and clashes == 0 and not stereo}
+
+    def chain_orders(self, model: dict) -> list[tuple[int, str, dict[str, str]]]:
+        """(conditions missed, measured values, chain of every protein) for each order of the equal chains."""
+        first, rows = self.protein_chain, []
         try:
             for chains in self._same_chains():
                 self.protein_chain = chains
@@ -430,10 +439,7 @@ class Reaction:
                 rows.append((missed, text, chains))
         finally:
             self.protein_chain = first
-        missed, text, chains = min(rows, key=lambda r: r[:2])
-        stereo = self.wrong_stereo(model)
-        return {"missed": missed, "geometry": text, "clashes": clashes, "closest_contact_A": round(nearest, 2),
-                "wrong_stereo": stereo, "chains": chains, "ok": missed == 0 and clashes == 0 and not stereo}
+        return rows
 
     def _geometry(self, model: dict) -> tuple[int, str]:
         def xyz(t):
@@ -508,7 +514,7 @@ class Reaction:
         for chain, x in atoms:
             if chain in ligand_chains:
                 d = np.linalg.norm(xyz - x, axis=1)[molecule != joined.get(chain, chain)]
-                nearest = min(nearest, float(d.min()))
+                nearest = min(nearest, float(d.min(initial=99.0)))
                 n += int((d < COFOLD_CLASH_A).sum())
         return n, nearest
 

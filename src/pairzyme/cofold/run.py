@@ -198,20 +198,20 @@ def _molecule(lig, residue: dict[str, np.ndarray]):
     return Chem.AddHs(mol, addCoords=True), list(names)
 
 
-def write_complex(rx: Reaction, chosen: dict, out_dir: Path) -> dict:
-    """``complex_R.pdb`` with the author's residue numbers, ``components.json`` and ``pocket.json``."""
+def write_model(rx: Reaction, model: dict, chains: dict[str, str], pdb: Path, label: str) -> dict:
+    """A model as a PDB file with the author's residue numbers and the hydrogens of the ligands.
+
+    Returns the chain names, the table of its molecules, their checks, and the atoms of the substrate."""
     from rdkit import Chem
 
     from ..docking.assembly import Component, _component_table, _names, _pdb_name, write_state
     from ..validation.structure_check import validate_component
 
-    out_dir.mkdir(exist_ok=True)
-    model = read_model(Path(chosen["model"]))
     chain = _output_chains(rx)
     lines, serial = [], 0
     for key, p in rx.proteins.items():
         modified = {x["index"] for x in p.get("modifications") or []}
-        for i, (resname, xyz, elements) in enumerate(model[chosen["chains"][key]], 1):
+        for i, (resname, xyz, elements) in enumerate(model[chains[key]], 1):
             if len(resname) > 3:
                 raise RuntimeError(f"residue name {resname} does not fit a PDB file")
             record = "HETATM" if i in modified else "ATOM  "
@@ -240,16 +240,10 @@ def write_complex(rx: Reaction, chosen: dict, out_dir: Path) -> dict:
         taken.add(resname)
         atom_names = _names(mol, {i: n for i, n in enumerate(names)} if lig.kind == "ccd" else None)
         parts.append((Component(mol, Chem.MolToSmiles(Chem.RemoveHs(mol)), maps, resname, chain[key], 1, atom_names,
-                                in_receptor=True, label=f"{key}, {chosen['model']}"),
+                                in_receptor=True, label=f"{key}, {label}"),
                       mol.GetConformer().GetPositions()))
-    out = write_state("\n".join(lines) + "\n", parts, out_dir / "complex_R.pdb")
+    out = write_state("\n".join(lines) + "\n", parts, pdb)
     components = [c for c, _ in parts]
-    (out_dir / "components.json").write_text(json.dumps({"R": _component_table(components)}, indent=2) + "\n")
-    substrate = parts[list(rx.ligands).index(rx.substrate)][1]
-    size = np.maximum(np.ptp(substrate, axis=0) + 12.0, 20.0)
-    (out_dir / "pocket.json").write_text(json.dumps(
-        {"pocket_center": [round(float(v), 3) for v in substrate.mean(0)],
-         "pocket_size": [round(float(v), 3) for v in size]}, indent=2) + "\n")
     # not checked: a group of the enzyme written as a ligand, whose bond to the protein would count as a clash, and a
     # molecule with a metal, whose bonds a PDB file cannot express
     joined = {chain[a.split("@")[0]] for a, _ in rx.bonds}
@@ -259,8 +253,21 @@ def write_complex(rx: Reaction, chosen: dict, out_dir: Path) -> dict:
             checks.append({"residue": c.residue, "smiles": c.smiles, "ok": None, "failed": {}})
         else:
             checks.append(validate_component(out, c.smiles, c.residue))
-    return {"pdb": str(out), "components_json": str(out_dir / "components.json"),
-            "pocket_json": str(out_dir / "pocket.json"), "chains": chain, "checks": checks}
+    return {"pdb": str(out), "chains": chain, "checks": checks, "components": _component_table(components),
+            "substrate": parts[list(rx.ligands).index(rx.substrate)][1]}
+
+
+def write_complex(rx: Reaction, chosen: dict, out_dir: Path) -> dict:
+    """``complex_R.pdb`` with the author's residue numbers, ``components.json`` and ``pocket.json``."""
+    out_dir.mkdir(exist_ok=True)
+    made = write_model(rx, read_model(Path(chosen["model"])), chosen["chains"], out_dir / "complex_R.pdb", chosen["model"])
+    (out_dir / "components.json").write_text(json.dumps({"R": made["components"]}, indent=2) + "\n")
+    size = np.maximum(np.ptp(made["substrate"], axis=0) + 12.0, 20.0)
+    (out_dir / "pocket.json").write_text(json.dumps(
+        {"pocket_center": [round(float(v), 3) for v in made["substrate"].mean(0)],
+         "pocket_size": [round(float(v), 3) for v in size]}, indent=2) + "\n")
+    return {"pdb": made["pdb"], "components_json": str(out_dir / "components.json"),
+            "pocket_json": str(out_dir / "pocket.json"), "chains": made["chains"], "checks": made["checks"]}
 
 
 def summary(result: dict) -> str:
@@ -289,4 +296,4 @@ def summary(result: dict) -> str:
     return "\n".join(out + [f"warning: {w}" for w in result["warnings"]])
 
 
-__all__ = ["DefinitionError", "boltz_python", "choose", "cofold", "predict", "summary", "write_complex"]
+__all__ = ["DefinitionError", "boltz_python", "choose", "cofold", "predict", "summary", "write_complex", "write_model"]

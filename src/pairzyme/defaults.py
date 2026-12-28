@@ -172,3 +172,26 @@ IONIC_RADII_A = {11: 1.02, 12: 0.72, 19: 1.38, 20: 1.00, 25: 0.83, 26: 0.78, 27:
                  48: 0.95}
 """Effective ionic radii of six-coordinate metal ions by atomic number (Shannon 1976, doi:10.1107/S0567739476001551).
 They replace the van der Waals radii in the overlap term, which would push ligands off a metal."""
+
+# --- paths of least motion (paths/) ---
+PATHS_BOLTZ_SEEDS = (0, 1, 2, 3, 4)
+"""One restrained model of Boltz-2 per seed and state. Each is also a receptor for docking."""
+
+PATHS_DOCK_SEEDS = 2
+PATHS_DOCK_MODES = 50
+"""Docking per receptor: each seed runs once without and once with the attraction between the reacting atoms, so that
+five receptors give up to 1,000 poses."""
+
+PATHS_DOCKED_COST_A = 0.25
+"""Added to the total shift of a path (Å) for every docked pose in it, so that the models of Boltz-2 are preferred.
+Chosen with 30 reactions of known structure from 0, 0.25, 0.5, 1 and 2 Å."""
+
+PATHS_STEP_LIMIT_A = 3.0
+"""Largest shift of the substrate in one step. In 257 of 262 enzymes with crystal structures of both sides and the
+ligands in one site, the shared atoms move less."""
+
+PATHS_APART_A = 2.0
+"""Two places of the substrate count as different from this RMSD (Å) on."""
+
+PATHS_KEEP = 8
+"""Paths that are written: the one with the smallest total and up to seven through other places."""

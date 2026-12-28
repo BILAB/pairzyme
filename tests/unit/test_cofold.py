@@ -269,14 +269,16 @@ def test_carbon_centres_of_a_metal_complex_are_checked(cache, tmp_path):
 def test_names_that_do_not_fit_the_bonds_stop_the_run(cache, tmp_path):
     rx = Reaction(definition(), cache / "mols")
     atoms = read_model(model(rx, tmp_path / "m_model_0.cif"))
-    rx.check_names(atoms)
+    good = read_model(tmp_path / "m_model_0.cif")
+    assert rx.fit_names([atoms]) == [True]
     residue = atoms[rx.ligand_chain["S"]][0][1]
     names = list(residue)
     residue.update(dict(zip(names, [residue[n] for n in names[3:] + names[:3]])))
     for n in names[:3]:
         residue[n] = residue[n] + 5.0 * names.index(n)
     with pytest.raises(RuntimeError, match="same RDKit version"):
-        rx.check_names(atoms)
+        rx.fit_names([atoms, atoms])
+    assert rx.fit_names([good, atoms]) == [True, False]          # the names fit in one model, so the other is distorted
 
 
 # ---- inputs

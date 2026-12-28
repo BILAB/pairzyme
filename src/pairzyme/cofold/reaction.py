@@ -614,8 +614,16 @@ class Reaction:
                    for a, b in itertools.combinations(range(len(chains)), 2)
                    for i, near in enumerate(trees[a].query_ball_tree(trees[b], 2.0)) for j in near)
 
-    def check_names(self, model: dict) -> None:
-        """Stop if the atom names of a ligand do not fit its bonds: the restraints would hold other atoms."""
+    def fit_names(self, models: list[dict]) -> list[bool]:
+        """Whether the ligands of each model have the bonds of the definition. Names of another RDKit version are wrong in
+        every model, and the restraints then hold other atoms, so stop if no model fits; a single one is distorted."""
+        wrong = [self._wrong_bonds(m) for m in models]
+        if wrong and all(wrong):
+            raise RuntimeError(f"{wrong[0]}. Boltz-2 names the atoms by their RDKit rank; "
+                               "use the same RDKit version in both environments, or more seeds if the model is distorted")
+        return [not w for w in wrong]
+
+    def _wrong_bonds(self, model: dict) -> str:
         for key, lig in self.ligands.items():
             residue = model.get(self.ligand_chain[key], [(None, {}, {})])[0]
             missing = [n for n in lig.names if n not in residue[1]]
@@ -623,9 +631,8 @@ class Reaction:
                      if not missing and np.linalg.norm(residue[1][lig.names[b.GetBeginAtomIdx()]]
                                                        - residue[1][lig.names[b.GetEndAtomIdx()]]) > 2.8]
             if (missing and len(missing) == len(lig.names)) or len(wrong) > max(1, lig.mol.GetNumBonds() // 10):
-                raise RuntimeError(f"ligand {key}: the atom names in the model do not fit its bonds "
-                                   f"({', '.join((missing or wrong)[:5])}). Boltz-2 names the atoms by their RDKit rank; "
-                                   "use the same RDKit version in both environments")
+                return f"ligand {key}: the atom names in the model do not fit its bonds ({', '.join((missing or wrong)[:5])})"
+        return ""
 
 
 def read_model(path: Path) -> dict:

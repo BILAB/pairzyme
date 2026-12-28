@@ -121,13 +121,15 @@ def cofold(config: Path, out_dir: Path, *, python: Path | None = None, cache: Pa
         python = boltz_python(python)
         extra = (*(("--use_msa_server",) if msa_server else ()), *extra)
         for stage, restrained in STAGES:
-            rows = []
-            for seed in seeds:
-                for model in predict_fn(documents[stage], out_dir / stage / f"seed{seed}", seed, samples, python=python,
-                                        cache=cache, restrained=restrained, extra=extra):
-                    atoms = read_model(model)
-                    rx.check_names(atoms)
-                    rows.append({"model": str(model), "seed": seed, "confidence": _confidence(model), **rx.check(atoms)})
+            made = [(seed, model, read_model(model)) for seed in seeds
+                    for model in predict_fn(documents[stage], out_dir / stage / f"seed{seed}", seed, samples, python=python,
+                                            cache=cache, restrained=restrained, extra=extra)]
+            rows = [{"model": str(model), "seed": seed, "confidence": _confidence(model), **rx.check(atoms)}
+                    for seed, model, atoms in made]
+            for row, whole in zip(rows, rx.fit_names([atoms for *_, atoms in made])):
+                if not whole:
+                    row["ok"] = False
+                    warnings.append(f"the {stage} model of seed {row['seed']} has a distorted ligand and was not used: {row['model']}")
             found = choose(rows, lambda row: write_complex(rx, row, spare))
             result["stages"][stage] = {"models": len(rows), "fit": sum(r["ok"] for r in rows), "rows": rows}
             if found:

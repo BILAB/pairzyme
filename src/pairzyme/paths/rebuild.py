@@ -50,7 +50,7 @@ def _add_like(given, wanted, shared: list[str], frame, threads: int) -> int:
             break
     names = [wanted.lig.numbers[n] for n in shared]
     jobs = []
-    for k, model in enumerate(wanted.models):
+    for k, model in wanted.receptors():
         _, turn, shift = frame.fit(wanted.rx, model, wanted.atoms(model[wanted.own][0][1]))
         for x in spots:                                      # from the common frame into that of the receptor
             jobs += [(k, m) for m in shaped_like(wanted.lig.state, wanted.lig.state_names, dict(zip(names, (x - shift) @ turn)), _SHAPES)]

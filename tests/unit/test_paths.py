@@ -289,6 +289,23 @@ def test_a_missing_link_is_built_like_the_neighbour_and_marked(cache, tmp_path, 
     assert "rebuilt" in (tmp_path / "out/P/candidates.tsv").read_text()
 
 
+def test_a_distorted_model_is_left_out(cache, tmp_path, monkeypatch):  # noqa: F811
+    """The most confident model of R has torn bonds. It is no candidate, no receptor and not the common frame."""
+    fit = Reaction.fit_names
+
+    def torn(rx, models):
+        if rx.case.endswith("-R"):
+            for x in models[0][rx.ligand_chain["S"]][0][1].values():
+                x *= 4.0
+        return fit(rx, models)
+    monkeypatch.setattr(Reaction, "fit_names", torn)
+    result, calls = runs(cache, tmp_path, {"R": [(0, 0, 0), (0, 0.1, 0)], "P": [(0, 0, 0), (0, -6, 0)]}, {"R": [(0, 0, 0)], "P": []})
+    assert [c[:2] for c in calls] == [("R", "dock1"), ("P", "dock0"), ("P", "dock1")]
+    assert result["paths"][0]["states"]["R"]["id"] == 1 and result["states"]["R"]["ready"]["boltz"] == 1
+    assert "R: the model of seed 0 has a distorted ligand and was not used" in result["warnings"]
+    assert (tmp_path / "out/R/candidates.tsv").read_text().splitlines()[1].split("\t")[4] == "0"
+
+
 def test_a_large_motion_leaves_the_choice_open(cache, tmp_path):  # noqa: F811
     result, _ = runs(cache, tmp_path, {"R": [(0, 0, 0), (0, -6, 0)], "P": [(0, -6, 0), (0, -6, 0)]},
                      {"R": [(0, 0.5, 0)], "P": []}, definition(large_motion=True))

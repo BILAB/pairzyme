@@ -145,17 +145,17 @@ class _State:
         self.name, self.rx, self.folder = name, rx, folder
         self.models = [read_model(m) for m in models]
         self.files = [str(m) for m in models]
-        for m in self.models:
-            rx.check_names(m)
+        self.whole = rx.fit_names(self.models)     # a distorted model is neither a candidate nor a receptor
         self.confidence = [_confidence(m) for m in models]
         self.rows: list[dict] = []
-        self.notes: list[str] = []                 # for the warnings of the result
+        self.notes = [f"{name}: the model of seed {s} has a distorted ligand and was not used"     # for the warnings
+                      for s, w in zip(seeds, self.whole) if not w]
         self.own, self.lig = rx.ligand_chain[rx.substrate], rx.ligands[rx.substrate]
         for k, m in enumerate(self.models):
             self._add(k, m[self.own][0][1], "boltz", seeds[k], self.confidence[k])
         self.docked = []
         run = dock_fn or pull.dock
-        for k, m in enumerate(self.models):
+        for k, m in self.receptors():
             poses = run(rx, m, folder / f"dock{k}", seeds=[100 * k + 42 + i for i in range(dock_seeds)], modes=dock_modes,
                         exhaustiveness=8, threads=threads)
             for p in poses:
@@ -177,8 +177,14 @@ class _State:
         model = self.with_substrate(k, xyz)
         row = {"id": len(self.rows), "source": source, "model": k, "seed": seed, "score": score, "xyz": xyz, "pose": pose,
                **self.rx.check(model), "bond_ok": self._bonds(model)}
-        row["ok"] = row["ok"] and row["bond_ok"]
+        row["ok"] = row["ok"] and row["bond_ok"] and self.whole[k]
         self.rows.append(row)
+
+    def receptors(self) -> list[tuple[int, dict]]:
+        return [(k, m) for k, m in enumerate(self.models) if self.whole[k]]
+
+    def most_confident(self) -> dict:
+        return max(self.receptors(), key=lambda r: self.confidence[r[0]])[1]
 
     def with_substrate(self, k: int, xyz: dict) -> dict:
         name, _, elements = self.models[k][self.own][0]
@@ -341,8 +347,7 @@ class _Frame:
 
     def __init__(self, states: list[_State]):
         first = states[0]
-        k = int(np.argmax(first.confidence))
-        self.model = first.models[k]
+        self.model = first.most_confident()
         self.chains = min(first.rx.chain_orders(self.model), key=lambda r: r[:2])[2]
         self.keys = list(first.rx.proteins)
         substrate = first.atoms(self.model[first.own][0][1])
@@ -350,7 +355,7 @@ class _Frame:
         self.near: dict[str, set[int]] = {key: set() for key in self.keys}
         self._add(self.model, self.chains, substrate)
         for s in states[1:]:                       # residues around the substrate in any state
-            m = s.models[int(np.argmax(s.confidence))]
+            m = s.most_confident()
             x = s.atoms(m[s.own][0][1])
             self._add(m, self.fit(s.rx, m, x)[0], x)
 

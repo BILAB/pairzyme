@@ -39,6 +39,10 @@ def restraints(rx: Reaction) -> dict:
         else:
             entry["flat-bottomed"] = {"target_angle1": 85.0, "target_angle2": 115.0}
         angles.append(entry)
+    for a, b in rx.bonds:                # Boltz-2 gets the bond as well, but does not hold its length
+        length = rx.bond_length(a, b)
+        distances.append({"atom_selection1": _select(rx, a), "atom_selection2": _select(rx, b),
+                          "flat-bottomed": {"target_distance1": round(0.96 * length, 3), "target_distance2": round(1.04 * length, 3)}})
     for n, (centre, source, x, y, sign) in enumerate(rx.faces()):
         custom.append({
             "name": f"face{n}",

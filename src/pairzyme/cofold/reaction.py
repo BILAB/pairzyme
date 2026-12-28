@@ -259,6 +259,21 @@ class Reaction:
             raise DefinitionError(f"atom {t}: there is no ligand {where}")
         return self.ligand_chain[where], 1, self.ligands[where].name(name)
 
+    def bond_length(self, a: str, b: str) -> float:
+        """Usual length (A) of a single bond between two atoms: the sum of their covalent radii."""
+        from rdkit import Chem
+
+        table = Chem.GetPeriodicTable()
+
+        def radius(t):
+            chain, _, name = self.atom(t)
+            for key, c in self.ligand_chain.items():
+                if c == chain:
+                    lig = self.ligands[key]
+                    return table.GetRcovalent(lig.mol.GetAtomWithIdx(lig.names.index(name)).GetAtomicNum())
+            return table.GetRcovalent("Se" if name == "SE" else name[0])
+        return radius(a) + radius(b)
+
     def contact_kind(self, c: dict) -> str:
         """The key of the distance limits: a hydrogen abstraction depends on what takes the hydrogen."""
         if c["type"] != "hat":

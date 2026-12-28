@@ -1,6 +1,7 @@
 """Build candidates of every state, keep those that can react, and choose the path of least motion."""
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -23,6 +24,7 @@ from ..defaults import (
     PATHS_STEP_LIMIT_A,
 )
 from .definition import ReactionPath
+from .rebuild import rebuild
 from .select import Layer, least_motion, pair_shift
 
 log = logging.getLogger(__name__)
@@ -37,7 +39,7 @@ def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache
                dock_modes: int = PATHS_DOCK_MODES, docked_cost: float = PATHS_DOCKED_COST_A,
                step_limit: float = PATHS_STEP_LIMIT_A, apart: float = PATHS_APART_A, keep: int = PATHS_KEEP,
                threads: int = 8, msa_server: bool = False, stop_after: str | None = None,
-               extra: tuple[str, ...] = (), predict_fn=predict, dock_fn=None) -> dict:
+               extra: tuple[str, ...] = (), predict_fn=predict, dock_fn=None, rebuild_fn=rebuild) -> dict:
     """Write ``result.json``, one ``candidates.tsv`` per state and one directory per path into ``out_dir``.
 
     ``stop_after`` is ``prepare`` (inputs), ``predict`` (Boltz-2) or None. Finished parts are not computed again."""
@@ -91,6 +93,16 @@ def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache
             result["states"][s.name]["written"] = s.write_places(out_dir / f"places_{s.name}", apart, keep)
         return _save(result, out_dir)
     chosen = _choose(path, states, out_dir, docked_cost, step_limit, apart, keep)
+    if not chosen and any(s.ready() for s in states.values()):
+        reason, added = _reason(path, states, step_limit), rebuild_fn(path, states, frame, step_limit, threads)
+        if added:
+            chosen = _choose(path, states, out_dir, docked_cost, step_limit, apart, keep)
+            for name in added:
+                states[name].write_table()
+                result["states"][name] = states[name].summary()
+        if chosen:
+            result["warnings"].append(f"{reason}. The candidates of {', '.join(added)} were built again like those of the "
+                                      "neighbouring state (source: rebuilt), so a small shift is no evidence for them")
     result["paths"] = chosen
     result["status"] = "found" if chosen else "no_path"
     if not chosen:
@@ -128,10 +140,15 @@ class _State:
                 self._add(k, p["xyz"], "pulled" if p["pull"] else "docked", p["seed"], p["score"], p)
         fine = [r for r in self.rows if r["ok"] and r["source"] == "pulled"]
         if fine and dock_fn is None:             # the score of the search holds the attraction
+            kept = folder / "scores.json"
+            known = json.loads(kept.read_text()) if kept.exists() else {}
             with ThreadPoolExecutor(max(1, threads)) as pool:
-                scores = pool.map(lambda r: pull.plain_score(folder / f"dock{r['model']}", r["pose"]), fine)
-                for r, v in zip(fine, scores):
-                    r["score"] = v
+                missing = [r for r in fine if str(r["id"]) not in known]
+                for r, v in zip(missing, pool.map(lambda r: pull.plain_score(folder / f"dock{r['model']}", r["pose"]), missing)):
+                    known[str(r["id"])] = v
+            kept.write_text(json.dumps(known))
+            for r in fine:
+                r["score"] = known[str(r["id"])]
 
     def _add(self, k: int, xyz: dict, source: str, seed: int, score: float, pose: dict | None = None) -> None:
         model = self.with_substrate(k, xyz)
@@ -147,14 +164,9 @@ class _State:
     def _bonds(self, model: dict) -> bool:
         """The bonds to the protein that the state has are formed, and a bonded substrate does not overlap the rest of
         the protein (`Reaction.clashes` counts it as a part of the protein)."""
-        from rdkit import Chem
-
-        table = Chem.GetPeriodicTable()
         for a, b in self.rx.bonds:
             (c, i, n), (d, j, m) = self.rx.atom(a), self.rx.atom(b)
-            (_, x, e), (_, y, f) = model[c][i - 1], model[d][j - 1]
-            reach = sum(table.GetRcovalent(z.capitalize()) for z in (e[n], f[m]))
-            if np.linalg.norm(x[n] - y[m]) > _BOND_STRETCH * reach:
+            if np.linalg.norm(model[c][i - 1][1][n] - model[d][j - 1][1][m]) > _BOND_STRETCH * self.rx.bond_length(a, b):
                 return False
             if self.own in (c, d):
                 chain, place = (d, j) if c == self.own else (c, i)
@@ -175,9 +187,8 @@ class _State:
 
     def exchanges(self) -> list[tuple[int, ...]]:
         """The exchanges of equal atoms, as positions in `numbers`."""
-        import itertools
-
         full, groups = self.rx._substrate_symmetry()
+        full = [m for m in full if _same_hand(self.lig.mol, m)]
         at = {self.lig.names.index(self.lig.numbers[n]): k for k, n in enumerate(self.numbers())}
         out = []
         for m in full:
@@ -196,6 +207,8 @@ class _State:
     def place(self, frame: "_Frame") -> None:
         """Move every candidate that can react into the common frame, with the chains in the order that fits it."""
         for r in self.ready():
+            if "place" in r:
+                continue
             model = self.with_substrate(r["model"], r["xyz"])
             r["chains"], r["turn"], r["shift"] = frame.fit(self.rx, model, self.atoms(r["xyz"]))
             r["place"] = self.atoms(r["xyz"]) @ r["turn"].T + r["shift"]
@@ -228,7 +241,7 @@ class _State:
 
     def summary(self) -> dict:
         count = {s: [sum(r["source"] == s for r in self.rows), sum(r["source"] == s for r in self.ready())]
-                 for s in ("boltz", "docked", "pulled")}
+                 for s in ("boltz", "docked", "pulled", "rebuilt")}
         return {"models": self.files, "candidates": {s: n for s, (n, _) in count.items()},
                 "ready": {s: n for s, (_, n) in count.items()}, "table": str(self.folder / "candidates.tsv")}
 
@@ -238,6 +251,25 @@ class _State:
             lines.append("\t".join(str(int(r[c]) if isinstance(r[c], (bool, np.bool_)) else
                                        ",".join(r[c]) if isinstance(r[c], list) else r[c]) for c in _COLUMNS))
         (self.folder / "candidates.tsv").write_text("\n".join(lines) + "\n")
+
+
+def _same_hand(mol, exchange: list[int]) -> bool:
+    """False if the exchange turns a stereocentre into its mirror image: the two sides of tropinone are not equal."""
+    from rdkit import Chem
+
+    def sense(i: int, order: list[int]) -> int:
+        a = mol.GetAtomWithIdx(i)
+        given = [b.GetOtherAtomIdx(i) for b in a.GetBonds()]
+        swaps = sum(order.index(p) > order.index(q) for p, q in itertools.combinations(given, 2))
+        return (1 if a.GetChiralTag() == Chem.ChiralType.CHI_TETRAHEDRAL_CW else -1) * (-1) ** swaps
+    for a in mol.GetAtoms():
+        i, near = a.GetIdx(), [n.GetIdx() for n in a.GetNeighbors()]
+        other = mol.GetAtomWithIdx(exchange[i])
+        if Chem.ChiralType.CHI_UNSPECIFIED in (a.GetChiralTag(), other.GetChiralTag()):
+            continue
+        if sense(i, near) != sense(exchange[i], [exchange[n] for n in near]):
+            return False
+    return True
 
 
 class _Frame:
@@ -369,7 +401,8 @@ def summary(result: dict) -> str:
     out = []
     for name, s in result["states"].items():
         out.append(f"{name}: {sum(s['ready'].values())} of {sum(s['candidates'].values())} candidates can react "
-                   f"(Boltz-2 {s['ready']['boltz']}, docking {s['ready']['docked'] + s['ready']['pulled']})")
+                   f"(Boltz-2 {s['ready']['boltz']}, docking {s['ready']['docked'] + s['ready']['pulled']}"
+                   + (f", rebuilt {s['ready']['rebuilt']})" if s["candidates"]["rebuilt"] else ")"))
     for p in result["paths"]:
         out.append(f"path {p['path']}: total {p['total_A']:.2f} A; " + ", ".join(f"{k} {v:.2f} A" for k, v in p["shifts_A"].items())
                    + "; " + ", ".join(f"{n} {m['source']} {m['id']}" for n, m in p["states"].items()))

@@ -326,9 +326,7 @@ class Attraction:
         self.scoring = str(folder / "pull.txt")
 
     def tagged(self, lines: list[str], names: dict[int, str]) -> str:
-        """The substrate with the tags on its reacting atoms."""
-        return "\n".join(f"{x[:77]}{self.ligand_tag[names[int(x[6:11])]]:<2s}"
-                         if _is_atom(x) and names.get(int(x[6:11])) in self.ligand_tag else x for x in lines) + "\n"
+        return _tagged(lines, names, self.ligand_tag)
 
 
 # --------------------------------------------------------------------------- docking
@@ -463,10 +461,12 @@ class _Tethered:
 
     def read(self, path: Path) -> list[dict]:
         """The poses with the atoms in the order of the substrate; Open Babel writes them in another one."""
-        from rdkit import Chem
+        from rdkit import Chem, rdBase
 
         want, out = self._senses(self.xyz), []
-        for m in Chem.SDMolSupplier(str(path), removeHs=False, sanitize=False):
+        with rdBase.BlockLogs():                # Open Babel marks the file as 2D
+            poses = [m for m in Chem.SDMolSupplier(str(path), removeHs=False, sanitize=False) if m]
+        for m in poses:
             x = m.GetConformer().GetPositions()
             ways = m.GetSubstructMatches(self.skeleton, uniquify=False, maxMatches=5000)
             if not ways:
@@ -498,6 +498,32 @@ def plain_score(folder: Path, pose: dict) -> float:
     return _score("\n".join(lines) + "\n", Path(folder) / "receptor.pdbqt", box)
 
 
+def settle(rx, folder: Path, mol) -> tuple[dict[str, np.ndarray], float]:
+    """Minimize a shape of the substrate, given in the frame of the receptor that `dock` used in ``folder``.
+
+    The attraction between the reacting atoms acts here too. Returns the heavy atoms by name and the score with it."""
+    folder = Path(folder)
+    setup = json.loads((folder / "poses.json").read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        given, out = Path(tmp) / "in.pdbqt", Path(tmp) / "out.pdbqt"
+        names = write_ligand(mol, list(rx.ligands[rx.substrate].state_names), given)
+        extra, receptor = ["--no_gpu"], folder / "receptor.pdbqt"
+        if setup["tags"]:
+            given.write_text(_tagged(given.read_text().splitlines(), names, setup["tags"]))
+            extra += ["--custom_atoms", str(folder / "atoms.txt"), "--custom_scoring", str(folder / "pull.txt")]
+            receptor = folder / "receptor_tagged.pdbqt"
+        run_gnina(receptor, given, out, **setup["box"], cpu=1, minimize=True, extra_args=extra)
+        text = out.read_text()
+    xyz = {names[int(x[6:11])]: _xyz(x) for x in text.splitlines() if _is_atom(x) and int(x[6:11]) in names}
+    return xyz, float(re.search(r"REMARK\s+(?:VINA RESULT:|minimizedAffinity)\s+([-\d.]+)", text)[1])
+
+
+def _tagged(lines: list[str], names: dict[int, str], tags: dict[str, str]) -> str:
+    """The PDBQT of the substrate with the tags on its reacting atoms."""
+    return "\n".join(f"{x[:77]}{tags[names[int(x[6:11])]]:<2s}" if _is_atom(x) and names.get(int(x[6:11])) in tags else x
+                     for x in lines) + "\n"
+
+
 def dock(rx, model: dict, folder: Path, *, seeds: list[int], modes: int, exhaustiveness: int, threads: int) -> list[dict]:
     """Poses in one receptor: every seed once without and once with the attraction. A finished folder is read again.
     A substrate with a bond to the protein is docked with that bond instead, for as many poses.
@@ -517,6 +543,7 @@ def dock(rx, model: dict, folder: Path, *, seeds: list[int], modes: int, exhaust
         names.update({x.path.stem: x.names for x in job.tethered} if job.bond else {})
         part = kept.with_suffix(".part")
         part.write_text(json.dumps({"settings": settings, "box": job.box, "names": names,
+                                    "tags": job.pull.ligand_tag if job.pull else {},
                                     "poses": [p for run in runs for p in run]}))
         part.replace(kept)
     data = json.loads(kept.read_text())

@@ -14,7 +14,7 @@ from pairzyme.cli import cli
 from pairzyme.cofold.reaction import DefinitionError, Reaction, read_model
 from pairzyme.docking import pull
 from pairzyme.paths.definition import ReactionPath
-from pairzyme.paths.run import find_paths, summary
+from pairzyme.paths.run import _same_hand, find_paths, summary
 from pairzyme.paths.select import Layer, least_motion
 
 from .test_cofold import ALA, MECL, cache  # noqa: F401  (a fixture)
@@ -245,10 +245,30 @@ def test_the_next_path_passes_through_another_place(cache, tmp_path):  # noqa: F
 
 def test_candidates_that_cannot_react_are_not_used(cache, tmp_path):  # noqa: F811
     """The pose of P without a shift overlaps the protein, whose first atom is 12 A up."""
-    result, _ = runs(cache, tmp_path, {"R": [(0, 0, 0)], "P": [(0, -6, 0)]}, {"R": [], "P": [(0, 11.9, 0.7)]})
+    result, _ = runs(cache, tmp_path, {"R": [(0, 0, 0)], "P": [(0, -6, 0)]}, {"R": [], "P": [(0, 11.9, 0.7)]},
+                     rebuild_fn=lambda *_: {})
     assert result["status"] == "no_path" and "moves at least 6.0 A between R and P" in result["reason"]
     rows = (tmp_path / "out/P/candidates.tsv").read_text().splitlines()
     assert len(rows) == 3 and rows[2].split("\t")[4] == "0"
+
+
+def test_a_missing_link_is_built_like_the_neighbour_and_marked(cache, tmp_path, monkeypatch):  # noqa: F811
+    """No candidate of P is near R. The substrate of P is put where R has it, and gnina (here a stand-in) settles it."""
+    given = []
+
+    def settle(rx, folder, mol):
+        lig, x = rx.ligands["S"], mol.GetConformer().GetPositions()
+        given.append(folder.name)
+        ideal = {n: TILT @ v + 7.0 for n, v in places("P").items()}
+        shared = [lig.state_names.index(lig.numbers[n]) for n in "123456"]
+        assert np.sqrt(((x[shared] - [ideal[n] for n in "123456"]) ** 2).sum(1).mean()) < 0.3      # in the frame of P
+        return {lig.numbers[n]: v for n, v in ideal.items() if n in lig.numbers}, -7.0
+    monkeypatch.setattr(pull, "settle", settle)
+    result, _ = runs(cache, tmp_path, {"R": [(0, 0, 0)], "P": [((0, -6, 0), (0, 0, 0))]}, {"R": [], "P": []})
+    assert result["status"] == "found" and set(given) == {"dock0"}
+    assert result["paths"][0]["states"]["P"]["source"] == "rebuilt" and result["states"]["P"]["ready"]["rebuilt"] == len(given)
+    assert "no evidence" in result["warnings"][-1] and "rebuilt" in summary(result)
+    assert "rebuilt" in (tmp_path / "out/P/candidates.tsv").read_text()
 
 
 def test_a_large_motion_leaves_the_choice_open(cache, tmp_path):  # noqa: F811
@@ -272,6 +292,16 @@ def test_equal_chains_are_read_so_that_the_substrate_is_in_one_site(cache, tmp_p
     data = definition(proteins=proteins)
     result, _ = runs(cache, tmp_path, {"R": [(3, 5, 0)], "P": [(3, 35, 0)]}, {"R": [], "P": []}, data)
     assert result["status"] == "found" and result["paths"][0]["shifts_A"]["R-P"] < 0.05
+
+
+def test_mirror_images_do_not_change_places():
+    """The two sides of tropinone are mirror images; those of piperidine and the oxygens of a phosphate are equal."""
+    def count(smiles):
+        m = Chem.MolFromSmiles(smiles)
+        plain = Chem.MolFromSmiles(Chem.MolToSmiles(m, isomericSmiles=False))
+        m = Chem.RenumberAtoms(m, list(m.GetSubstructMatch(plain)))
+        return sum(_same_hand(m, list(x)) for x in m.GetSubstructMatches(plain, uniquify=False))
+    assert count("C[NH+]1[C@@H]2CC[C@H]1CC(=O)C2") == 1 and count("C1CCNCC1") == 2 and count("C[C@H](O)C(=O)O") == 1
 
 
 # ---- a substrate that is bonded to the protein

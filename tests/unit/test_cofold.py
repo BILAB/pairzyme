@@ -572,6 +572,28 @@ def test_metal_ions_get_ionic_radii(monkeypatch):
         launch.set_radii({30: 0.74})
 
 
+def test_a_bond_to_the_protein_is_held_and_not_repelled(cache, tmp_path, monkeypatch):
+    """The overlap term of RGI-toolkit takes the bonds of a model from its arguments; the launcher adds this one."""
+    ligands = [{"key": "S", "smiles": "[CH3:1][C:2]=[O:3]"}]
+    rx = Reaction(definition(ligands=ligands, contacts=[], angles=[], bonds=[["S@2", "A:S103@OG"]]), cache / "mols")
+    held = restraints(rx)["distance_restraints_config"][0]
+    assert held["atom_selection2"] == "chain A and resid 3 and name OG"
+    assert 1.3 < held["flat-bottomed"]["target_distance1"] < held["flat-bottomed"]["target_distance2"] < 1.6
+    (tmp_path / "in.yaml").write_text(yaml.safe_dump(boltz_input(rx, restrained=True)))
+    bonds = launch.bonds_of(tmp_path / "in.yaml")
+    name = rx.ligands["S"].numbers["2"]
+    assert bonds == [(("B", 1, name), ("A", 3, "OG"))]
+    chemistry = types.ModuleType("rgi_toolkit._vdw_chemistry")
+    chemistry.build_chemistry = lambda ligands, elements, records, config, uids, bonds, planes: bonds
+    monkeypatch.setitem(sys.modules, "rgi_toolkit._vdw_chemistry", chemistry)
+    launch.join(bonds)
+    atoms = [types.SimpleNamespace(chain=c, resid=i, name=n, index=k) for k, (c, i, n) in
+             enumerate([("A", 3, "CB"), ("A", 3, "OG"), ("B", 1, name)])]
+    assert chemistry.build_chemistry([], None, atoms, {}, None, bonds=[(0, 1)]) == [(0, 1), (2, 1)]
+    with pytest.raises(SystemExit, match="not in the system"):
+        chemistry.build_chemistry([], None, atoms[:2])
+
+
 def test_launcher_needs_nothing_from_pairzyme():
     code = "import sys; sys.path.insert(0, sys.argv[1]); import launch; assert 'pairzyme' not in sys.modules"
     subprocess.run([sys.executable, "-c", code, str(Path(launch.__file__).parent)], check=True)

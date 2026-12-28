@@ -1,4 +1,5 @@
-"""Start Boltz-2 with ionic radii for metal ions in the overlap term of RGI-toolkit.
+"""Start Boltz-2 with two corrections to the overlap term of RGI-toolkit: ionic radii for metal ions, and no
+repulsion across a covalent bond between a ligand and the protein.
 
 Runs in the environment of Boltz-2, which need not contain PairZyme, so it imports nothing from it:
 ``python launch.py '{"30": 0.74}' predict input.yaml ...``
@@ -45,11 +46,37 @@ def set_radii(radii):
             raise SystemExit("this version of rgi_toolkit does not take the ionic radii; use v1.0.0")
 
 
+def bonds_of(document):
+    """The covalent bonds in an input of Boltz-2: [((chain, position, atom), (chain, position, atom))]."""
+    import yaml
+
+    with open(document) as handle:
+        rows = yaml.safe_load(handle).get("constraints") or []
+    return [tuple((str(c), int(i), str(n)) for c, i, n in (x["bond"]["atom1"], x["bond"]["atom2"])) for x in rows if "bond" in x]
+
+
+def join(given):
+    """Tell the overlap term about the bonds. Without them it holds the two atoms 2.5 A apart."""
+    module = importlib.import_module("rgi_toolkit._vdw_chemistry")
+    build = module.build_chemistry
+
+    def with_bonds(ligands, elements, records=(), config=None, reference_uids=None, bonds=(), planes=()):
+        at = {(r.chain, int(r.resid), r.name): int(r.index) for r in records}
+        found = [(at[a], at[b]) for a, b in given if a in at and b in at]
+        if records and len(found) != len(given):
+            raise SystemExit(f"the bonded atoms {given} are not in the system of RGI-toolkit")
+        return build(ligands, elements, records, config, reference_uids, bonds=[*bonds, *found], planes=planes)
+    module.build_chemistry = with_bonds
+
+
 if __name__ == "__main__":
     ionic = {int(k): v for k, v in json.loads(sys.argv.pop(1)).items()}
     if ionic:
         try:
             set_radii(ionic)
+            covalent = bonds_of(sys.argv[2])
+            if covalent:
+                join(covalent)
         except ImportError as exc:
             raise SystemExit(f"the restrained run needs rgi_toolkit in the environment of Boltz-2: {exc}") from exc
     from boltz.main import cli

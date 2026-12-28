@@ -193,7 +193,11 @@ class Reaction:
         self.substrate = substrate or next(iter(self.ligands))
         self.contacts = [dict(c) for c in data.get("contacts") or []]
         self.angles = [dict(a) for a in data.get("angles") or []]
-        self.bonds = data.get("bonds") or []       # [["P@3", "B:T502@N"]]: a group of the enzyme written as a ligand
+        self.bonds = []                            # [["P@3", "B:T502@N"]]: a group of the enzyme written as a ligand
+        for bond in data.get("bonds") or []:
+            if not isinstance(bond, (list, tuple)) or len(bond) != 2 or sum(":" in str(t).split("@")[0] for t in bond) != 1:
+                raise DefinitionError(f"a bond joins an atom of a ligand and one of a protein: {bond}")
+            self.bonds.append(sorted(bond, key=lambda t: ":" in t.split("@")[0]))
         for c in self.contacts:
             if c.get("type") not in CONTACT_TYPES or "a" not in c or "b" not in c:
                 raise DefinitionError(f"a contact needs a, b and one of the types {CONTACT_TYPES}: {c}")
@@ -209,7 +213,9 @@ class Reaction:
             if not all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in g):
                 raise DefinitionError("equivalent_together is a list of groups, each a list of pairs: "
                                       "[[[S@1, S@2], [S@3, S@4]]]")
-        for m in self.readings():                  # every atom that is named must exist
+        for t in itertools.chain(*self.bonds):     # every atom that is named must exist
+            self.atom(t)
+        for m in self.readings():
             for t in [*(c[k] for c in self.contacts for k in "ab"), *(a[k] for a in self.angles for k in "abc")]:
                 self.atom(m.get(t, t))
         for c in self.contacts:

@@ -593,7 +593,7 @@ def cofold_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz
 @click.option("--dock-seeds", type=click.IntRange(min=1), default=PATHS_DOCK_SEEDS, show_default=True,
               help="gnina seeds per receptor, each run without and with the attraction between the reacting atoms")
 @click.option("--dock-modes", type=click.IntRange(min=1), default=PATHS_DOCK_MODES, show_default=True,
-              help="poses per gnina run, at most")
+              help="poses per gnina run, at most; twice as many if the substrate is bonded to the protein")
 @click.option("--docked-cost", type=click.FloatRange(min=0), default=PATHS_DOCKED_COST_A, show_default=True,
               help="Å added to the total shift for every docked pose in a path")
 @click.option("--step-limit", type=click.FloatRange(min=0, min_open=True), default=PATHS_STEP_LIMIT_A, show_default=True,
@@ -613,14 +613,15 @@ def cofold_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz
 def paths_cli(config_path: Path, out_dir: Path, seeds: str, dock_seeds: int, dock_modes: int, docked_cost: float,
               step_limit: float, keep: int, threads: int, boltz_python: Path | None, cache: Path, use_msa_server: bool,
               extra: tuple[str, ...], stop_after: str | None) -> None:
-    """Build the complex of every state and choose the path along which the substrate moves least.
+    """Build the complex of every state and choose the path with the least motion of the substrate.
 
     Every state (for example R, IM and P) is built on its own: models of
     Boltz-2 with restraints on the reacting atoms, and poses that gnina docks
     into each of these models. Candidates that cannot react, clash or have the
     wrong stereochemistry are dropped. Among all combinations of the others,
-    the path with the smallest total shift of the substrate is written to
-    <out>/path1, and paths through other places to path2, path3 and so on.
+    the path with the smallest total (shifts of the substrate, plus
+    --docked-cost for every docked pose) is written to <out>/path1, and paths
+    through other places to path2, path3 and so on.
 
     The exit code is 1 if there is no path. Finished parts are kept on a second run.
     """

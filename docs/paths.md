@@ -8,7 +8,7 @@ pairzyme paths --config reaction.yaml --out paths/ --boltz-python /<path>/envs/<
 
 1. **Candidates.** Every state is built on its own. Boltz-2 predicts 5 models with restraints on the reacting atoms. gnina then docks the substrate into each of these models, from which the predicted substrate has been removed. It runs without and with an attraction between the reacting atoms. This gives up to 1,000 poses per state.
 2. **Filter.** A candidate stays if its contacts and angles are within the [limits](cofold.md#limits), the stereocentres and double bonds match the SMILES, no heavy atom of a ligand is closer than 2.3 Å to another molecule, and the bonds to the protein are formed.
-3. **Choice.** All candidates are fitted onto one pocket. The shift of a step is the RMSD of the substrate atoms that both states have. The path with the smallest total shift is chosen from all combinations. Every docked pose in a path adds 0.25 Å, so that the models of Boltz-2 are preferred.
+3. **Choice.** All candidates are fitted onto one pocket. The shift of a step is the RMSD of the substrate atoms that both states have. The total of a path is the sum of its shifts plus 0.25 Å for every docked pose, so that the models of Boltz-2 are preferred. The path with the smallest total is chosen from all combinations.
 4. **Runners-up.** Up to seven more paths are written. Each passes through a place 2 Å or more away from every better path in at least one state.
 
 A small motion does not show that the substrate is in the right place. Two wrong poses can also lie close to each other, so compare the runners-up, for example by MD or a reaction path calculation. The success rate has not been measured.
@@ -52,7 +52,7 @@ states:
 
 ## If no path is found
 
-A step may shift the substrate by at most 3 Å (`--step-limit`). If no pair of candidates stays within it, or a state has no candidate, the command builds that state again: the shared atoms are put where the neighbouring state has them, and gnina minimizes the result in each receptor. Such candidates are marked `rebuilt`. Their small shift comes from the construction and is no evidence for the place. If this fails as well, `result.json` gives the reason, and the exit code is 1.
+A step may shift the substrate by at most 3 Å (`--step-limit`). If no pair of candidates stays within it, or a state has no candidate, the command builds that state again: the shared atoms are put where the neighbouring state has them, and gnina minimizes the result in each receptor. Such candidates are marked `rebuilt`. Their small shift comes from the construction and is no evidence for the place. If this fails as well, `result.json` gives the reason, and the exit code is 1. A state whose substrate is bonded to the protein is not built again.
 
 ## Output
 
@@ -71,4 +71,4 @@ The PDB files do not record bonds between a ligand and the protein.
 `paths` needs the [environment of `cofold`](cofold.md#installation) with RGI-toolkit, and gnina, Open Babel and Meeko for docking ([Installation](installation.md)). One state took about 4 minutes on a node with an RTX 4090 and 32 CPU threads, most of it for Boltz-2 (two enzymes of 242 and 320 residues).
 
 - `--stop-after prepare` checks the definition and writes the Boltz-2 inputs without a GPU. `--stop-after predict` ends after Boltz-2, so that docking can run on a CPU node.
-- Finished models and docking runs are kept, so the same command continues a run that was stopped.
+- Finished models and docking runs are kept, so the same command continues a run that was stopped. The paths of the earlier run are replaced. Another definition, or other arguments for Boltz-2 or gnina, need another output directory.

@@ -60,11 +60,17 @@ def join(given):
     module = importlib.import_module("rgi_toolkit._vdw_chemistry")
     build = module.build_chemistry
 
+    def index(records, atom):
+        """A ligand has one position per atom in the toolkit, so its chain and atom name decide."""
+        chain, position, name = atom
+        found = [int(r.index) for r in records if r.chain == chain and r.name == name
+                 and (r.mol_type == "ligand" or int(r.resid) == position)]
+        if len(found) != 1:
+            raise SystemExit(f"RGI-toolkit has {len(found)} atoms for the bonded atom {atom}")
+        return found[0]
+
     def with_bonds(ligands, elements, records=(), config=None, reference_uids=None, bonds=(), planes=()):
-        at = {(r.chain, int(r.resid), r.name): int(r.index) for r in records}
-        found = [(at[a], at[b]) for a, b in given if a in at and b in at]
-        if records and len(found) != len(given):
-            raise SystemExit(f"the bonded atoms {given} are not in the system of RGI-toolkit")
+        found = [(index(records, a), index(records, b)) for a, b in given] if len(records) else []
         return build(ligands, elements, records, config, reference_uids, bonds=[*bonds, *found], planes=planes)
     module.build_chemistry = with_bonds
 

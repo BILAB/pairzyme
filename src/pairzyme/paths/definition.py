@@ -7,7 +7,6 @@ from pathlib import Path
 from ..cofold.reaction import DefinitionError, Reaction
 
 _KEYS = {"case", "proteins", "states", "steps", "large_motion"}
-_MIN_SHARED = 3
 
 
 class ReactionPath:
@@ -25,6 +24,10 @@ class ReactionPath:
         self.large_motion = bool(data.get("large_motion", False))
         self.states: dict[str, Reaction] = {}
         for name, state in data["states"].items():
+            if not isinstance(state, dict):
+                raise DefinitionError(f"state {name} is not a mapping")
+            if str(name) in self.states:
+                raise DefinitionError(f"two states are called {name}")
             if not str(name).isalnum():
                 raise DefinitionError(f"state {name}: use letters and digits, the name becomes part of file names")
             if set(state) & {"case", "proteins"}:
@@ -58,9 +61,8 @@ class ReactionPath:
 
     def _compare(self, a: str, b: str) -> None:
         x, y, common = self.substrate(a), self.substrate(b), self.shared(a, b)
-        if len(common) < _MIN_SHARED:
-            raise DefinitionError(f"the substrates of {a} and {b} share {len(common)} map number(s); an atom keeps its "
-                                  "number in all states")
+        if not common:
+            raise DefinitionError(f"the substrates of {a} and {b} share no map number; an atom keeps its number in all states")
 
         def atom(lig, n):
             return lig.mol.GetAtomWithIdx(lig.names.index(lig.numbers[n]))

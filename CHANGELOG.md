@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the reactive geometry, the stereochemistry of the SMILES and no clash. If no free model fits, Boltz-2 runs again with
   restraints from RGI-toolkit. The model is accepted if the free models agree with it on the place of the substrate.
 - `paths` builds the complex of every state of a reaction from restrained Boltz-2 models and gnina poses, and chooses the
-  combination along which the substrate moves least. It also writes paths through other places. The substrate may be bonded
+  combination with the smallest sum of substrate shifts, in which every docked pose counts 0.25 Å more. It also writes paths through other places. The substrate may be bonded
   to the protein in some of the states.
 
 ### Changed

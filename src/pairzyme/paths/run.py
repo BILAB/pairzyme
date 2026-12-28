@@ -1,6 +1,7 @@
 """Build candidates of every state, keep those that can react, and choose the path of least motion."""
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import logging
@@ -62,6 +63,11 @@ def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache
         document.parent.mkdir(parents=True, exist_ok=True)
         document.write_text(text)
         documents[name] = document
+    kept, settings = out_dir / "settings.json", {"case": path.case, "boltz_arguments": list(extra)}
+    if kept.exists() and json.loads(kept.read_text()) != settings:
+        raise ValueError(f"{kept} has other settings for the models in this directory; use another output directory")
+    kept.write_text(json.dumps(settings) + "\n")
+    _remove_results(out_dir)
     result = {"case": path.case, "status": "prepared", "states": {}, "paths": [], "warnings": list(path.warnings),
               "settings": {"seeds": list(seeds), "dock_seeds": dock_seeds, "dock_modes": dock_modes,
                            "docked_cost_A": docked_cost, "step_limit_A": step_limit, "apart_A": apart, "keep": keep},
@@ -84,25 +90,27 @@ def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache
     frame = _Frame(list(states.values()))
     for s in states.values():
         s.place(frame)
-        s.write_table()
-        result["states"][s.name] = s.summary()
     if path.large_motion:
         result["status"] = "candidates"
         result["warnings"].append("large_motion is set, so no path was chosen; every state has its own candidates")
         for s in states.values():
-            result["states"][s.name]["written"] = s.write_places(out_dir / f"places_{s.name}", apart, keep)
+            written = s.write_places(out_dir / f"places_{s.name}", apart, keep)
+            result["states"][s.name] = {**s.summary(), "written": written}
+            result["warnings"] += s.notes
+            s.write_table()
         return _save(result, out_dir)
     chosen = _choose(path, states, out_dir, docked_cost, step_limit, apart, keep)
     if not chosen and any(s.ready() for s in states.values()):
         reason, added = _reason(path, states, step_limit), rebuild_fn(path, states, frame, step_limit, threads)
         if added:
             chosen = _choose(path, states, out_dir, docked_cost, step_limit, apart, keep)
-            for name in added:
-                states[name].write_table()
-                result["states"][name] = states[name].summary()
         if chosen:
             result["warnings"].append(f"{reason}. The candidates of {', '.join(added)} were built again like those of the "
                                       "neighbouring state (source: rebuilt), so a small shift is no evidence for them")
+    for s in states.values():                    # after the choice, which can still drop candidates
+        s.write_table()
+        result["states"][s.name] = s.summary()
+        result["warnings"] += s.notes
     result["paths"] = chosen
     result["status"] = "found" if chosen else "no_path"
     if not chosen:
@@ -113,6 +121,19 @@ def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache
 def _save(result: dict, out_dir: Path) -> dict:
     (out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+def _remove_results(out_dir: Path) -> None:
+    """Remove the result of an earlier run, file by file: the directory may hold other files of the user."""
+    for name in ("result.json", "paths.tsv"):
+        (out_dir / name).unlink(missing_ok=True)
+    for folder in out_dir.iterdir():
+        if folder.is_dir() and re.fullmatch(r"path\d+|places_[A-Za-z0-9]+", folder.name):
+            for f in folder.iterdir():
+                if f.is_file() and re.fullmatch(r"complex_[A-Za-z0-9]+(_\d+)?\.pdb|components\.json", f.name):
+                    f.unlink()
+            if not any(folder.iterdir()):
+                folder.rmdir()
 
 
 class _State:
@@ -128,6 +149,7 @@ class _State:
             rx.check_names(m)
         self.confidence = [_confidence(m) for m in models]
         self.rows: list[dict] = []
+        self.notes: list[str] = []                 # for the warnings of the result
         self.own, self.lig = rx.ligand_chain[rx.substrate], rx.ligands[rx.substrate]
         for k, m in enumerate(self.models):
             self._add(k, m[self.own][0][1], "boltz", seeds[k], self.confidence[k])
@@ -143,12 +165,13 @@ class _State:
             kept = folder / "scores.json"
             known = json.loads(kept.read_text()) if kept.exists() else {}
             with ThreadPoolExecutor(max(1, threads)) as pool:
-                missing = [r for r in fine if str(r["id"]) not in known]
+                key = {r["id"]: _pose_key(r) for r in fine}
+                missing = [r for r in fine if key[r["id"]] not in known]
                 for r, v in zip(missing, pool.map(lambda r: pull.plain_score(folder / f"dock{r['model']}", r["pose"]), missing)):
-                    known[str(r["id"])] = v
+                    known[key[r["id"]]] = v
             kept.write_text(json.dumps(known))
             for r in fine:
-                r["score"] = known[str(r["id"])]
+                r["score"] = known[key[r["id"]]]
 
     def _add(self, k: int, xyz: dict, source: str, seed: int, score: float, pose: dict | None = None) -> None:
         model = self.with_substrate(k, xyz)
@@ -168,13 +191,25 @@ class _State:
             (c, i, n), (d, j, m) = self.rx.atom(a), self.rx.atom(b)
             if np.linalg.norm(model[c][i - 1][1][n] - model[d][j - 1][1][m]) > _BOND_STRETCH * self.rx.bond_length(a, b):
                 return False
-            if self.own in (c, d):
-                chain, place = (d, j) if c == self.own else (c, i)
-                rest = np.array([p for q, residue in enumerate(model[chain], 1) if q != place for p in residue[1].values()])
-                for p in model[self.own][0][1].values():
-                    if np.linalg.norm(rest - p, axis=1).min() < COFOLD_CLASH_A:
-                        return False
+            if self.own == c and self._overlaps(model, n, d, j, m):
+                return False
         return True
+
+    def _overlaps(self, model: dict, bonded: str, chain: str, place: int, anchor: str) -> bool:
+        """A bonded substrate (atom ``bonded`` on atom ``anchor``) is closer to its protein than bonds explain."""
+        at = self.lig.names.index(bonded)
+        beside = {self.lig.names[a.GetIdx()] for a in self.lig.mol.GetAtomWithIdx(at).GetNeighbors()}
+        root = model[chain][place - 1][1][anchor]
+        for q, (_, xyz, elements) in enumerate(model[chain], 1):
+            for name, p in xyz.items():
+                if elements[name] in ("H", "D"):
+                    continue
+                here, step = q == place, float(np.linalg.norm(p - root))
+                for own, x in model[self.own][0][1].items():
+                    near = here and (name == anchor and own in beside | {bonded} or step < 2.0 and own == bonded)
+                    if not near and np.linalg.norm(p - x) < COFOLD_CLASH_A:
+                        return True
+        return False
 
     def ready(self) -> list[dict]:
         return [r for r in self.rows if r["ok"]]
@@ -199,8 +234,10 @@ class _State:
                         q[i] = m[j]
                 out.append(tuple(at[q[i]] for i in sorted(at, key=at.get)))
                 if len(out) == 5000:
-                    log.warning("state %s: the substrate has more than 5000 exchanges of equal atoms; the rest is ignored",
-                                self.name)
+                    note = (f"{self.name}: the substrate has more than 5000 exchanges of equal atoms, and only these were "
+                            "compared, so a shift can be too large and the choice is not exact")
+                    if note not in self.notes:
+                        self.notes.append(note)
                     return list(dict.fromkeys(out))
         return list(dict.fromkeys(out))
 
@@ -232,12 +269,21 @@ class _State:
         same, identity, out = self.exchanges(), tuple(range(len(self.numbers()))), []
         ways = [tuple((i, q[i]) for i in identity) for q in same]
         for r in rows:
-            if all(pair_shift(r["place"][None], o["place"][None], ways)[0, 0] >= apart for o in out):
-                out.append(r)
-            if len(out) == keep:
-                break
-        return [{"id": r["id"], "source": r["source"],
-                 "pdb": self.write(r, folder / f"complex_{self.name}_{k}.pdb")["pdb"]} for k, r in enumerate(out, 1)]
+            if len(out) < keep and all(pair_shift(r["place"][None], o["place"][None], ways)[0, 0] >= apart for o in out):
+                pdb = folder / f"complex_{self.name}_{len(out) + 1}.pdb"
+                if self.holds_its_molecules(r, self.write(r, pdb)):
+                    out.append(r)
+                else:
+                    pdb.unlink()
+        return [{"id": r["id"], "source": r["source"], "pdb": str(folder / f"complex_{self.name}_{k}.pdb")} for k, r in enumerate(out, 1)]
+
+    def holds_its_molecules(self, r: dict, made: dict) -> bool:
+        """The molecules of a written complex are those of the definition; if not, the candidate is dropped."""
+        wrong = {c["residue"]: sorted(c["failed"]) for c in made["checks"] if set(c["failed"]) - {"clash"}}
+        if wrong:
+            r.update(ok=False, wrong_molecules=wrong)
+            log.warning("state %s: candidate %d is left out, wrong molecules: %s", self.name, r["id"], wrong)
+        return not wrong
 
     def summary(self) -> dict:
         count = {s: [sum(r["source"] == s for r in self.rows), sum(r["source"] == s for r in self.ready())]
@@ -253,9 +299,27 @@ class _State:
         (self.folder / "candidates.tsv").write_text("\n".join(lines) + "\n")
 
 
+def _pose_key(r: dict) -> str:
+    """A pose by its receptor and coordinates, so that a score is never taken for another pose."""
+    return hashlib.sha256(json.dumps([r["model"], r["pose"]["coordinates"]]).encode()).hexdigest()[:20]
+
+
 def _same_hand(mol, exchange: list[int]) -> bool:
-    """False if the exchange turns a stereocentre into its mirror image: the two sides of tropinone are not equal."""
+    """False if the exchange turns a stereocentre into its mirror image (the two sides of tropinone are not equal), a
+    double bond from E to Z, or one isotope into another."""
     from rdkit import Chem
+
+    def side(b) -> int:
+        return {Chem.BondStereo.STEREOE: -1, Chem.BondStereo.STEREOTRANS: -1, Chem.BondStereo.STEREOZ: 1,
+                Chem.BondStereo.STEREOCIS: 1}.get(b.GetStereo(), 0)
+    if any(a.GetIsotope() != mol.GetAtomWithIdx(exchange[a.GetIdx()]).GetIsotope() for a in mol.GetAtoms()):
+        return False
+    for b in mol.GetBonds():
+        other = mol.GetBondBetweenAtoms(exchange[b.GetBeginAtomIdx()], exchange[b.GetEndAtomIdx()])
+        if side(b) and side(other):
+            moved, given = {exchange[i] for i in b.GetStereoAtoms()}, set(other.GetStereoAtoms())
+            if side(b) != side(other) * (-1) ** len(moved - given):
+                return False
 
     def sense(i: int, order: list[int]) -> int:
         a = mol.GetAtomWithIdx(i)
@@ -307,9 +371,13 @@ class _Frame:
         least, found = min(r[0] for r in rows), []
         for missed, _, chains in rows:
             if missed == least:
-                p = self._pocket(model, chains)
-                good = np.isfinite(p).all(1) & np.isfinite(goal).all(1)
-                turn, shift = _superpose(p[good], goal[good])
+                p, q = self._pocket(model, chains), goal
+                if not _fixed(p, q):               # too few atoms in the pocket: the whole protein
+                    p, q = (np.vstack([_alphas(m, c[key]) for key in self.keys]) for m, c in ((model, chains), (self.model, self.chains)))
+                    if not _fixed(p, q):
+                        raise RuntimeError("two models share fewer than three CA atoms that fix their frame")
+                good = np.isfinite(p).all(1) & np.isfinite(q).all(1)
+                turn, shift = _superpose(p[good], q[good])
                 away = float(np.linalg.norm(substrate.mean(0) @ turn.T + shift - self.centre))
                 found.append((away, len(found), chains, turn, shift))
         return min(found)[2:]
@@ -317,6 +385,12 @@ class _Frame:
 
 def _alphas(model: dict, chain: str) -> np.ndarray:
     return np.array([r[1].get("CA", np.full(3, np.nan)) for r in model[chain]])
+
+
+def _fixed(p: np.ndarray, q: np.ndarray) -> bool:
+    """Three or more common atoms that are not on one line."""
+    good = np.isfinite(p).all(1) & np.isfinite(q).all(1)
+    return good.sum() >= 3 and all(np.linalg.svd(x[good] - x[good].mean(0), compute_uv=False)[1] > 0.5 for x in (p, q))
 
 
 def _superpose(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -328,26 +402,19 @@ def _superpose(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def _choose(path: ReactionPath, states: dict[str, _State], out_dir: Path, docked_cost, step_limit, apart, keep) -> list[dict]:
     """Choose the paths and write them. A candidate whose complex does not hold the right molecules is left out."""
-    import shutil
-
     while True:
         rows = {n: s.ready() for n, s in states.items()}
         found = least_motion([states[n].layer(rows[n], docked_cost) for n in states], limit=step_limit, apart=apart, keep=keep)
-        for old in out_dir.glob("path[0-9]*"):          # of an earlier run
-            shutil.rmtree(old)
+        _remove_results(out_dir)                   # of a choice with a candidate that was left out
         out, bad = [], False
         for k, p in enumerate(found, 1):
             folder = out_dir / f"path{k}"
-            folder.mkdir()
+            folder.mkdir(exist_ok=True)
             table, members = {}, {}
             for (n, s), i in zip(states.items(), p.members):
                 r = rows[n][i]
                 made = s.write(r, folder / f"complex_{n}.pdb")
-                wrong = {c["residue"]: sorted(c["failed"]) for c in made["checks"] if set(c["failed"]) - {"clash"}}
-                if wrong:
-                    r.update(ok=False, wrong_molecules=wrong)
-                    log.warning("state %s: candidate %d is left out, wrong molecules: %s", n, r["id"], wrong)
-                    bad = True
+                bad = not s.holds_its_molecules(r, made) or bad
                 table[n] = made["components"]
                 members[n] = {"id": r["id"], "source": r["source"], "score": r["score"], "geometry": r["geometry"],
                               "pdb": made["pdb"]}

@@ -38,7 +38,7 @@ def _add_like(given, wanted, shared: list[str], frame, threads: int) -> int:
     from ..docking import pull
 
     if wanted.rx.bonds and pull.substrate_bond(wanted.rx):
-        log.warning("state %s: the substrate is bonded to the protein, so it is not built like that of %s", wanted.name, given.name)
+        wanted.notes.append(f"{wanted.name}: the substrate is bonded to the protein, so it was not built like that of {given.name}")
         return 0
     at = [given.numbers().index(n) for n in shared]
     same, spots = [tuple((i, i) for i in range(len(at)))], []

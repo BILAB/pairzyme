@@ -101,11 +101,15 @@ def least_motion(layers: list[Layer], *, limit: float, apart: float, keep: int) 
     heap = [(found[0], next(order), found[1], ok)] if found else []
     while heap and len(out) < keep:
         total, _, nodes, ok = heapq.heappop(heap)
-        out.append(Path(total, [int(member[k][i]) for k, i in enumerate(nodes)],
-                        [float(e[nodes[k], nodes[k + 1]]) for k, e in enumerate(edges)]))
+        here = [int(member[k][i]) for k, i in enumerate(nodes)]
+        # a path that was written and has all its places near this one: this part of the search still has to avoid it
+        old = next((p.members for p in out if all(near[k][i][j] for k, (i, j) in enumerate(zip(p.members, here)))), None)
+        if old is None:
+            old = here
+            out.append(Path(total, here, [float(e[nodes[k], nodes[k + 1]]) for k, e in enumerate(edges)]))
         before = [o.copy() for o in ok]                        # Lawler: near the path before state k, away from it at k
-        for k, i in enumerate(nodes):
-            close = near[k][member[k][i]][member[k]]
+        for k, i in enumerate(old):
+            close = near[k][i][member[k]]
             rest = [o.copy() for o in before]
             rest[k] &= ~close
             found = _best(edges, costs, rest)

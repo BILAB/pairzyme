@@ -8,6 +8,7 @@ The score without the attraction is computed afterwards with the original types.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
 import json
 import logging
 import re
@@ -79,6 +80,19 @@ def pulled_pairs(rx) -> list[tuple[tuple, tuple, float]]:
         out.append((place(a["a"]), place(a["c"]), d))
     own = rx.ligand_chain[rx.substrate]
     return [x for x in out if (x[0][0] == own) != (x[1][0] == own)]
+
+
+def _joined(pairs: list[tuple[tuple, tuple, float]]) -> list[tuple[tuple, tuple, float]]:
+    """The same pairs, with places that share an atom made one place: an atom can carry one tag only."""
+    groups: list[tuple[str, int, set[str]]] = []
+    for chain, i, names in (p for a, b, _ in pairs for p in (a, b)):
+        same = [g for g in groups if g[:2] == (chain, i) and g[2] & set(names)]
+        groups = [g for g in groups if g not in same] + [(chain, i, set(names).union(*(g[2] for g in same)))]
+
+    def place(p):
+        chain, i, names = next(g for g in groups if g[:2] == p[:2] and g[2] >= set(p[2]))
+        return chain, i, tuple(sorted(names))
+    return [(place(a), place(b), d) for a, b, d in pairs]
 
 
 def _inner_pairs(rx) -> list[tuple[int, int]]:
@@ -218,12 +232,22 @@ def near_conformers(mol, pairs: list[tuple[int, int]], count: int) -> list:
     return [Chem.Mol(full, confId=i) for i in kept]
 
 
+def _without_selenium(mol):
+    """A copy with sulfur in the place of selenium, for which gnina has no type."""
+    from rdkit import Chem
+
+    out = Chem.Mol(mol)
+    for a in out.GetAtoms():
+        if a.GetSymbol() == "Se":
+            a.SetAtomicNum(16)
+    return out
+
+
 def write_ligand(mol, names: list[str], path: Path, frozen: list[tuple[int, int]] = ()) -> dict[int, str]:
     """PDBQT of the substrate, and the atom name of every serial number in it. ``frozen`` bonds do not turn."""
     from meeko import MoleculePreparation, PDBQTWriterLegacy
-    from rdkit import Chem
 
-    marked = Chem.Mol(mol)
+    marked = _without_selenium(mol)
     for i in {i for b in frozen for i in b}:
         marked.GetAtomWithIdx(i).SetIsotope(200 + i)
     prep = MoleculePreparation(rigid_macrocycles=True,
@@ -279,11 +303,11 @@ class Attraction:
         used = {x[77:79].strip() for x in atoms + ligand}
         free = [t for t in _TAGS if t not in used]
         tag: dict[tuple, str] = {}
-        self.pairs = []
-        for a, b, d in pulled_pairs(rx):
+        self.pairs, self.left_out = [], []
+        for a, b, d in _joined(pulled_pairs(rx)):
             new = [p for p in dict.fromkeys((a, b)) if p not in tag]
             if len(new) > len(free):
-                log.warning("no atom type is left for the attraction between %s and %s", a, b)
+                self.left_out.append(f"{'/'.join(a[2])} - {'/'.join(b[2])}")
                 continue
             tag.update({p: free.pop(0) for p in new})
             self.pairs.append((a, b, d))
@@ -344,17 +368,17 @@ class Docking:
         write_receptor(rx, model, self.folder / "receptor.pdb")
         self.receptor = receptor_pdb_to_pdbqt(self.folder / "receptor.pdb", self.folder / "receptor.pdbqt", strip=False,
                                               roles=receptor_roles(rx))
-        mol = Chem.Mol(lig.state)
-        for a in mol.GetAtoms():
-            if a.GetSymbol() == "Se":           # gnina has no type for selenium
-                a.SetAtomicNum(16)
+        mol = lig.state
         x = np.array(list(model[own][0][1].values()))
         self.box = {"center": [float(v) for v in x.mean(0)],
                     "size": [float(v) for v in np.maximum(18.0, np.ptp(x, axis=0) + 10.0)]}
         self.free, self.bent, self.pull = [], [], None
         self.bond = substrate_bond(rx)
         if self.bond:                           # gnina holds the bond, so no attraction is needed
-            self.tethered = [_Tethered(rx, m, self.folder / f"tethered{k}.sdf") for k, m in enumerate(conformers(mol, shapes))]
+            chain, i, name = self.bond[1]
+            anchor = model[chain][i - 1][1][name]
+            self.tethered = [_Tethered(rx, m, self.folder / f"tethered{k}.sdf", anchor)
+                             for k, m in enumerate(conformers(mol, shapes))]
             return
         inner = _inner_pairs(rx)
         self.free = [self._ligand(m, f"free{k}") for k, m in enumerate(conformers(mol, shapes))]
@@ -372,6 +396,16 @@ class Docking:
         names = write_ligand(mol, list(self.rx.ligands[self.rx.substrate].state_names), path, frozen)
         return path, path.read_text().splitlines(), names
 
+    def _gnina(self, receptor: Path, ligand: Path, out: Path, **kwargs) -> Path | None:
+        """One search. None if it ends without a pose, which happens in a pocket that is too small."""
+        try:
+            return run_gnina(receptor, ligand, out, **self.box, timeout=7200, **kwargs)
+        except RuntimeError as exc:
+            if "wrote no pose" not in str(exc):
+                raise
+            log.warning("%s", exc)
+            return None
+
     def _tags_are_neutral(self, lines, names) -> None:
         plain = _score("\n".join(lines) + "\n", self.receptor, self.box)
         tagged = _score(self.pull.tagged(lines, names), self.pull.receptor, self.box,
@@ -384,11 +418,11 @@ class Docking:
         if self.bond:
             lig = self.tethered[turn % len(self.tethered)]
             chain, i, name = self.bond[1]
-            out = run_gnina(self.receptor, lig.path, self.folder / f"s{seed}_bonded.sdf", **self.box, num_modes=2 * modes,
-                            exhaustiveness=exhaustiveness, cpu=cpu, seed=seed, timeout=7200,
-                            extra_args=["--no_gpu", "--covalent_rec_atom", f"{chain}:{i}:{name}",
-                                        "--covalent_lig_atom_pattern", lig.pattern])
-            return [{**p, "pull": False, "seed": seed, "shape": lig.path.stem} for p in lig.read(out)]
+            out = self._gnina(self.receptor, lig.path, self.folder / f"s{seed}_bonded.sdf", num_modes=2 * modes,
+                              exhaustiveness=exhaustiveness, cpu=cpu, seed=seed,
+                              extra_args=["--no_gpu", "--covalent_rec_atom", f"{chain}:{i}:{name}",
+                                          "--covalent_lig_atom_pattern", lig.pattern])
+            return [{**p, "pull": False, "seed": seed, "shape": lig.path.stem} for p in lig.read(out)] if out else []
         shapes = self.bent if pull and self.bent else self.free
         path, lines, names = shapes[turn % len(shapes)]
         shape = path.stem
@@ -399,8 +433,10 @@ class Docking:
             path.write_text(self.pull.tagged(lines, names))
             extra += [*self.pull.arguments, self.pull.scoring]
             receptor = self.pull.receptor
-        out = run_gnina(receptor, path, self.folder / f"{stem}.pdbqt", **self.box, num_modes=modes,
-                        exhaustiveness=exhaustiveness, cpu=cpu, seed=seed, extra_args=extra, timeout=7200)
+        out = self._gnina(receptor, path, self.folder / f"{stem}.pdbqt", num_modes=modes,
+                          exhaustiveness=exhaustiveness, cpu=cpu, seed=seed, extra_args=extra)
+        if out is None:
+            return []
         order = [int(x[6:11]) for x in lines if _is_atom(x)]
         poses = []
         for p in parse_gnina_pdbqt(out):
@@ -424,12 +460,13 @@ def substrate_bond(rx) -> tuple[tuple, tuple] | None:
 class _Tethered:
     """A substrate that is bonded to the protein, as an SDF file for the covalent docking of gnina."""
 
-    def __init__(self, rx, mol, path: Path):
+    def __init__(self, rx, mol, path: Path, anchor: np.ndarray):
         from rdkit import Chem
 
-        self.path, self.names = path, list(rx.ligands[rx.substrate].state_names)
+        self.path, self.names, self.anchor = path, list(rx.ligands[rx.substrate].state_names), anchor
         self.at = self.names.index(substrate_bond(rx)[0][2])
         self.xyz = mol.GetConformer().GetPositions()
+        mol = _without_selenium(mol)
         self.heavy = Chem.RemoveHs(mol, sanitize=False)
         skeleton = Chem.RWMol()                 # elements and connections only: Open Babel reads bond orders its own way
         for a in self.heavy.GetAtoms():
@@ -460,18 +497,23 @@ class _Tethered:
         return out
 
     def read(self, path: Path) -> list[dict]:
-        """The poses with the atoms in the order of the substrate; Open Babel writes them in another one."""
+        """The poses with the atoms in the order of the substrate; Open Babel writes them in another one.
+
+        Among equal atoms, such as the oxygens of a carboxylate, the bonded one is that next to the protein atom."""
         from rdkit import Chem, rdBase
 
         want, out = self._senses(self.xyz), []
         with rdBase.BlockLogs():                # Open Babel marks the file as 2D
             poses = [m for m in Chem.SDMolSupplier(str(path), removeHs=False, sanitize=False) if m]
-        for m in poses:
+        if any(m.GetNumAtoms() == 0 for m in poses):        # seen for groups without a bond that turns
+            log.warning("%s: gnina gave no coordinates for the bonded substrate", path)
+        for m in filter(lambda m: m.GetNumAtoms(), poses):
             x = m.GetConformer().GetPositions()
             ways = m.GetSubstructMatches(self.skeleton, uniquify=False, maxMatches=5000)
             if not ways:
                 raise RuntimeError(f"{path}: a pose does not have the atoms of the substrate")
-            best = max(ways, key=lambda w: sum(p == q for p, q in zip(self._senses(x[list(w)]), want)))
+            best = max(ways, key=lambda w: (sum(p == q for p, q in zip(self._senses(x[list(w)]), want)),
+                                            -np.linalg.norm(x[w[self.at]] - self.anchor)))
             out.append({"coordinates": x[list(best)].round(3).tolist(), "score": float(m.GetProp("minimizedAffinity"))})
         return out
 
@@ -524,6 +566,16 @@ def _tagged(lines: list[str], names: dict[int, str], tags: dict[str, str]) -> st
                      for x in lines) + "\n"
 
 
+def _fingerprint(rx, model: dict) -> str:
+    """What the poses depend on besides the settings: the receptor, the substrate and the reacting atoms."""
+    own, lig = rx.ligand_chain[rx.substrate], rx.ligands[rx.substrate]
+    rest = {c: [[name, {a: [round(float(v), 3) for v in x] for a, x in xyz.items()}] for name, xyz, _ in residues]
+            for c, residues in model.items() if c != own}
+    text = json.dumps([rest, lig.value, lig.names, pulled_pairs(rx), _inner_pairs(rx), rx.bonds,
+                       sorted(map(repr, receptor_roles(rx).items()))])
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def dock(rx, model: dict, folder: Path, *, seeds: list[int], modes: int, exhaustiveness: int, threads: int) -> list[dict]:
     """Poses in one receptor: every seed once without and once with the attraction. A finished folder is read again.
     A substrate with a bond to the protein is docked with that bond instead, for as many poses.
@@ -531,7 +583,7 @@ def dock(rx, model: dict, folder: Path, *, seeds: list[int], modes: int, exhaust
     ``pose["xyz"]`` holds the heavy atoms by name."""
     folder = Path(folder)
     kept = folder / "poses.json"
-    settings = {"seeds": list(seeds), "modes": modes, "exhaustiveness": exhaustiveness}
+    settings = {"seeds": list(seeds), "modes": modes, "exhaustiveness": exhaustiveness, "system": _fingerprint(rx, model)}
     if not kept.exists():
         job = Docking(rx, model, folder, shapes=len(seeds))
         plan = [(s, k, pull) for k, s in enumerate(seeds) for pull in ((False, True) if job.pull else (False,))]
@@ -544,11 +596,14 @@ def dock(rx, model: dict, folder: Path, *, seeds: list[int], modes: int, exhaust
         part = kept.with_suffix(".part")
         part.write_text(json.dumps({"settings": settings, "box": job.box, "names": names,
                                     "tags": job.pull.ligand_tag if job.pull else {},
+                                    "not_pulled": job.pull.left_out if job.pull else [],
                                     "poses": [p for run in runs for p in run]}))
         part.replace(kept)
     data = json.loads(kept.read_text())
     if data["settings"] != settings:
-        raise ValueError(f"{kept} was made with other settings; use another output directory")
+        raise ValueError(f"{kept} was made with another receptor or other settings; use another output directory")
+    if data["not_pulled"]:
+        log.warning("%s: more reacting atoms than free atom types; docked without the attraction of %s", folder, ", ".join(data["not_pulled"]))
     for p in data["poses"]:
         p["xyz"] = {n: np.array(x) for n, x in zip(data["names"][p["shape"]], p["coordinates"]) if n}
     return data["poses"]

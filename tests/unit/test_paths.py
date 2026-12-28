@@ -15,7 +15,7 @@ from pairzyme.cli import cli
 from pairzyme.cofold.reaction import DefinitionError, Reaction, read_model
 from pairzyme.docking import pull
 from pairzyme.paths.definition import ReactionPath
-from pairzyme.paths.run import _same_hand, find_paths, summary
+from pairzyme.paths.run import _same_hand, _State, find_paths, summary
 from pairzyme.paths.select import Layer, least_motion
 
 from .test_cofold import ALA, MECL, cache  # noqa: F401  (a fixture)
@@ -135,6 +135,11 @@ def runs(cache, tmp_path, boltz, docked, data=None, **kwargs):
     ({"states": {"R": R, "P": {**P, "ligands": [{"key": "S", "smiles": "[CH3:11][NH2+:1][C@@H:2]([CH3:5])[C:4](=[O:3])[O-:6]"},
                                                P["ligands"][1]]}}}, "map number 3 is C in R and O in P"),
     ({"steps": [{"from": "P", "to": "R"}]}, "order of the states"),
+    ({"states": {1: R, "1": P}}, "two states are called 1"),
+    ({"states": {"R": R, "P": None}}, "state P is not a mapping"),
+    ({"states": {"R": R, "P": {**P, "bonds": [["S@1", "D@12"]]}}}, "an atom of a ligand and one of a protein"),
+    ({"states": {"R": R, "P": {**R, "ligands": [{"key": "S", "smiles": "[CH3:21][NH3+:22]"}, R["ligands"][1]],
+                               "contacts": [{"type": "form", "a": "S@22", "b": "D@11"}], "angles": []}}}, "share no map number"),
 ])
 def test_a_wrong_definition_is_refused(cache, changes, text):  # noqa: F811
     with pytest.raises(DefinitionError, match=text):
@@ -191,16 +196,18 @@ def _brute(layers, limit, apart, keep):
     return out[:keep]
 
 
-@pytest.mark.parametrize("seed", range(6))
-def test_the_choice_is_that_of_all_combinations(seed):
+@pytest.mark.parametrize("states, candidates", [(2, 12), (3, 5), (4, 4)])
+@pytest.mark.parametrize("seed", range(5))
+def test_the_choice_is_that_of_all_combinations(seed, states, candidates):
+    """Also the runners-up, each of which has to differ from every better one."""
     rng, layers = np.random.default_rng(seed), []
-    for k in range(3):
+    for k in range(states):
         base = rng.normal(0, 1.0, (3, 5, 3))
-        xyz = np.array([base[rng.integers(3)] + rng.normal(0, 0.5, (5, 3)) for _ in range(4)])
+        xyz = np.array([base[rng.integers(3)] + rng.normal(0, 0.5, (5, 3)) for _ in range(candidates)])
         same = [(0, 1, 2, 3, 4), (0, 1, 2, 4, 3) if k < 2 else (0, 2, 1, 3, 4)]
-        layers.append(Layer([str(i) for i in range(k, k + 5)], xyz, same, rng.choice([0, 0.25], 4)))
-    got = [(round(p.total, 6), tuple(p.members)) for p in least_motion(layers, limit=3.0, apart=1.2, keep=5)]
-    assert got == [(round(t, 6), c) for t, c in _brute(layers, 3.0, 1.2, 5)] and got
+        layers.append(Layer([str(i) for i in range(k, k + 5)], xyz, same, rng.choice([0, 0.25], candidates)))
+    got = [(round(p.total, 6), tuple(p.members)) for p in least_motion(layers, limit=3.0, apart=1.2, keep=8)]
+    assert got == [(round(t, 6), c) for t, c in _brute(layers, 3.0, 1.2, 8)] and got
 
 
 def test_a_middle_state_is_read_in_one_way():
@@ -290,6 +297,46 @@ def test_a_large_motion_leaves_the_choice_open(cache, tmp_path):  # noqa: F811
     assert (tmp_path / "out/places_R/complex_R_2.pdb").exists()
 
 
+def test_files_of_the_user_stay_and_those_of_an_earlier_run_go(cache, tmp_path):  # noqa: F811
+    two = {"R": [(0, 0, 0), (0, -6, 0)], "P": [(0, 0, 0), (0, -6, 0)]}, {"R": [], "P": []}
+    mine = [tmp_path / "out" / n for n in ("path7/notes.txt", "path2-old/complex_R.pdb", "path1/my.txt")]
+    for f in mine:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    runs(cache, tmp_path, *two, definition(large_motion=True))
+    assert (tmp_path / "out/places_R/complex_R_2.pdb").exists()
+    runs(cache, tmp_path, *two, definition(large_motion=True), keep=1)
+    assert not (tmp_path / "out/places_R/complex_R_2.pdb").exists()
+    runs(cache, tmp_path, *two)
+    assert (tmp_path / "out/path2/complex_R.pdb").exists() and not (tmp_path / "out/places_R").exists()
+    runs(cache, tmp_path, *two, stop_after="prepare")
+    assert not (tmp_path / "out/path2").exists() and not (tmp_path / "out/paths.tsv").exists()
+    assert all(f.read_text() == "x" for f in mine)
+
+
+def test_other_arguments_for_boltz_need_another_directory(cache, tmp_path):  # noqa: F811
+    one = {"R": [(0, 0, 0)], "P": [(0, 0, 0)]}, {"R": [], "P": []}
+    runs(cache, tmp_path, *one)
+    with pytest.raises(ValueError, match="other settings"):
+        runs(cache, tmp_path, *one, extra=("--recycling_steps", "5"))
+
+
+def test_a_candidate_with_wrong_molecules_leaves_the_table(cache, tmp_path):  # noqa: F811
+    """A bond of 3 A in methyl chloride passes the geometry, not the check of the written molecules."""
+    original = globals()["places"]
+    globals()["places"] = lambda name, at=(0.0, 0.0, 0.0), reach=3.2: {k: v + np.array(at) for k, v in (
+        {**original(name), "12": np.array([6.2, 0, 0])} if name == "R" else original(name)).items()}
+    try:
+        for data in (None, definition(large_motion=True)):
+            result, _ = runs(cache, tmp_path, {"R": [(0, 0, 0)], "P": [(0, 0, 0)]}, {"R": [], "P": []}, data,
+                             rebuild_fn=lambda *_: {})
+            assert result["states"]["R"]["ready"]["boltz"] == 0 and result["states"]["R"]["candidates"]["boltz"] == 1
+            assert (tmp_path / "out/R/candidates.tsv").read_text().splitlines()[1].split("\t")[4] == "0"
+        assert result["states"]["R"]["written"] == []
+    finally:
+        globals()["places"] = original
+
+
 def test_an_output_directory_belongs_to_one_definition(cache, tmp_path):  # noqa: F811
     runs(cache, tmp_path, {"R": [(0, 0, 0)], "P": [(0, 0, 0)]}, {"R": [], "P": []})
     other = definition(proteins=[{"key": "A", "sequence": "GASG", "first_residue": 101, "msa": "empty"}])
@@ -313,6 +360,7 @@ def test_mirror_images_do_not_change_places():
         m = Chem.RenumberAtoms(m, list(m.GetSubstructMatch(plain)))
         return sum(_same_hand(m, list(x)) for x in m.GetSubstructMatches(plain, uniquify=False))
     assert count("C[NH+]1[C@@H]2CC[C@H]1CC(=O)C2") == 1 and count("C1CCNCC1") == 2 and count("C[C@H](O)C(=O)O") == 1
+    assert count("C/C=C/CC/C=C\\C") == 1 and count("C/C=C/CC/C=C/C") == 2 and count("[13CH3]CC") == 1
 
 
 # ---- a substrate that is bonded to the protein
@@ -336,7 +384,7 @@ def test_poses_of_a_bonded_substrate_get_their_names_back(cache, tmp_path):  # n
     rx = Reaction({"case": "x", "proteins": definition()["proteins"], "ligands": [{"key": "S", "smiles": smiles}],
                    "bonds": [["S@4", "A:S103@OG"]]}, cache / "mols")
     mol = pull.conformers(rx.ligands["S"].state, 1)[0]
-    lig = pull._Tethered(rx, mol, tmp_path / "s.sdf")
+    lig = pull._Tethered(rx, mol, tmp_path / "s.sdf", mol.GetConformer().GetPositions()[3] + [1.4, 0, 0])
     order = list(np.random.default_rng(0).permutation(5))
     turned = Chem.RenumberAtoms(Chem.RemoveHs(mol), [int(i) for i in order])
     turned.SetProp("minimizedAffinity", "-4.5")
@@ -345,6 +393,22 @@ def test_poses_of_a_bonded_substrate_get_their_names_back(cache, tmp_path):  # n
     pose = lig.read(tmp_path / "out.sdf")[0]
     assert np.allclose(pose["coordinates"], mol.GetConformer().GetPositions()[:5], atol=2e-3) and pose["score"] == -4.5
     assert Chem.MolFromSmarts(lig.pattern).GetAtomWithIdx(0).GetAtomicNum() == 6
+
+
+def test_a_bonded_substrate_may_not_overlap_its_residue(cache, tmp_path):  # noqa: F811
+    data = definition(proteins=[{"key": "A", "sequence": "S", "first_residue": 103, "msa": "empty"}],
+                      states={"R": bonded(), "P": bonded()})
+    rx = ReactionPath(data, cache / "mols").states["R"]
+    lig = rx.ligands["S"].numbers
+    serine = {"N": (-1.2, 2.4, 0), "CA": (-1.2, 1.9, 1.3), "C": (-2.5, 2.4, 1.9), "O": (-3.4, 1.7, 2.3), "CB": (-1.0, 0.95, 0.3), "OG": (0, 0, 0)}
+    residue = [("SER", {n: np.array(x, float) for n, x in serine.items()}, {n: n[0] for n in serine})]
+    state = _State.__new__(_State)
+    state.rx, state.own, state.lig = rx, "B", rx.ligands["S"]
+
+    def ok(methyl):
+        xyz = {lig["2"]: np.array([1.4, 0, 0]), lig["3"]: np.array([2.0, 1.05, 0]), lig["1"]: np.array(methyl, float)}
+        return state._bonds({"A": residue, "B": [("LIG", xyz, {n: n[0] for n in xyz})]})
+    assert ok((2.2, -1.3, 0)) and not ok((-1.0, 0.95, 0.3))
 
 
 # ---- attraction
@@ -357,6 +421,34 @@ def test_what_is_pulled_together(cache):  # noqa: F811
     pairs = pull.pulled_pairs(rx)
     assert [(a, b) for a, b, _ in pairs] == [(("B", 1, (n,)), ("C", 1, (c,))), (("B", 1, (n,)), ("C", 1, (cl,)))]
     assert pairs[0][2] == 3.2 and 4.9 < pairs[1][2] < 5.0
+
+
+def test_an_atom_carries_one_tag():
+    a, both, b, c = ("S", 1, ("O1",)), ("S", 1, ("O1", "O2")), ("A", 5, ("NZ",)), ("A", 9, ("OG",))
+    assert pull._joined([(a, b, 3.0), (both, c, 3.2)]) == [(both, b, 3.0), (both, c, 3.2)]
+
+
+def test_poses_are_used_again_for_the_same_receptor_only(cache, tmp_path, monkeypatch):  # noqa: F811
+    rx = ReactionPath(definition(), cache / "mols").states["R"]
+    model = read_model(write(rx, tmp_path / "m_model_0.cif", places("R")))
+    made = []
+
+    class Stand:
+        def __init__(self, rx, model, folder, *, shapes):
+            folder.mkdir()
+            made.append(folder)
+            self.pull, self.bond, self.box, self.bent = None, None, {}, []
+            self.free = [(folder / "free0.pdbqt", [], {})]
+
+        def run(self, seed, turn, **_):
+            return [{"coordinates": [], "score": -1.0, "pull": False, "seed": seed, "shape": "free0"}]
+    monkeypatch.setattr(pull, "Docking", Stand)
+    settings = {"seeds": [1], "modes": 1, "exhaustiveness": 1, "threads": 1}
+    assert len(pull.dock(rx, model, tmp_path / "d", **settings)) == len(pull.dock(rx, model, tmp_path / "d", **settings)) == 1
+    moved = {**model, "A": [(n, {k: x + 1 for k, x in xyz.items()}, e) for n, xyz, e in model["A"]]}
+    with pytest.raises(ValueError, match="another receptor"):
+        pull.dock(rx, moved, tmp_path / "d", **settings)
+    assert len(made) == 1
 
 
 def test_only_flexible_rings_get_several_shapes():

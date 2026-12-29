@@ -156,10 +156,18 @@ COFOLD_HYDRIDE_MIN_DEG = 120.0
 """Smallest C-H...C angle of a hydride transfer."""
 
 COFOLD_IN_LINE_TARGET_DEG = 160.0
-"""The in-line restraint pushes angles below this up; `DEFAULT_IN_LINE_ANGLE_MIN_DEG` decides on acceptance."""
+"""The in-line restraint pushes angles below this up; `COFOLD_IN_LINE_MIN_DEG` decides on acceptance."""
+
+COFOLD_IN_LINE_MIN_DEG = 135.0
+"""Smallest accepted attacking-centre-leaving angle (deg) for ground-state complexes in `cofold` and `paths`.
+Crystal Michaelis/product complexes of transferases show 138-141 deg (e.g. 3MUF, 5YF2, 8HDF, 4KQI, 1ESQ)."""
 
 COFOLD_CLASH_A = 2.3
-"""Heavy atoms of two molecules closer than this clash. Metal ions are not counted."""
+"""Heavy atoms of the substrate closer than this to another molecule clash. Metal ions are not counted."""
+
+COFOLD_RECEPTOR_CLASH_A = 1.5
+"""Heavy atoms of a non-substrate ligand (cofactor, water) closer than this to the rest of the receptor
+reject the model as physically interpenetrating; contacts between this and `COFOLD_CLASH_A` are warned."""
 
 COFOLD_SPREAD_A = 1.0
 """Largest median distance (Å, RMSD of the substrate after a fit of the pocket) between the chosen model and the free
@@ -172,3 +180,28 @@ IONIC_RADII_A = {11: 1.02, 12: 0.72, 19: 1.38, 20: 1.00, 25: 0.83, 26: 0.78, 27:
                  48: 0.95}
 """Effective ionic radii of six-coordinate metal ions by atomic number (Shannon 1976, doi:10.1107/S0567739476001551).
 They replace the van der Waals radii in the overlap term, which would push ligands off a metal."""
+
+# --- paths of least motion (paths/) ---
+PATHS_BOLTZ_SEEDS = (0, 1, 2, 3, 4)
+"""One restrained model of Boltz-2 per seed and state. Each is also a receptor for docking."""
+
+PATHS_DOCK_SEEDS = 2
+PATHS_DOCK_MODES = 50
+"""Docking per receptor: each seed runs once without and once with the attraction between the reacting atoms, so that
+five receptors give up to 1,000 poses."""
+
+PATHS_DOCKED_COST_A = 0.75
+"""Added to the total shift of a path (Å) for every docked pose in it, so that the models of Boltz-2 are preferred."""
+
+PATHS_DOCK_SCORE_WEIGHT = 0.5
+"""Å per kcal/mol above the best docked score in a state, added to each docked pose's cost."""
+
+PATHS_STEP_LIMIT_A = 3.0
+"""Largest shift of the substrate in one step. In 257 of 262 enzymes with crystal structures of both sides and the
+ligands in one site, the shared atoms move less."""
+
+PATHS_APART_A = 2.0
+"""Two places of the substrate count as different from this RMSD (Å) on."""
+
+PATHS_KEEP = 8
+"""Paths that are written: the one with the smallest total and up to seven through other places."""

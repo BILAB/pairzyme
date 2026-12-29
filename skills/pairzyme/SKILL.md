@@ -33,6 +33,11 @@ Before choosing settings or interpreting scores, read
    report whether the restrained stage was used. Do not continue with a model
    from `uncertain/` unless the user decides so. An accepted model is no
    evidence for the mechanism.
+   For a set of states (R, intermediates, P), `pairzyme paths` builds each
+   state and chooses the combination with the smallest motion of the substrate
+   (`docs/paths.md`). Show the runners-up together with path 1: a small motion
+   does not prove the place. Report candidates marked `rebuilt`, and set
+   `large_motion` if the mechanism turns the substrate around.
 4. Map the reaction with `pairzyme map`. Prefer a supplied curated
    mapping when supported by the mechanism; inspect forming/breaking bonds
    and symmetric atom identities. Existing specialist skills provide CLI,

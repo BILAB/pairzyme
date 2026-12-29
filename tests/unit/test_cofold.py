@@ -185,10 +185,29 @@ def test_the_limits_decide(cache, tmp_path):
     good = checked(rx, tmp_path)
     assert good["ok"] and good["geometry"] == "form 3.20; inline 180"
     assert checked(rx, tmp_path, distance=4.1)["missed"] == 1
-    assert checked(rx, tmp_path, bend=149)["missed"] == 1
-    assert checked(rx, tmp_path, bend=151)["ok"]
+    assert checked(rx, tmp_path, bend=134)["missed"] == 1
+    assert checked(rx, tmp_path, bend=136)["ok"]
     close = checked(rx, tmp_path, distance=2.2)
-    assert close["missed"] == 0 and close["clashes"] and not close["ok"]
+    assert close["missed"] == 0 and close["clashes"] and close["substrate_clashes"] and not close["ok"]
+
+
+def test_non_substrate_clash_is_separated_from_substrate(cache, tmp_path):
+    data = definition(ligands=[{"key": "S", "smiles": ALA}, {"key": "D", "smiles": MECL}, {"key": "W", "smiles": "O"}])
+    rx = Reaction(data, cache / "mols")
+    atoms = read_model(model(rx, tmp_path / "m_model_0.cif"))
+    prot_n = atoms[rx.protein_chain["A"]][0][1]["N"]
+    w_chain, w_atom = rx.ligand_chain["W"], rx.ligands["W"].names[0]
+    # Non-substrate ligand 2.0 A from protein N (away from C/O at +y): warn, do not reject
+    atoms[w_chain] = [("HOH", {w_atom: prot_n + np.array([0.0, -2.0, 0.0])}, {w_atom: "O"})]
+    mild = rx.check(atoms)
+    assert mild["ok"] and mild["clashes"] == 0 and mild["substrate_clashes"] == 0
+    assert mild["receptor_clashes"] > 0 and mild["receptor_severe_clashes"] == 0
+    assert mild["receptor_closest_A"] == pytest.approx(2.0, abs=0.02)
+    # Non-substrate ligand 1.3 A from protein (< 1.5 A): severe interpenetration, reject
+    atoms[w_chain] = [("HOH", {w_atom: prot_n + np.array([0.0, -1.3, 0.0])}, {w_atom: "O"})]
+    severe = rx.check(atoms)
+    assert not severe["ok"] and severe["clashes"] > 0 and severe["receptor_severe_clashes"] > 0
+    assert severe["substrate_clashes"] == 0
 
 
 def test_the_mirror_image_is_refused(cache, tmp_path):
@@ -269,14 +288,16 @@ def test_carbon_centres_of_a_metal_complex_are_checked(cache, tmp_path):
 def test_names_that_do_not_fit_the_bonds_stop_the_run(cache, tmp_path):
     rx = Reaction(definition(), cache / "mols")
     atoms = read_model(model(rx, tmp_path / "m_model_0.cif"))
-    rx.check_names(atoms)
+    good = read_model(tmp_path / "m_model_0.cif")
+    assert rx.fit_names([atoms]) == [True]
     residue = atoms[rx.ligand_chain["S"]][0][1]
     names = list(residue)
     residue.update(dict(zip(names, [residue[n] for n in names[3:] + names[:3]])))
     for n in names[:3]:
         residue[n] = residue[n] + 5.0 * names.index(n)
     with pytest.raises(RuntimeError, match="same RDKit version"):
-        rx.check_names(atoms)
+        rx.fit_names([atoms, atoms])
+    assert rx.fit_names([good, atoms]) == [True, False]          # the names fit in one model, so the other is distorted
 
 
 # ---- inputs
@@ -289,16 +310,57 @@ def test_the_free_input_has_no_restraints(cache):
     assert [s["ligand"].get("conformer_restraints") for s in held["sequences"][1:]] == [True, None, None]
     assert held["sequences"][3]["ligand"] == {"id": "D", "ccd": "ZN"}
     r = held["restraints_config"]
-    n, c = rx.ligands["S"].name("1"), rx.ligands["D"].name("11")
-    assert r["distance_restraints_config"] == [{
+    n, c, cl = rx.ligands["S"].name("1"), rx.ligands["D"].name("11"), rx.ligands["D"].name("12")
+    assert r["distance_restraints_config"][0] == {
         "atom_selection1": f"chain B and name {n}", "atom_selection2": f"chain C and name {c}",
-        "flat-bottomed": {"target_distance1": 2.8, "target_distance2": 3.6}}]
+        "flat-bottomed": {"target_distance1": 2.8, "target_distance2": 3.6}}
+    # The 2-heavy-atom ligand D (MeCl) gets an internal C-Cl bond restraint instead of conformer_restraints
+    assert len(r["distance_restraints_config"]) == 2
+    bond_r = r["distance_restraints_config"][1]
+    assert {bond_r["atom_selection1"], bond_r["atom_selection2"]} == {
+        f"chain C and name {c}", f"chain C and name {cl}"}
+    assert 1.65 < bond_r["flat-bottomed"]["target_distance1"] < 1.78 < bond_r["flat-bottomed"]["target_distance2"] < 1.90
     assert r["angle_restraints_config"][0]["flat-bottomed1"] == {"target_angle1": 160.0}
+
+
+def test_two_atom_ligand_gets_bond_length_restraint(cache):
+    """Diatomic heavy-atom ligands like formaldehyde get a bond-order-aware distance restraint."""
+    data = definition(
+        ligands=[{"key": "S", "smiles": ALA}, {"key": "F", "smiles": "[CH2:11]=[O:12]"}, {"key": "Z", "ccd": "ZN"}],
+        contacts=[{"type": "form", "a": "S@1", "b": "F@11"}], angles=[])
+    rx = Reaction(data, cache / "mols")
+    dists = restraints(rx)["distance_restraints_config"]
+    assert len(dists) == 2
+    co = dists[1]
+    assert 1.14 < co["flat-bottomed"]["target_distance1"] < 1.22 < co["flat-bottomed"]["target_distance2"] < 1.30
+
+
+def test_collapsed_two_atom_ligand_is_marked_distorted(cache, tmp_path):
+    """A 2-heavy-atom ligand collapsed to <0.7 A by unrestrained minimization is rejected as distorted."""
+    data = definition(
+        ligands=[{"key": "S", "smiles": ALA}, {"key": "D", "smiles": "[CH2:11]=[O:12]"}],
+        contacts=[{"type": "form", "a": "S@1", "b": "D@11"}], angles=[])
+    rx = Reaction(data, cache / "mols")
+    good = read_model(model(rx, tmp_path / "good_model_0.cif", bond=1.22))
+    collapsed = read_model(model(rx, tmp_path / "bad_model_0.cif", bond=0.42))
+    assert rx.fit_names([good, collapsed]) == [True, False]
+
+
+def test_chain_order_tiebreak_uses_numeric_distance(cache, tmp_path):
+    """Numeric distance (2.5 < 10.0) breaks ties between equal chains instead of lexicographic string order."""
+    two = [{"key": k, "sequence": SEQUENCE, "msa": "empty"} for k in "AB"]
+    rx = Reaction(definition(proteins=two, contacts=[{"type": "form", "a": "S@1", "b": "A:G1@N"}], angles=[]), cache / "mols")
+    # Place chain A at y=10.5 (d=10.5 A, missed=1) and chain B at y=6.5 (d=6.5 A, missed=1) — lexicographically "10.50" < "6.50"
+    m = read_model(model(rx, tmp_path / "m_model_0.cif"))
+    m["A"] = [(rn, {k: x + np.array([0.0, -1.5, 0.0]) for k, x in xyz.items()}, el) for rn, xyz, el in m["A"]]
+    m["B"] = [(rn, {k: x + np.array([0.0, -35.5, 0.0]) for k, x in xyz.items()}, el) for rn, xyz, el in m["B"]]
+    res = rx.check(m)
+    assert res["missed"] == 1 and res["chains"] == {"A": "B", "B": "A"}
 
 
 def test_the_closest_of_several_atoms_is_restrained(cache):
     contacts = [{"type": "metal", "a": "S@5", "a_any_of": ["S@5", "S@6"], "b": "Z@ZN"}]
-    rx = Reaction(definition(ligands=[*definition()["ligands"], {"key": "Z", "ccd": "ZN"}], contacts=contacts, angles=[]),
+    rx = Reaction(definition(ligands=[{"key": "S", "smiles": ALA}, {"key": "Z", "ccd": "ZN"}], contacts=contacts, angles=[]),
                   cache / "mols")
     r = restraints(rx)
     assert "distance_restraints_config" not in r
@@ -570,6 +632,29 @@ def test_metal_ions_get_ionic_radii(monkeypatch):
     exec("def _vdw_radius(z):\n    return 2.0", featurizer.__dict__)
     with pytest.raises(SystemExit, match="v1.0.0"):
         launch.set_radii({30: 0.74})
+
+
+def test_a_bond_to_the_protein_is_held_and_not_repelled(cache, tmp_path, monkeypatch):
+    """The overlap term of RGI-toolkit takes the bonds of a model from its arguments; the launcher adds this one."""
+    ligands = [{"key": "S", "smiles": "[CH3:1][C:2]=[O:3]"}]
+    rx = Reaction(definition(ligands=ligands, contacts=[], angles=[], bonds=[["A:S103@OG", "S@2"]]), cache / "mols")
+    assert rx.bonds == [["S@2", "A:S103@OG"]]
+    held = restraints(rx)["distance_restraints_config"][0]
+    assert held["atom_selection2"] == "chain A and resid 3 and name OG"
+    assert 1.3 < held["flat-bottomed"]["target_distance1"] < held["flat-bottomed"]["target_distance2"] < 1.6
+    (tmp_path / "in.yaml").write_text(yaml.safe_dump(boltz_input(rx, restrained=True)))
+    bonds = launch.bonds_of(tmp_path / "in.yaml")
+    name = rx.ligands["S"].numbers["2"]
+    assert bonds == [(("B", 1, name), ("A", 3, "OG"))]
+    chemistry = types.ModuleType("rgi_toolkit._vdw_chemistry")
+    chemistry.build_chemistry = lambda ligands, elements, records, config, uids, bonds, planes: bonds
+    monkeypatch.setitem(sys.modules, "rgi_toolkit._vdw_chemistry", chemistry)
+    launch.join(bonds)
+    atoms = [types.SimpleNamespace(chain=c, resid=i, name=n, index=k, mol_type=t) for k, (c, i, n, t) in enumerate(
+        [("A", 2, "OG", "protein"), ("A", 3, "OG", "protein"), ("B", 1, "X", "ligand"), ("B", 2, name, "ligand")])]
+    assert chemistry.build_chemistry([], None, atoms, {}, None, bonds=[(0, 1)]) == [(0, 1), (3, 1)]     # one position per ligand atom
+    with pytest.raises(SystemExit, match="0 atoms for the bonded atom"):
+        chemistry.build_chemistry([], None, atoms[:2])
 
 
 def test_launcher_needs_nothing_from_pairzyme():

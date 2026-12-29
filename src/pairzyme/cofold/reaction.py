@@ -17,8 +17,9 @@ from ..defaults import (
     COFOLD_CARBONYL_DEG,
     COFOLD_CLASH_A,
     COFOLD_HYDRIDE_MIN_DEG,
+    COFOLD_IN_LINE_MIN_DEG,
     COFOLD_LIMIT_A,
-    DEFAULT_IN_LINE_ANGLE_MIN_DEG,
+    COFOLD_RECEPTOR_CLASH_A,
     IONIC_RADII_A,
 )
 
@@ -172,9 +173,11 @@ class Reaction:
         unknown = set(data) - _KEYS
         if unknown:
             raise DefinitionError(f"unknown key(s) {sorted(unknown)}; known: {sorted(_KEYS)}")
-        for key in ("case", "proteins", "ligands", "contacts"):
+        for key in ("case", "proteins", "ligands"):
             if not data.get(key):
                 raise DefinitionError(f"the definition needs {key}")
+        if not data.get("contacts") and not data.get("bonds"):
+            raise DefinitionError("the definition needs contacts, or bonds to the protein")
         self.data = data
         self.case = str(data["case"])
         keys = [x["key"] for x in [*data["proteins"], *data["ligands"]]]
@@ -189,9 +192,13 @@ class Reaction:
         self.ligands = {d["key"]: Ligand(d, substrate, dictionary) for d in data["ligands"]}
         self.ligand_chain = {k: next(letters) for k in self.ligands}
         self.substrate = substrate or next(iter(self.ligands))
-        self.contacts = [dict(c) for c in data["contacts"]]
+        self.contacts = [dict(c) for c in data.get("contacts") or []]
         self.angles = [dict(a) for a in data.get("angles") or []]
-        self.bonds = data.get("bonds") or []       # [["P@3", "B:T502@N"]]: a group of the enzyme written as a ligand
+        self.bonds = []                            # [["P@3", "B:T502@N"]]: a group of the enzyme written as a ligand
+        for bond in data.get("bonds") or []:
+            if not isinstance(bond, (list, tuple)) or len(bond) != 2 or sum(":" in str(t).split("@")[0] for t in bond) != 1:
+                raise DefinitionError(f"a bond joins an atom of a ligand and one of a protein: {bond}")
+            self.bonds.append(sorted(bond, key=lambda t: ":" in t.split("@")[0]))
         for c in self.contacts:
             if c.get("type") not in CONTACT_TYPES or "a" not in c or "b" not in c:
                 raise DefinitionError(f"a contact needs a, b and one of the types {CONTACT_TYPES}: {c}")
@@ -207,7 +214,9 @@ class Reaction:
             if not all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in g):
                 raise DefinitionError("equivalent_together is a list of groups, each a list of pairs: "
                                       "[[[S@1, S@2], [S@3, S@4]]]")
-        for m in self.readings():                  # every atom that is named must exist
+        for t in itertools.chain(*self.bonds):     # every atom that is named must exist
+            self.atom(t)
+        for m in self.readings():
             for t in [*(c[k] for c in self.contacts for k in "ab"), *(a[k] for a in self.angles for k in "abc")]:
                 self.atom(m.get(t, t))
         for c in self.contacts:
@@ -256,6 +265,21 @@ class Reaction:
         if where not in self.ligands:
             raise DefinitionError(f"atom {t}: there is no ligand {where}")
         return self.ligand_chain[where], 1, self.ligands[where].name(name)
+
+    def bond_length(self, a: str, b: str) -> float:
+        """Usual length (A) of a single bond between two atoms: the sum of their covalent radii."""
+        from rdkit import Chem
+
+        table = Chem.GetPeriodicTable()
+
+        def radius(t):
+            chain, _, name = self.atom(t)
+            for key, c in self.ligand_chain.items():
+                if c == chain:
+                    lig = self.ligands[key]
+                    return table.GetRcovalent(lig.mol.GetAtomWithIdx(lig.names.index(name)).GetAtomicNum())
+            return table.GetRcovalent("Se" if name == "SE" else name[0])
+        return radius(a) + radius(b)
 
     def contact_kind(self, c: dict) -> str:
         """The key of the distance limits: a hydrogen abstraction depends on what takes the hydrogen."""
@@ -421,21 +445,39 @@ class Reaction:
 
     def check(self, model: dict) -> dict:
         """Conditions that ``model`` (see `read_model`) misses, the measured values, clashes and the chain order."""
+        cl = self.split_clashes(model)
+        clashes = cl["substrate_clashes"] + cl["receptor_severe_clashes"]
+        missed, _, text, chains = min(self._chain_orders_scored(model), key=lambda r: r[:2])
+        stereo = self.wrong_stereo(model)
+        return {"missed": missed, "geometry": text, "clashes": clashes,
+                "substrate_clashes": cl["substrate_clashes"],
+                "receptor_clashes": cl["receptor_clashes"],
+                "receptor_severe_clashes": cl["receptor_severe_clashes"],
+                "closest_contact_A": round(cl["substrate_closest_A"], 2),
+                "receptor_closest_A": round(cl["receptor_closest_A"], 2) if cl["receptor_closest_A"] is not None else None,
+                "wrong_stereo": stereo, "chains": chains, "ok": missed == 0 and clashes == 0 and not stereo}
+
+    def _chain_orders_scored(self, model: dict) -> list[tuple[int, float, str, dict[str, str]]]:
+        """(conditions missed, total contact distance, measured values, chain map) per order of equal chains."""
         first, rows = self.protein_chain, []
-        clashes, nearest = self.clashes(model)
         try:
             for chains in self._same_chains():
                 self.protein_chain = chains
-                missed, text = self._geometry(model)
-                rows.append((missed, text, chains))
+                missed, total, text = self._geometry_scored(model)
+                rows.append((missed, total, text, chains))
         finally:
             self.protein_chain = first
-        missed, text, chains = min(rows, key=lambda r: r[:2])
-        stereo = self.wrong_stereo(model)
-        return {"missed": missed, "geometry": text, "clashes": clashes, "closest_contact_A": round(nearest, 2),
-                "wrong_stereo": stereo, "chains": chains, "ok": missed == 0 and clashes == 0 and not stereo}
+        return rows
+
+    def chain_orders(self, model: dict) -> list[tuple[int, str, dict[str, str]]]:
+        """(conditions missed, measured values, chain of every protein) for each order of the equal chains."""
+        return [(missed, text, chains) for missed, _, text, chains in self._chain_orders_scored(model)]
 
     def _geometry(self, model: dict) -> tuple[int, str]:
+        missed, _, text = self._geometry_scored(model)
+        return missed, text
+
+    def _geometry_scored(self, model: dict) -> tuple[int, float, str]:
         def xyz(t):
             chain, i, name = self.atom(t)
             return model[chain][i - 1][1][name]
@@ -455,7 +497,7 @@ class Reaction:
                 v = angle(q(a["a"]), q(a["b"]), q(a["c"]))
                 text.append(f"{a['type']} {v:.0f}")
                 if a["type"] == "inline":
-                    missed += v < DEFAULT_IN_LINE_ANGLE_MIN_DEG
+                    missed += v < COFOLD_IN_LINE_MIN_DEG
                 else:
                     missed += not COFOLD_CARBONYL_DEG[0] <= v <= COFOLD_CARBONYL_DEG[1]
             for centre, source, x, y, sign in self._faces:
@@ -470,7 +512,7 @@ class Reaction:
                         missed += v < COFOLD_HYDRIDE_MIN_DEG
             if best is None or (missed, total) < best[:2]:
                 best = (missed, total, "; ".join(text))
-        return best[0], best[2]
+        return best[0], best[1], best[2]
 
     def _hydride_angle(self, model: dict, donor: str, acceptor) -> float | None:
         """C-H...C with the hydrogen at its ideal place on the donor; the best one of a CH2 or a CH3."""
@@ -496,21 +538,46 @@ class Reaction:
             return None
         return max(angle(o, o + 1.09 * h / np.linalg.norm(h), acceptor) for h in hydrogens)
 
-    def clashes(self, model: dict) -> tuple[int, float]:
-        """Close contacts of the ligands with any other molecule, and the closest one."""
+    def split_clashes(self, model: dict) -> dict:
+        """Close contacts of the substrate (< `COFOLD_CLASH_A`) and of non-substrate ligands separately.
+
+        Non-substrate ligands (cofactors, water) reject a model only when they severely interpenetrate another
+        receptor molecule (< `COFOLD_RECEPTOR_CLASH_A`); contacts up to `COFOLD_CLASH_A` are counted for warning."""
+        sub_chain = self.ligand_chain[self.substrate]
         ligand_chains = set(self.ligand_chain.values())
         joined = {self.atom(a)[0]: self.atom(b)[0] for a, b in self.bonds}     # one molecule with the protein
         atoms = [(chain, x) for chain, residues in model.items() for _, xyz, elements in residues
                  for name, x in xyz.items() if elements[name] not in _NO_CLASH]
         xyz = np.array([x for _, x in atoms])
         molecule = np.array([joined.get(c, c) for c, _ in atoms])
-        n, nearest = 0, 99.0
+        sub_mol = joined.get(sub_chain, sub_chain)
+        n_sub, sub_near = 0, 99.0
+        n_rec, n_rec_sev, rec_near, has_rec_lig = 0, 0, 99.0, False
         for chain, x in atoms:
-            if chain in ligand_chains:
-                d = np.linalg.norm(xyz - x, axis=1)[molecule != joined.get(chain, chain)]
-                nearest = min(nearest, float(d.min()))
-                n += int((d < COFOLD_CLASH_A).sum())
-        return n, nearest
+            if chain == sub_chain:
+                d = np.linalg.norm(xyz - x, axis=1)[molecule != sub_mol]
+                sub_near = min(sub_near, float(d.min(initial=99.0)))
+                n_sub += int((d < COFOLD_CLASH_A).sum())
+            elif chain in ligand_chains:
+                has_rec_lig = True
+                m_this = joined.get(chain, chain)
+                d = np.linalg.norm(xyz - x, axis=1)[(molecule != m_this) & (molecule != sub_mol)]
+                rec_near = min(rec_near, float(d.min(initial=99.0)))
+                n_rec += int((d < COFOLD_CLASH_A).sum())
+                n_rec_sev += int((d < COFOLD_RECEPTOR_CLASH_A).sum())
+        return {
+            "substrate_clashes": n_sub,
+            "substrate_closest_A": sub_near,
+            "receptor_clashes": n_rec,
+            "receptor_severe_clashes": n_rec_sev,
+            "receptor_closest_A": rec_near if has_rec_lig else None,
+        }
+
+    def clashes(self, model: dict) -> tuple[int, float]:
+        """Rejecting close contacts (substrate < `COFOLD_CLASH_A` plus severe receptor ligand < `COFOLD_RECEPTOR_CLASH_A`)
+        and the closest substrate contact."""
+        cl = self.split_clashes(model)
+        return cl["substrate_clashes"] + cl["receptor_severe_clashes"], cl["substrate_closest_A"]
 
     def _substrate_symmetry(self) -> tuple[list[list[int]], list[list[int]]]:
         """(exchanges of equal atoms, groups of end atoms that may change places in each of them).
@@ -587,18 +654,32 @@ class Reaction:
                    for a, b in itertools.combinations(range(len(chains)), 2)
                    for i, near in enumerate(trees[a].query_ball_tree(trees[b], 2.0)) for j in near)
 
-    def check_names(self, model: dict) -> None:
-        """Stop if the atom names of a ligand do not fit its bonds: the restraints would hold other atoms."""
+    def fit_names(self, models: list[dict]) -> list[bool]:
+        """Whether the ligands of each model have the bonds of the definition. Names of another RDKit version are wrong in
+        every model, and the restraints then hold other atoms, so stop if no model fits; a single one is distorted."""
+        wrong = [self._wrong_bonds(m) for m in models]
+        if wrong and all(wrong):
+            raise RuntimeError(f"{wrong[0]}. Boltz-2 names the atoms by their RDKit rank; "
+                               "use the same RDKit version in both environments, or more seeds if the model is distorted")
+        return [not w for w in wrong]
+
+    def _wrong_bonds(self, model: dict) -> str:
         for key, lig in self.ligands.items():
             residue = model.get(self.ligand_chain[key], [(None, {}, {})])[0]
             missing = [n for n in lig.names if n not in residue[1]]
-            wrong = [f"{lig.names[b.GetBeginAtomIdx()]}-{lig.names[b.GetEndAtomIdx()]}" for b in lig.mol.GetBonds()
-                     if not missing and np.linalg.norm(residue[1][lig.names[b.GetBeginAtomIdx()]]
-                                                       - residue[1][lig.names[b.GetEndAtomIdx()]]) > 2.8]
-            if (missing and len(missing) == len(lig.names)) or len(wrong) > max(1, lig.mol.GetNumBonds() // 10):
-                raise RuntimeError(f"ligand {key}: the atom names in the model do not fit its bonds "
-                                   f"({', '.join((missing or wrong)[:5])}). Boltz-2 names the atoms by their RDKit rank; "
-                                   "use the same RDKit version in both environments")
+            stretched, collapsed = [], []
+            if not missing:
+                for b in lig.mol.GetBonds():
+                    n1, n2 = lig.names[b.GetBeginAtomIdx()], lig.names[b.GetEndAtomIdx()]
+                    d = float(np.linalg.norm(residue[1][n1] - residue[1][n2]))
+                    if d > 2.8:
+                        stretched.append(f"{n1}-{n2}")
+                    elif d < 0.7:
+                        collapsed.append(f"{n1}-{n2}")
+            bad = collapsed + stretched
+            if (missing and len(missing) == len(lig.names)) or collapsed or len(stretched) > max(1, lig.mol.GetNumBonds() // 10):
+                return f"ligand {key}: the atom names in the model do not fit its bonds ({', '.join((missing or bad)[:5])})"
+        return ""
 
 
 def read_model(path: Path) -> dict:

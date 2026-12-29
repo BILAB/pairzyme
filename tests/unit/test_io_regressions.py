@@ -405,7 +405,7 @@ def test_sdist_contains_local_documentation_targets(tmp_path):
     archive, = (copy / "dist").glob("*.tar.gz")
     with tarfile.open(archive) as tf:
         files = {name.split("/", 1)[1] for name in tf.getnames() if "/" in name}
-    expected = {"README.md", "README.ja.md", "docs/figures/pairzyme-overview.svg"}
+    expected = {"README.md", "README.ja.md", "docs/figures/overview.svg", "docs/figures/overview.ja.svg"}
     for path in [*origin.glob("README*.md"), *origin.glob("docs/**/*.md"), *origin.glob("skills/**/*.md")]:
         expected.add(str(path.relative_to(origin)))
         text = path.read_text()

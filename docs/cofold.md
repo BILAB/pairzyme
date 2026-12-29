@@ -1,5 +1,7 @@
 # Co-folding the Reactant Complex
 
+<img src="figures/cofold.svg" alt="pairzyme cofold starts from reaction.yaml and runs free Boltz-2 (5 seeds × 5 models) filtered by reactive contacts, configured inline angles ≥ 135°, stereochemistry, substrate ≥ 2.3 Å, and non-substrate ≥ 1.5 Å. If none fits, restrained Boltz-2 runs with RGI-toolkit restraints, ±4% two-atom bond restraints, and ionic metal radii. The chosen model enters the agreement gate (median pocket-aligned substrate RMSD spread_A to other free models): ≤ 1.0 Å writes accepted complex_R.pdb, components.json, and pocket.json; > 1.0 Å or no comparison model writes them to uncertain/ with exit code 1 (result.json is always written at the output root)." width="840">
+
 `pairzyme cofold` predicts the protein with its substrate, cofactors and metals by Boltz-2. It accepts a model only if the reacting atoms are in place and the predictions agree on where the substrate binds. Use it if you have the sequence and know which atoms react.
 
 ```bash
@@ -60,6 +62,18 @@ Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mappin
 | `inline` | ≥ 135° | ≥ 160° |
 | `carbonyl` | 75–120° | 85–115° |
 
+## Key options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--seeds` | `0,1,2,3,4` | Comma-separated random seeds |
+| `--samples` | `5` | Models per seed (25 free models in total with the default seeds) |
+| `--boltz-python` | next to `boltz` on `PATH` | Python executable of the Boltz-2 environment |
+| `--cache` | `~/.boltz` | Boltz-2 weights and CCD molecule dictionary |
+| `--use-msa-server` | off | Send sequences without an `msa` entry to the ColabFold server (explicit `msa: empty` stays unaligned) |
+| `--prepare-only` | off | Check the reaction definition and write Boltz-2 inputs without a GPU |
+| `--boltz-arg` | none | Extra argument forwarded to `boltz predict` (repeatable) |
+
 ## Output
 
 | File | Content |
@@ -81,6 +95,5 @@ The restrained prediction needs [boltz_restr](https://github.com/cddlab/boltz_re
 
 - RGI-toolkit gives metal ions their van der Waals radii, which pushes ligands off a metal. PairZyme sets ionic radii when it starts Boltz-2 and leaves the installed files unchanged.
 - The atom names of a SMILES depend on the RDKit version. If the names in a model do not fit the molecule, the command stops.
-- `--prepare-only` checks the definition and writes the inputs without a GPU.
 - Finished seeds are kept, so the same command continues a run that was stopped.
-- If a protein has no `msa`, the command stops. `--use-msa-server` sends such sequences to the ColabFold server.
+- If a protein has no `msa` entry and `--use-msa-server` is not set, the command stops.

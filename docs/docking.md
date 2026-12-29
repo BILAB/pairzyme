@@ -1,5 +1,15 @@
 # Docking: R in the Pocket, P from R
 
+<img src="figures/build.svg" alt="pairzyme build in two modes plus reactive-docking options. A (Single-molecule state): gnina docks R, P is placed rigidly on the mapped atoms with non-common atoms relaxed by UFF, and P is scored with gnina --score_only without re-docking. B (Multi-molecule assembly): molecules in the receptor start in place (overlapping molecules moved off contacts first) while remaining molecules dock sequentially (forming pairs ≤ 5.0 Å), P conformers relax together with UFF to close new bonds, and every molecule is checked against its SMILES and for clashes. C (Reactive docking, --reactive-dock): multiseed (30 seeds, NAC ≤ 5.0 Å), gauss (Gaussian attraction via --user_grid), or tether (temporary bond, cut and relax)." width="840">
+
+Choose the mode that matches the reaction:
+
+| Situation | Mode | Section |
+|---|---|---|
+| One reacting molecule per state | Single-molecule build (`states: {R: ..., P: ...}`) | [States with one molecule](#states-with-one-molecule) |
+| Multiple reacting molecules, flexible substrate, or reacting protein residue | Multi-molecule assembly (`states: {R: [...], P: [...]}`) | [States with several molecules](#states-with-several-molecules) |
+| Best-scored pose is not reactive | Reactive search (`multiseed` + `select-pose`, `gauss`, `tether`) | [Searches that bring the reacting atoms together](#searches-that-bring-the-reacting-atoms-together) |
+
 `pairzyme build --config build.yaml --out out/` builds the R/P pair from a build YAML:
 
 ```yaml
@@ -143,3 +153,18 @@ coupled:
 | `num_modes`, `exhaustiveness`, `cpu`, `seed` | as above | gnina settings of this state |
 
 R and P are docked independently with `tether`; `mcs_rmsd_pocket` in `summary.json` tells how far apart their common atoms are.
+
+### Selecting one multiseed pose (`select-pose`)
+
+`pairzyme select-pose` measures every pose from a `multiseed` build (`_multipass/multipass_seed*.pdbqt`) and writes one pose as a receptor complex ready for `validate` and `handoff`:
+
+```bash
+pairzyme select-pose \
+    --docked out/ --receptor receptor.pdb \
+    --receptor-atom SAM:CE --angle-atom SAM:SD \
+    --ligand-smarts '[CH1]=[CX3]([CH3])[CH3]' --resname LIG --out selected/
+```
+
+- Filters: `--max-distance` (default `5.0` Å), `--min-angle` (default `150`° when `--angle-atom` or `--angle-ligand-index` is given; for an in-line displacement), `--min-clearance` (default `> 2.0` Å for ordinary heavy atoms; metal–donor pairs use `validate`'s `1.7` Å cutoff), and `--max-affinity` (default `0.0` kcal/mol).
+- Ranking: `--rank {score,angle,distance,affinity}` (default `score`: affinity + 1 kcal/mol per Å from `3.0` Å), or select an explicit pose with `--pose FILE:SEED:MODE` (`SEED:MODE` if unique; bypasses the filters).
+- Outputs: `poses.json`, `selection.json`, and `complex.pdb` when a pose is selected (with hydrogens and SMILES-derived CONECT bond orders). Exits with code 1 if automatic selection finds no passing pose or the chosen pose's stereochemistry differs from the docked SMILES.

@@ -1,6 +1,6 @@
 ---
 name: pairzyme-cli
-description: Per-subcommand reference for pairzyme (map / predict / build / curate / validate / run). 1-line input→output cheatsheet plus flag conventions. TRIGGER on questions about a specific subcommand, flag, or shell invocation. SKIP for install / AF3 workflow / receptor source-mode semantics — sibling skills cover those.
+description: Per-subcommand reference for pairzyme (paths / cofold / map / predict / build / curate / validate / handoff / mdflow-input / run). 1-line input→output cheatsheet plus flag conventions. TRIGGER on questions about a specific subcommand, flag, or shell invocation. SKIP for install / AF3 workflow / receptor source-mode semantics — sibling skills cover those.
 ---
 
 # pairzyme CLI
@@ -11,6 +11,8 @@ Top-level commands are flat; run `pairzyme --help` for the installed list.
 
 | sub | role | minimal command | primary output |
 |---|---|---|---|
+| `paths` | Build all states (R, IM, P) with restrained Boltz-2 and gnina and select least-motion paths | `pairzyme paths --config reaction.yaml --out paths/ --boltz-python /path/to/boltz/python` | `path1/` … `path8/` (`complex_<state>.pdb`, `components.json`), `paths.tsv`, `<state>/candidates.tsv`, `result.json`; exit 1 on `no_path` (`large_motion: true` writes per-state `places_<state>/` with exit 0) |
+| `cofold` | Predict reactant complex with free Boltz-2 (restrained only if none fits) and check geometry and 1.0 Å agreement | `pairzyme cofold --config reaction.yaml --out cofold/ --boltz-python /path/to/boltz/python` | `result.json` at output root plus `complex_R.pdb`, `components.json`, `pocket.json` (at root if accepted, in `uncertain/` if agreement fails); exit 1 if uncertain or no model fits |
 | `preflight` | Import/path and executable checks | `pairzyme preflight --mode existing` | JSON checks; nonzero on missing prerequisites |
 | `select-pose` | Measure every multiseed pose (reactive distance, attack angle, clearance) and write one as a complex | `pairzyme select-pose --docked docked --receptor rec.pdb --receptor-atom SAM:CE --angle-atom SAM:SD --ligand-smarts '[CH1]=[CX3]([CH3])[CH3]' --resname GPP --out sel` (angle at the substrate: `--angle-ligand-index k`; poses below `--min-angle` are dropped, by default 150°, a published criterion for in-line attack on phosphorus (Lee et al. 2008, doi:10.1021/ja076529e); methyl transfer is closer to linear, over 165°; the rest are ranked by affinity and distance) | `poses.json`, `complex.pdb` (H added, CONECT with SMILES bond orders), `selection.json`; exit 1 if no pose passes or the stereo differs |
 | `handoff` | Validate and package a complex for review before mdflow | `pairzyme handoff --complex-pdb C.pdb --smiles 'CCO' --out bundle` (several molecules: `--components out/components.json --state R` instead of `--smiles`) | candidate PDB, validation/mapping/provenance JSON and report; exit 1 if rejected |

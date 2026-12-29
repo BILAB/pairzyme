@@ -12,22 +12,24 @@ These commands compare or generate R/P geometries for review. Their outputs are 
 
 ## `pair-search`
 
-`pair-search` preserves native R/P components, atom identities and supplied connection records, transforming every P atom into R's frame. Ranking requires a complete, one-to-one correspondence between ligand heavy atoms. Reactive scoring requires uniquely resolved PDB names through `bond_changes_named` or `--bond-atoms`; numeric atom-map indices alone do not establish a PDB correspondence.
+`pair-search` preserves native R/P components, atom identities and supplied connection records, transforming every P atom into R's frame.
 
-When every native atom corresponds uniquely, the separate `R_diagnostic.pdb` and `P_diagnostic.pdb` files contain R records with corresponding endpoint coordinates. Otherwise only this diagnostic is omitted, with a recorded reason. Earlier diagnostic attempts are archived. The native P remains the product output; product chemistry is unassessed and `accepted_for_md` is false.
-
-Pair scores compare pose geometry. Their default weights are RMSD 1.0, reactive deviation 1.0, and clash 0.0, with targets of 2.9 Å for the unbonded state and 1.52 Å for the bonded state. Set `kind` to `forming` or `breaking` in `bond_changes_named`. In `--bond-atoms`, use `breaking=RES/ATOM-RES/ATOM` for a breaking bond. Unlabelled pairs are forming. A nonzero `--w-clash` includes the ligand–receptor clash counts from both poses. These are generic diagnostic targets, not reaction-specific NAC criteria. Changes in ligand heavy-atom count, or atom names without an authoritative correspondence, cause an explicit failure. Hydrogen-only differences permit heavy-atom ranking but prevent the full-topology diagnostic.
+- **Correspondence.** Ranking requires a complete one-to-one correspondence between ligand heavy atoms. Changes in heavy-atom count, or atom names without an authoritative correspondence, cause an explicit failure. Hydrogen-only differences allow heavy-atom ranking but prevent the full-topology diagnostic.
+- **Reactive scoring.** Reactive terms require uniquely resolved PDB names through `bond_changes_named` or `--bond-atoms`; numeric atom-map indices alone do not establish a PDB correspondence. Set `kind` to `forming` or `breaking` in `bond_changes_named` (or `breaking=RES/ATOM-RES/ATOM` in `--bond-atoms`; unlabelled pairs are forming).
+- **Weights and targets.** Default weights are RMSD `1.0`, reactive deviation `1.0`, and clash `0.0` (a nonzero `--w-clash` adds ligand–receptor clash counts from both poses). Default distance targets are `2.9 Å` (unbonded) and `1.52 Å` (bonded). These are generic diagnostic targets, not reaction-specific NAC criteria.
+- **Diagnostic files.** When every native atom corresponds uniquely, `R_diagnostic.pdb` and `P_diagnostic.pdb` reuse R's atom and connectivity records with R and transformed P coordinates, respectively; otherwise this diagnostic is omitted with a recorded reason. Earlier diagnostic attempts are archived. The native P remains the product output, with product chemistry unassessed and `accepted_for_md` set to `false`.
 
 ## Projections: `build-rp` and `project-curated`
 
 `build-rp` and `project-curated` generate reaction-coordinate projections, not independently relaxed product structures; validate them before further use. `project-curated` is the manual path for reactions the automatic mapping refuses (multi-step reactions, multi-fragment byproducts); the caller is responsible for its chemical validity. The [`pairzyme-reaction-mapping`](../skills/pairzyme-reaction-mapping/SKILL.md) skill describes how an agent judges the mapping when no QM/MM reference exists.
 
-`build-rp` checks that the reactant and product SDFs match the mapped molecules. It checks the distance of each projected forming bond within 0.1 Å. With `--metal-spec`, each metal is placed at the centroid of its listed donors.
+- **`build-rp`** checks that the reactant and product SDFs match the mapped molecules and checks that each projected forming-bond distance is within `0.1 Å` of its target. With `--metal-spec`, each metal is placed at the centroid of its listed donors.
+- **Atom resolution in `build-rp`.** Mapped atoms in the docked complex are located by connectivity; atoms with identical connectivity (such as C=O and C–OH oxygens) are distinguished by CONECT bond orders, hydrogens or bond lengths. If those data do not resolve the assignment, the command stops and names the ambiguous atoms (write bond orders with `add-ligand-conect`). When `--oracle-a` contains multiple residues with the ligand name, the docked ligand is compared with the one matching chain, number and insertion code.
+- **`project-curated`** accepts `CHAIN:RESSEQ` (including insertion codes such as `A:42B`) or a unique residue name in its spec. It updates retained CONECT records when atoms are renamed and removes connections to dropped atoms.
 
-`build-rp` finds the atoms of the map in the docked complex by connectivity. Atoms with the same connectivity but another role, such as the O of C=O and C–OH, are told apart by CONECT bond orders, hydrogens or bond lengths. If the file does not decide, the command stops and names the atoms; write the bond orders with `add-ligand-conect`. If the reference (`--oracle-a`) holds several residues with the name of the ligand, the docked ligand is compared with the one of the same chain, number and insertion code.
+## QM/MM reference comparison (`validate-oracle`)
 
-In a `project-curated` spec, use `CHAIN:RESSEQ` with the insertion code when present, for example `A:42B`. A unique residue name also works. The command updates retained connection records when atoms are renamed and removes connections to dropped atoms.
-
-## QM/MM Reference Comparison
-
-Repeat `--reactive-residue CHAIN:RESSEQ` for participating protein or water residues. A water oxygen that forms or breaks a bond to a non-water atom in the references is included automatically. If equivalent residues have different identifiers, use `--residue-map REFERENCE=CANDIDATE` with `CHAIN:RESSEQ` on each side. The command reports extra candidate heavy atoms and rejects incomplete comparisons.
+- Repeat `--reactive-residue CHAIN:RESSEQ` for participating protein or water residues.
+- A water oxygen that forms or breaks a bond to a non-water atom in the references is included automatically.
+- Map differing identifiers with `--residue-map REFERENCE=CANDIDATE` (`CHAIN:RESSEQ` on each side).
+- The command reports extra candidate heavy atoms and rejects incomplete comparisons.

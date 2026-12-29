@@ -2,7 +2,7 @@
 
 [Documentation](docs/index.md) | [日本語](README.ja.md)
 
-<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme workflow: atom map, receptor and pocket, R docked and P placed from R, validation, handoff to mdflow" width="100%">
+<img src="docs/figures/overview.svg" alt="PairZyme workflow. A (From sequence and reacting atoms): reaction.yaml feeds pairzyme paths (Boltz-2 and gnina per state, least-motion path selection, writing path1/ to path8/) or pairzyme cofold (free then restrained Boltz-2, spread ≤ 1.0 Å, writing complex_R.pdb). B (From structure and reaction SMILES, pairzyme run): map maps reaction SMILES, predict or curate prepares receptor.pdb and pocket.json in 5 source modes, and build docks R and places P from R. C (Validation and handoff): validate checks bonds, valence, stereo, and clashes (no clash ≤ 2.0 Å; rejected exits 1), handoff writes candidate_for_review, and mdflow-input writes system.yaml for mdflow." width="840">
 
 `pairzyme` is a Python CLI that builds the **reactant (R)** and **product (P)** complexes of an enzyme reaction from a **reaction SMILES** and a protein structure source, checks their chemistry, and hands the reviewed complexes to mdflow for MD.
 

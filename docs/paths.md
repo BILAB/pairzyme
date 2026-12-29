@@ -1,5 +1,7 @@
 # Paths of Least Motion
 
+<img src="figures/paths.svg" alt="pairzyme paths in two phases. A (Per-state candidates and filtering): restrained Boltz-2 (5 seeds per state, RGI-toolkit and ±4% ideal bond restraints for two-heavy-atom ligands), gnina docking (unbiased and pulled, up to 1,000 poses per state), and geometry and clash filtering (inline ≥ 135°, bond ≥ 0.7 Å, substrate ≥ 2.3 Å, non-substrate ≥ 1.5 Å with warnings for 1.5–2.3 Å). B (Least-motion selection and outputs): shared-pocket chain order, exact factored local-group symmetry, step ≤ 3.0 Å, docked cost +0.75 + 0.5·ΔE (rebuilt fallback if no path), and diverse path1/ to path8/ ≥ 2.0 Å apart." width="840">
+
 `pairzyme paths` builds the complex of every state of a reaction, for example reactant (R), intermediate (IM) and product (P), and chooses the combination along which the substrate moves least. Use it if you have the sequence and know which atoms react in each state.
 
 ```bash

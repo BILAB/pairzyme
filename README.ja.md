@@ -2,7 +2,7 @@
 
 [ドキュメント](docs/index.ja.md) | [English](README.md)
 
-<img src="docs/figures/pairzyme-overview.svg" alt="PairZyme のワークフロー：原子の対応付け、受容体とポケット、R のドッキングと R からの P の配置、検証、mdflow への受け渡し" width="100%">
+<img src="docs/figures/overview.ja.svg" alt="PairZyme のワークフロー。A（配列と反応原子から構築）：reaction.yaml から pairzyme paths（全状態で Boltz-2＋gnina、変化最小経路を選択し path1/〜path8/ を出力）または pairzyme cofold（自由→拘束 Boltz-2、一致 ≤ 1.0 Å で complex_R.pdb を出力）。B（構造と反応 SMILES から構築、pairzyme run）：map で原子対応表を作成し、predict / curate の 5 モードでポケットを用意し、build で R をドッキングして R から P を配置する。C（検証と mdflow への受け渡し）：validate で結合長・原子価・立体・重なり（> 2.0 Å、不合格は rejected）を検査し、handoff で candidate_for_review、mdflow-input で system.yaml を出力して mdflow へ渡す。" width="840">
 
 `pairzyme` は、**反応 SMILES** とタンパク質の構造（予測構造または既存の構造）から、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を mdflow の MD に渡す Python の CLI です。
 

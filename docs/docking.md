@@ -1,5 +1,7 @@
 # Docking: R in the Pocket, P from R
 
+<img src="figures/build.svg" alt="pairzyme build in two modes plus reactive-docking options. A (Single-molecule state): gnina docks R, P is placed rigidly on the mapped atoms with non-common atoms relaxed by UFF, and P is scored with gnina --score_only without re-docking. B (Multi-molecule assembly): molecules in the receptor stay fixed while remaining molecules dock sequentially (forming pairs ≤ 5.0 Å), P conformers relax together with UFF to close new bonds, and every molecule is checked against its SMILES and for clashes. C (Reactive docking, --reactive-dock): multiseed (30 seeds, NAC ≤ 5.0 Å), gauss (Gaussian attraction via --user_grid), or tether (temporary bond, cut and relax)." width="840">
+
 `pairzyme build --config build.yaml --out out/` builds the R/P pair from a build YAML:
 
 ```yaml

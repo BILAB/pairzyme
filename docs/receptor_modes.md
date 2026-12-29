@@ -1,5 +1,7 @@
 # Receptor Source Modes
 
+<img src="figures/modes.svg" alt="Five receptor source modes of pairzyme curate: af3, analogue, and homologue drop the ligand and use its centroid; apo has no ligand and requires --pocket-center (20 Å box); product keeps the ligand in receptor.pdb and uses its centroid. All five write receptor.pdb, stripped.pdb, and pocket.json, keeping metals and cofactors and dropping waters unless --keep-waters is set." width="840">
+
 `pairzyme curate` turns any receptor PDB into `receptor.pdb` and `pocket.json`. Every mode gives the same output, so the later stages do not depend on the starting point.
 
 | Mode | Input | Ligand action | Pocket source |

@@ -2,7 +2,7 @@
 
 [README](../README.md) | [日本語](index.ja.md)
 
-<img src="figures/pairzyme-overview.svg" alt="PairZyme workflow" width="100%">
+<img src="figures/overview.svg" alt="PairZyme workflow" width="840">
 
 PairZyme builds the reactant (R) and product (P) complexes of an enzyme reaction from a reaction SMILES and a protein structure source, validates their chemistry, and packages reviewed complexes for MD in mdflow.
 

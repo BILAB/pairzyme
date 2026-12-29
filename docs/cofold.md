@@ -1,5 +1,7 @@
 # Co-folding the Reactant Complex
 
+<img src="figures/cofold.svg" alt="pairzyme cofold starts from reaction.yaml and runs free Boltz-2 (5 seeds × 5 models) filtered by reactive contacts, inline ≥ 135°, stereochemistry, substrate ≥ 2.3 Å, and non-substrate ≥ 1.5 Å. If none fits, restrained Boltz-2 runs with RGI-toolkit restraints, ±4% two-atom bond restraints, and ionic metal radii. The chosen model enters the agreement gate (median pocket-aligned substrate RMSD spread_A to free models): ≤ 1.0 Å writes accepted complex_R.pdb, components.json, pocket.json, and result.json; > 1.0 Å writes to uncertain/ with exit code 1." width="840">
+
 `pairzyme cofold` predicts the protein with its substrate, cofactors and metals by Boltz-2. It accepts a model only if the reacting atoms are in place and the predictions agree on where the substrate binds. Use it if you have the sequence and know which atoms react.
 
 ```bash

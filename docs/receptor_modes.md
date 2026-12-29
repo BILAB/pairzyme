@@ -14,14 +14,12 @@
 
 `receptor.pdb` holds the ligand only in `product` mode. `stripped.pdb` is the same structure without the ligand, so it is the receptor to dock into; metals and cofactors stay in both.
 
-Curation keeps everything but the ligand and the waters (`--keep-waters` keeps these, too):
+Curation keeps everything except the ligand (kept in `receptor.pdb` in `product` mode) and waters (`--keep-waters` keeps waters as well):
 
-- Name the ligand with `--ligand`. Without it, the structure must hold one molecule besides protein, water and ions; if there are several, curation stops and lists them, because the name of a molecule does not tell a substrate from a cofactor or an additive. A single molecule is also not taken if it is bonded to the protein or is a common additive or cofactor. `--keep-resname` names a molecule as part of the enzyme, which leaves the others as candidates.
-- Metals, cofactors and additives stay and are listed. Remove what is not part of the enzyme with `--drop-resname`, such as glycerol in the pocket; `pocket.json` lists what was removed and the bonds that this cut.
-- Disulfides, and the bonds inside kept residues, are carried over, for mmCIF also the bond orders of its component table. Aromatic, delocalized and pi bonds become single and double bonds, for which the table should name the hydrogens and charges; if no arrangement fits, a warning says that the bonds are left out. Coordination bonds to metals are accepted. Any other bond between residues stops the curation, because the receptor would lose it.
-- Of the alternate locations of a residue, the most complete one is kept, and of equally complete ones the one with the highest occupancy.
-- A file with several models is refused; write the model to use to its own file.
-- A modified amino acid stops the curation unless you keep or drop it by name, because removing it would cut the chain.
+- **Ligand selection.** Name the ligand with `--ligand`. Outside `apo` mode, omitting `--ligand` requires a single candidate residue name after excluding protein, water, ions and `--keep-resname` entries (several copies of that name are allowed); curation also stops if that lone candidate is bonded to the protein or is a common additive or cofactor. Use `--keep-resname` to treat a molecule as part of the enzyme.
+- **Metals, cofactors and additives.** Retained by default and listed in `pocket.json`. Remove unwanted molecules (such as glycerol in the pocket) with `--drop-resname`; `pocket.json` records what was removed and any bonds cut.
+- **Bonds.** Disulfides, intra-residue bonds (with mmCIF component bond orders where available), and metal coordination bonds are carried over. Aromatic, delocalized and pi bonds are converted to single and double bonds using the component table's hydrogens and charges; if no Kekulé assignment fits, a warning is logged and that component's bonds are omitted. Any other inter-residue bond between retained residues stops curation.
+- **Alternate locations, models and modified residues.** For alternate locations, the most complete conformer (then highest occupancy) is kept. Multi-model files are refused; extract one model first. Modified amino acids stop curation unless explicitly kept or dropped by name.
 
 ```bash
 # Curate + verify atom order in one shot

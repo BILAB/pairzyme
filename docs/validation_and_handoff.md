@@ -46,30 +46,52 @@ pairzyme handoff --complex-pdb out/final_candidate_R_complex.pdb \
     --components out/components.json --state R --out candidate_R
 ```
 
-When a component supplies a mapped SMILES, the atom table must match each atom's element, bonded neighbours, bond orders and charge, so exchanged map numbers of C=O and C–OH are rejected. Validation requires explicit ligand CONECT bond orders and compares the full heavy-atom graph, charge, hydrogen count, and stereochemistry; missing chemistry is not inferred from proximity. For a reacting residue of the protein chain, only the two atoms of a peptide bond or of a recorded bond are exempt from the clash check, and only at the distance of a bond. The optional closest-distance probe is informational.
+When a component supplies a mapped SMILES, the atom table must match each atom's element, bonded neighbours, bond orders and charge, so exchanged map numbers (such as C=O and C–OH) are rejected.
+
+- As in `validate`, explicit ligand CONECT bond orders are required; missing chemistry is not inferred from proximity.
+- For a reacting residue of the protein chain, only the two atoms of a peptide bond or of a recorded bond are exempt from the clash check, and only at bonding distance.
+- The optional closest-distance probe is informational.
 
 ## Cofactor state and stereochemistry
 
-Select a residue for `cofactor-state` or `check-stereo` with `--resseq CHAIN:RESSEQ`. A plain residue number
-is accepted if it selects one residue. `cofactor-state` writes the target SMILES charges, bond orders and
-hydrogens and preserves links to other residues. New atoms are placed where they have the most room among all other
-heavy atoms, metals and ligands included. The report gives the closest atom of the protein and of all else for each new
-atom. If one lies within bonding distance of another residue, it is listed under `clashes` and the exit code is 1; remove
-or move that residue, often a water, or choose another mapping with `--map`.
+### `cofactor-state`
 
-`check-stereo` reports matches, differences and unspecified stereochemistry for atom centres and double bonds. Atoms with
-the same connectivity, such as CHO and CH₂OH, are told apart by hydrogens and bond lengths; if these do not decide, the
-command stops and asks for `--map`. The coordinates of a phosphodiester do not show which O is written as P=O, so either
-configuration of such a P is accepted. A P with S and O is checked.
+Converts a cofactor residue (for example SAH → SAM) to the charges, bond orders and hydrogens of a target SMILES while preserving coordinates of matched atoms and links to other residues:
 
-## MD input
+```bash
+pairzyme cofactor-state \
+    --pdb in.pdb --resseq A:402 --resname SAH \
+    --smiles '<target SMILES>' --out-resname SAM --new-atom-names CE --out sam.pdb
+```
 
-`mdflow-input` preserves PDB hybrid-36 residue numbers above 9999. Use `CHAIN:RESSEQ` keys in
-`protein.protonation`, including insertion codes. Use the same form in `components.from` to select an exact residue.
-Supplied prep and frcmod files with different contents
-get distinct names when their source names coincide. An unknown key in the spec stops the command.
+- Select the residue with `--resseq CHAIN:RESSEQ` (a plain residue number works when unique).
+- Generated placements are ranked first by clearance from non-water heavy atoms, then by clearance including waters. The JSON report lists the closest protein atom and closest non-protein atom for each new atom.
+- If a new atom lies within bonding distance of another residue, it is listed under `clashes` and the exit code is 1. Remove or move that residue (often a water), or supply an explicit mapping with `--map`.
 
-The command takes these points from the structure and stops if they are open:
+### `check-stereo`
+
+Compares 3D stereocentres and double bonds of a residue against a reference SMILES and exits with code 1 if stereochemistry specified in the reference SMILES differs or cannot be assigned:
+
+```bash
+pairzyme check-stereo --pdb receptor.pdb --resseq A:402 --resname SAM --smiles '<reference SMILES>'
+```
+
+- Atoms with identical connectivity (such as CHO and CH₂OH) are distinguished by hydrogens and bond lengths; if those do not decide, the command stops and asks for `--map`.
+- For a phosphodiester, either P configuration is accepted because coordinates do not distinguish which oxygen is written as P=O; a P bonded to both S and O is checked.
+
+## MD input (`mdflow-input` and `mdflow-restraints`)
+
+```bash
+pairzyme mdflow-input --spec spec.yaml --out md_in/ --parameterize
+# If the spec requests restraints, after `mdflow run --to prepare` builds run/a_top/complex.pdb:
+pairzyme mdflow-restraints --input md_in/ --prepared md_in/run/a_top/complex.pdb
+```
+
+`mdflow-input` prepares `complex_md.pdb`, component files (`prep`/`frcmod` with `--parameterize`), `system.yaml`, and `restraints.request.json`. When restraints are requested, `mdflow-restraints` maps the requested atoms by coordinates to the topology residue numbers in `a_top/complex.pdb` and updates `restraints.distance` in `system.yaml`.
+
+### Structure checks that stop the build
+
+The command derives the following states from the structure and stops if any remain ambiguous:
 
 | Point | Source, in this order | Stops if |
 |---|---|---|
@@ -78,22 +100,15 @@ The command takes these points from the structure and stops if they are open:
 | Chain breaks (written as TER) | distance from C to N | the distance is between 2.5 and 3 Å |
 | Ion parameters | element and charge of the SMILES, looked up in the ion library of AmberTools | the library has no such ion |
 
-The output lists the result under `protonation_states`, `chain_breaks` and `ion_library`. Hydrogens that are missing in
-the model do not stop the command: the usual state is taken and listed as not shown. Chain ends are always
-charged unless they are capped with ACE or NME.
+The JSON output records resolved states under `protonation_states`, `chain_breaks` and `ion_library`. Missing hydrogens in the input model do not stop the build: the usual state is taken and recorded as not shown.
 
-`charge_method: bcc` is combined with GAFF, and `abcg2` (the default) with GAFF2. `mmpbsa.ligand_mask` is written if
-the complex has one molecule besides ions and water; otherwise set it, because mdflow then takes the second chain as the
-ligand. Lists under `mdflow:` are added to the generated ones.
+### Spec conventions
 
-Restraints act during the equilibration, the restrained NPT (`rest_pr`) and the stepwise release (`pre_pr`). The
-production run is never restrained. The key `restrained_production` decides only whether `rest_pr` and `pre_pr` run
-(default: true).
-
-The manifest counts protein, nucleic acid and other heavy atoms separately. To retain a DNA or RNA chain,
-include it in `protein.chains` and set `mdflow.forcefield.general` to its leaprc name, such as `DNA.OL15`
-or `RNA.OL3`. For mixed DNA/RNA, prepare the topology with both force fields. List nucleic acid residues
-in `omit` when they are intentionally excluded.
+- **Residue keys and numbering.** Use `CHAIN:RESSEQ` (including insertion codes) in `protein.protonation` and `components.from`. PDB hybrid-36 residue numbers above 9999 are preserved. Unknown keys in the spec stop the command.
+- **Files and charges.** Supplied `prep` and `frcmod` files with different contents receive distinct names when their source names coincide. `charge_method: bcc` pairs with GAFF; `abcg2` (the default) pairs with GAFF2. Chain ends are charged unless capped with `ACE` or `NME`.
+- **MM/PBSA and extra keys.** `mmpbsa.ligand_mask` is set automatically when the spec does not supply an MM/PBSA selection and the complex has one molecule besides ions and water with a unique nonnumeric residue name; otherwise set it explicitly, because mdflow otherwise takes the second chain as the ligand. Lists under `mdflow:` are appended to the generated ones.
+- **Restraints.** Restraints act during equilibration, restrained NPT (`rest_pr`) and stepwise release (`pre_pr`); production (`pr`) is never restrained. `restrained_production` (default: `true`) controls only whether `rest_pr` and `pre_pr` run.
+- **Nucleic acids.** The manifest counts protein, nucleic acid and other heavy atoms separately. To keep DNA or RNA chains, include them in `protein.chains` and set `mdflow.forcefield.general` to its leaprc name (`DNA.OL15` or `RNA.OL3`); for mixed DNA/RNA, prepare the topology separately with both force fields. List excluded nucleic acid residues in `omit`.
 
 ## Report templates
 

@@ -1,30 +1,21 @@
-# PairZyme ドキュメント
+# ドキュメント
 
-[README](../README.ja.md) | [English](index.md)
+[English](index.md) | 日本語
 
-<img src="figures/overview.ja.svg" alt="PairZyme のワークフロー" width="840">
+ワークフロー図、インストール、最初の実行は [README](../README.ja.md) を参照してください。各ガイドページは英語で書かれています。
 
-PairZyme は、反応 SMILES とタンパク質の構造（予測構造または既存の構造）から、酵素反応の反応物（R）と生成物（P）の複合体を作り、化学構造を検証して、確認済みの複合体を mdflow の MD に渡します。
-
-各ページは英語で書かれています。
-
-## はじめに
-
-- [Installation](installation.md)：Python パッケージ、extra、外部ツール、`preflight`。
-- [Workflow](workflow.md)：5 つの段階、`run` コマンドと出力。
-
-## 段階
-
-1. [Atom mapping](atom_mapping.md)：`map`、4 種類の mapper、結合の変化。
-2. [Structure prediction](structure_prediction.md)：AF3 または Boltz による `predict`。
-   反応する原子が分かっている場合：[Co-folding](cofold.md)、配列から反応物の複合体を予測する `cofold`。[Paths of Least Motion](paths.md)、全状態の複合体を作る `paths`。
-3. [Receptor source modes](receptor_modes.md)：既存の構造からの `curate`。
-4. [Docking](docking.md)：`build`、反応前（R）のドッキング、R に合わせた反応後（P）の配置、build YAML の設定。
-5. [Validation and handoff](validation_and_handoff.md)：`validate`、`handoff`、`add-ligand-conect`、補因子の状態、MD の入力、報告書の雛形。
-
-## 診断と参考
-
-- [Pair diagnostics](pair_diagnostics.md)：`pair-prepare`、`pair-search`、`build-rp`、`project-curated`、`validate-oracle`。
-- [Agent skills](agent_skills.md)：同梱の skill の導入と、plugin としての読み込み。
-- [Limitations](limitations.md)：制限。
-- [Tests](testing.md)：テストのコマンドと smoke run。
+| ページ | 内容 |
+|---|---|
+| [Installation](installation.md) | Conda 環境、任意 extra（`docking`・`mapping`・`dev`）、外部ツール、`preflight` |
+| [Workflow](workflow.md) | ルート A（`paths` / `cofold`）、ルート B（`predict`/`curate` 後に `run`：`map` → `build` → `validate`）、mdflow への受け渡し |
+| [Paths of least motion](paths.md) | `paths`：各状態（R・IM・P）を拘束付き Boltz-2 と gnina で構築して反応条件と重なりで絞り込み、等価原子の対称性を考慮して基質移動が最小の経路と次点を選ぶ |
+| [Co-folding](cofold.md) | `cofold`：拘束なし Boltz-2 を優先し条件を満たす候補がない場合だけ拘束付きで再予測、選んだ候補と他の拘束なし予測群との基質 RMSD 中央値が 1.0 Å 以下なら採用 |
+| [Atom mapping](atom_mapping.md) | `map`：`rxnmapper`・`slap`・`mcs`・`given`・`auto` と結合変化の解析 |
+| [Structure prediction](structure_prediction.md) | `predict`：AF3 / Boltz の `prepare` → `run` → `collect`、起動スクリプト、AF3 設定 |
+| [Receptor source modes](receptor_modes.md) | `curate`：5 つの入力モード（`af3`・`apo`・`analogue`・`homologue`・`product`）、ポケット定義、`--verify-smiles` |
+| [Docking](docking.md) | `build` と `select-pose`：1 分子の R/P 配置、多分子 `assembly`、反応ドッキング（`multiseed`・`gauss`・`tether`） |
+| [Validation and handoff](validation_and_handoff.md) | `validate`、`handoff`、`add-ligand-conect`、`cofactor-state`、`check-stereo`、`mdflow-input`、`mdflow-restraints`、報告書雛形 |
+| [Pair diagnostics](pair_diagnostics.md) | `pair-prepare`、`pair-search`、`build-rp`、`project-curated`、`validate-oracle` |
+| [Agent skills](agent_skills.md) | Claude Code・Codex への `skills/` 導入とプラグイン読み込み |
+| [Limitations](limitations.md) | 予測・ドッキング・化学検証・MD 入力作成の適用範囲と制限 |
+| [Tests](testing.md) | 単体・統合テスト、`ruff` 検査、記録済み smoke テスト |

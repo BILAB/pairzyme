@@ -118,6 +118,22 @@ not establish that the reference mechanism is correct. The papers' pose
 recovery metric RMSD < 2 Å does not justify these package tolerances or
 their reactive-distance and metal-proximity targets.
 
+## Co-folding and paths of least motion defaults
+
+Constants are defined in `src/pairzyme/defaults.py` and consumed in `src/pairzyme/cofold/` and `src/pairzyme/paths/`.
+
+| Setting | Value and actual consumer | Rationale and limits |
+|---|---|---|
+| Co-folding seeds and samples | `COFOLD_SEEDS = (0, 1, 2, 3, 4)`, `COFOLD_SAMPLES = 5`; `src/pairzyme/cofold/run.py`, `cofold` | 25 free Boltz-2 models per reaction; restrained stage runs only when no free model fits. |
+| Reactive contact limits and restraint windows | `COFOLD_LIMIT_A` / `COFOLD_WINDOW_A`: `form` ≤ 4.0 Å (2.8–3.6), `hydride` ≤ 4.0 Å (3.0–3.8) and C–H···C ≥ 120° when computable (`COFOLD_HYDRIDE_MIN_DEG`), `proton` ≤ 3.5 Å (2.6–3.4), `metal` ≤ 2.6 Å (1.9–2.4), `hat_metal` ≤ 5.0 Å (3.6–4.8), `hat_radical` ≤ 4.0 Å (3.2–3.8); `src/pairzyme/cofold/reaction.py`, `inputs.py` | Flat-bottomed RGI-toolkit restraints lie inside the acceptance limits. Passing a contact check does not prove the reaction mechanism. |
+| Attack angle limits | `COFOLD_IN_LINE_MIN_DEG = 135.0°` (restraint target `COFOLD_IN_LINE_TARGET_DEG = 160.0°`), `COFOLD_CARBONYL_DEG = (75.0°, 120.0°)` (restraint 85–115°); `src/pairzyme/cofold/reaction.py`, `inputs.py` | Ground-state complex threshold (`135°`, separate from `select-pose`'s `150°` in-line cutoff); crystal transferase complexes show 138–141°. |
+| Covalent bond minimum and two-heavy-atom restraint | Internal ligand bond length `< 0.7 Å` in Boltz-2 models rejected (`src/pairzyme/cofold/reaction.py`, `Reaction.fit_names` / `_wrong_bonds`); two-heavy-atom ligands held to `±4%` of ideal length (`src/pairzyme/cofold/inputs.py`, `restraints`) | Prevents collapsed two-heavy-atom ligands when RGI-toolkit skips `conformer_restraints`. |
+| Substrate and non-substrate clash screens | `COFOLD_CLASH_A = 2.3 Å` (substrate heavy atoms, metals excluded), `COFOLD_RECEPTOR_CLASH_A = 1.5 Å` (non-substrate ligands; `1.5 ≤ d < 2.3 Å` kept, with warnings emitted in `paths`); `src/pairzyme/cofold/reaction.py`, `src/pairzyme/paths/run.py` | Rejects interpenetrating ligands while allowing crystallographic tight contacts on non-substrate cofactors/waters. |
+| Metal ionic radii | `IONIC_RADII_A` (11 common six-coordinate ions); `src/pairzyme/cofold/launch.py`, `set_radii` | Effective ionic radii (Shannon 1976, [doi:10.1107/S0567739476001551](https://doi.org/10.1107/S0567739476001551)) replace vdW radii in RGI-toolkit's overlap term at launch so ligands are not pushed off metals. |
+| Ensemble agreement gate | `COFOLD_SPREAD_A = 1.0 Å`; `src/pairzyme/cofold/run.py`, `cofold` | Median pocket-aligned (Cα within 10 Å, or whole protein if `< 4` Cα) substrate RMSD to ≥ 1 other free model. Chosen on known-structure reactions; removes most misplaced poses and some valid ones. |
+| Paths candidates | `PATHS_BOLTZ_SEEDS = (0, 1, 2, 3, 4)`, `PATHS_DOCK_SEEDS = 2`, `PATHS_DOCK_MODES = 50`; `src/pairzyme/paths/run.py`, `find_paths` | Five restrained Boltz-2 models per state (usable models serve as docking receptors); each seed docks plain and pulled when an attraction is defined, or uses covalent docking at `2×` modes for protein-bound substrates (up to 1,000 poses per state). |
+| Paths scoring and selection | `PATHS_STEP_LIMIT_A = 3.0 Å`, `PATHS_DOCKED_COST_A = 0.75 Å`, `PATHS_DOCK_SCORE_WEIGHT = 0.5 Å/(kcal/mol)`, `PATHS_APART_A = 2.0 Å`, `PATHS_KEEP = 8`; `src/pairzyme/paths/run.py`, `select.py` | Least-motion total combines inter-state shared-atom RMSD (under exact factored local-group symmetry) with docked cost and score penalty. A small shift is not proof of the true binding mode. |
+
 ## Execution evidence and reporting
 
 The recorded local docking smoke used GNINA `develop:8b86dbe` (build date

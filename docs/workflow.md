@@ -2,36 +2,50 @@
 
 <img src="figures/overview.svg" alt="PairZyme workflow" width="840">
 
-PairZyme is a reaction-aware multistate initializer for enzyme complexes. It takes a protein source (AF3 / Boltz / Chai output, apo crystal, analogue-bound crystal, homologue, or product-only PDB) and a reaction SMILES (or one SMILES per state), and produces ranked R / IM / P complex PDBs. These are initial structures for MD in mdflow and for QM/MM, ML/MM, restrained scans, NEB, or GSM path searches. The path search itself, ΔG‡ prediction, and final protonation state assignment are outside its scope.
+PairZyme builds initial reactant (R), intermediate (IM), and product (P) enzyme complexes for MD in mdflow and downstream QM/MM or ML/MM reaction-path calculations. QM/MM or ML/MM reaction-path searches, ΔG‡ estimation, and final protonation decisions remain downstream.
 
-## Stages
+## Route A: From sequence and reacting atoms
 
-| Stage | Command | What it does |
-|---|---|---|
-| 1. Atom map | `map` | Maps reactant atoms to product atoms and lists the bonds that break and form. |
-| 2. Receptor + pocket | `predict` or `curate` | Predicts the complex with AF3 or Boltz, or curates an existing structure, and writes `receptor.pdb` and `pocket.json`. |
-| 3. R/P pair | `build` | Docks the seed state R with gnina, then places P from the R positions of the mapped atoms. |
-| 2–3 from the sequence | `cofold`, then `build` | Predicts R with its cofactors by Boltz-2 and accepts it only if the reacting atoms are in place. `build` places P. |
-| 2–3 for all states | `paths` | Builds R, intermediates and P separately with Boltz-2 and gnina, and chooses the combination along which the substrate moves least. |
-| 4. Validate | `validate` | Compares the ligand with its SMILES and counts clashes. |
-| 5. Handoff | `handoff` | Packages one complex with its atom mapping and sources as `candidate_for_review` or `rejected`. |
+Use this route when you have the enzyme sequence and know which atoms react in each state. Both commands take one `reaction.yaml` definition.
 
-Stage pages: [Atom mapping](atom_mapping.md) · [Structure prediction](structure_prediction.md) · [Co-folding](cofold.md) · [Paths of least motion](paths.md) · [Receptor source modes](receptor_modes.md) · [Docking](docking.md) · [Validation and handoff](validation_and_handoff.md).
+| Command | Scope | Output | Guide |
+|---|---|---|---|
+| `paths` | All states (R, IM, P) built independently with restrained Boltz-2 and gnina; chooses the path of least substrate motion | `path1/` … `path8/` (`complex_<state>.pdb`, `components.json`), `paths.tsv`, `result.json` | [Paths of least motion](paths.md) |
+| `cofold` | Reactant (R) only; free Boltz-2 first, restrained fallback if none fits; accepted when the chosen model's median pocket-aligned substrate RMSD to the other free models is ≤ 1.0 Å | `result.json` at output root plus `complex_R.pdb`, `components.json`, `pocket.json` (at root if accepted, in `uncertain/` if agreement fails) | [Co-folding](cofold.md) |
 
-## One-command pipeline: `run`
+## Route B: From structure and reaction SMILES
+
+Use this route when starting from an existing PDB/CIF structure (crystal, analogue, homologue, product complex) or an unrestrained AF3/Boltz prediction.
+
+| Stage | Command | What it does | Guide |
+|---|---|---|---|
+| 1. Atom map | `map` | Maps reactant atoms to product atoms and lists broken and formed bonds (`--out mapping.json`). | [Atom mapping](atom_mapping.md) |
+| 2. Receptor + pocket | `predict` or `curate` | Predicts the complex with AF3/Boltz or curates an existing structure into `receptor.pdb`, `stripped.pdb`, and `pocket.json`. | [Structure prediction](structure_prediction.md), [Receptor source modes](receptor_modes.md) |
+| 3. Build R/P pair | `build` | Docks R with gnina, then places P from the mapped R atoms (single- or multi-molecule states). | [Docking](docking.md) |
+
+### One-command pipeline: `run`
 
 ```bash
 pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ```
 
-`run` maps the reaction, builds the complexes and validates every molecule in them. It writes `out_dir/{map/mapping.json, build/, validate/validation.json, REPORT.md}` and exits with code 1 if a complex fails.
+`run` chains `map` → `build` → `validate`, writes `out_dir/{map/mapping.json, build/, validate/validation.json, REPORT.md}`, and exits with code 1 if any complex fails.
 
-- The build YAML names the receptor and pocket. Prepare them first with `curate`, or with `predict` when starting from a sequence.
-- The atom map of the run replaces the R/P entry of `maps:` in the YAML.
-- `--reactive-dock` and `--relax` work as in `build` ([Docking](docking.md)).
-- If the reaction has more molecules than the build places, the complex is reported as `incomplete`. List every molecule under `states:`.
-- Without `--build-yaml`, only the atom map is written.
+- Prepare the receptor and pocket named in `build.yaml` first with `curate` or `predict`.
+- The computed atom map replaces the R/P entry under `maps:` in the build YAML.
+- `--reactive-dock` and `--relax` behave as in [`build`](docking.md).
+- List every molecule of each state under `states:`; a built endpoint whose molecule count differs from its mapped reaction SMILES is flagged `incomplete`, and missing endpoints are reported separately.
+- Without `--build-yaml`, `run` writes `map/mapping.json` and `REPORT.md` without building or validating complexes.
 
-## After `run`
+## Validation and handoff to mdflow
 
-Package each complex you accept with `pairzyme handoff` ([Validation and handoff](validation_and_handoff.md)). mdflow then runs MD on the `candidate_for_review` complex.
+Complexes from either route pass through the same chemical checks and handoff steps:
+
+| Step | Command | Role |
+|---|---|---|
+| 1. Validate | `validate` | Checks bond lengths and clashes (`≤ 2.0 Å`, or `≤ 1.7 Å` for metal–O/N/S) and compares one ligand's valence and 3D stereochemistry against its reference SMILES (use `handoff --components` for multi-molecule complexes). |
+| 2. Handoff | `handoff` | Packages `candidate.pdb`, `validation.json`, `atom_mapping.json`, `handoff.json`, sources, and `REPORT.md` as `candidate_for_review` or `rejected`. |
+| 3. MD input | `mdflow-input` | Assigns protonation and charges, writes `complex_md.pdb` and `system.yaml`, and generates component parameters with `--parameterize`. |
+| 4. MD restraints | `mdflow-restraints` | When the spec requests restraints, resolves restraint atoms to topology residue numbers after `mdflow run --to prepare`. |
+
+Details for all validation and handoff steps and helper commands (`add-ligand-conect`, `cofactor-state`, `check-stereo`): [Validation and handoff](validation_and_handoff.md).

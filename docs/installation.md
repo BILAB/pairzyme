@@ -21,7 +21,10 @@ Existing-structure validation and MCS mapping do not require AF3, gnina, Meeko, 
 
 ## External tools
 
-gnina, AF3 / Boltz, model parameters, and databases are supplied separately. AF3 install paths go in a run config YAML; [`examples/af3/af3_config.example.yaml`](../examples/af3/af3_config.example.yaml) is a placeholder template (see [Structure prediction](structure_prediction.md)).
+gnina, AF3 / Boltz, model parameters, and databases are supplied separately:
+
+- **AF3 (`predict`).** Put install paths in a run config YAML; [`examples/af3/af3_config.example.yaml`](../examples/af3/af3_config.example.yaml) is a placeholder template ([Structure prediction](structure_prediction.md)).
+- **Restrained Boltz-2 (`cofold` and `paths`).** Requires [boltz_restr](https://github.com/cddlab/boltz_restr) and [RGI-toolkit](https://github.com/cddlab/rgi_toolkit) in the Boltz-2 Python environment passed to `--boltz-python` ([Co-folding](cofold.md#installation)).
 
 ## Preflight
 

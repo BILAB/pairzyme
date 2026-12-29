@@ -5,7 +5,7 @@ pip install -e ".[dev]"
 pytest -q tests/unit            # fast, no external binaries
 PAIRZYME_QMMM_DIR=/<path>/QMMM \
     pytest -q tests/integration -m integration   # gated on gnina + obabel + a curated dataset
-ruff check src tests
+ruff check src tests skills
 ```
 
 The CPU suite checks orchestration, atom correspondence, native endpoint exports, and rejection of invalid chemistry. Optional curated-data tests require their reference dataset.

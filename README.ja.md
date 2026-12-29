@@ -1,82 +1,94 @@
-# PairZyme：反応 SMILES から作る酵素の反応物・生成物複合体
+# PairZyme
 
-[ドキュメント](docs/index.ja.md) | [English](README.md)
+[![License](https://img.shields.io/github/license/BILAB/pairzyme)](https://github.com/BILAB/pairzyme/blob/main/LICENSE) [![Release](https://img.shields.io/github/v/release/BILAB/pairzyme)](https://github.com/BILAB/pairzyme/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/BILAB/pairzyme/ci.yml?branch=main)](https://github.com/BILAB/pairzyme/actions/workflows/ci.yml)
 
-<img src="docs/figures/overview.ja.svg" alt="PairZyme のワークフロー。A（配列と反応原子から構築）：reaction.yaml から pairzyme paths（全状態で Boltz-2＋gnina、変化最小経路を選択し path1/〜path8/ を出力）または pairzyme cofold（自由→拘束 Boltz-2、一致 ≤ 1.0 Å で complex_R.pdb を出力）。B（構造と反応 SMILES から構築、pairzyme run）：map で原子対応表を作成し、predict / curate の 5 モードでポケットを用意し、build で R をドッキングして R から P を配置する。C（検証と mdflow への受け渡し）：validate で結合長・原子価・立体・重なり（> 2.0 Å、不合格は rejected）を検査し、handoff で candidate_for_review、mdflow-input で system.yaml を出力して mdflow へ渡す。" width="840">
+[English](README.md) | 日本語
 
-`pairzyme` は、**反応 SMILES** とタンパク質の構造（予測構造または既存の構造）から、酵素反応の**反応物（R）**と**生成物（P）**の複合体を作り、化学構造を検証して、確認済みの複合体を mdflow の MD に渡す Python の CLI です。
+**PairZyme**（`pairzyme`）は、タンパク質配列と状態ごとの反応原子定義（`paths`・`cofold`）、または立体構造と反応 SMILES（`run`）から、反応物（R）・中間体（IM）・生成物（P）の酵素複合体候補を構築し、リガンド化学構造の検証と [mdflow](https://github.com/BILAB/mdflow) 用 MD 入力の作成を行う Python CLI パッケージです。
 
-R/P の組は**1 つのコマンド**で作成・検証できます。
+<img src="docs/figures/overview.ja.svg" alt="PairZyme のワークフロー。A（配列と反応原子から構築）：reaction.yaml から pairzyme paths（全状態の複合体候補を Boltz-2 と gnina で作り、状態間で基質の移動が最小の経路を選んで path1/〜path8/ に出力）または pairzyme cofold（まず拘束なしで Boltz-2 予測を行い、反応条件を満たす候補がない場合だけ拘束付きで再予測。選んだ候補と他の拘束なし予測群との基質 RMSD 中央値が 1.0 Å 以下なら complex_R.pdb を出力）を実行する。B（構造と反応 SMILES から構築）：必要に応じて predict で構造予測し curate の 5 モードで受容体とポケットを用意したのち、pairzyme run が map・build（R ドッキングと R からの P 配置）・validate を連結実行する。C（検証と mdflow への受け渡し）：validate で結合長・原子価・立体化学・原子の重なり（通常 2.0 Å 以下、金属–配位原子 1.7 Å 以下を重なりと判定。いずれかの検査に不合格なら終了コード 1）を検査し、handoff で合格構造に candidate_for_review を付けてまとめ、mdflow-input で system.yaml を出力して mdflow へ渡す。" width="840">
+
+## クイックスタート
+
+### 1. インストール
+
+要件：Python 3.11 以降と RDKit、ドッキング利用時は Open Babel（いずれも `conda-forge` から導入）。外部ツール（`gnina`、AF3、Boltz-2 / `boltz_restr`）とデータベースは別途用意します。詳細は [Installation](docs/installation.md) を参照してください。
+
+```bash
+conda create -n pairzyme -c conda-forge python=3.11 pip rdkit openbabel
+conda activate pairzyme
+pip install -e .                       # 検証と MCS 原子対応付け
+pip install -e '.[docking,mapping]'    # gnina 用の Meeko と RXNMapper を追加
+pairzyme preflight --mode existing                     # ドッキング時は --mode docking
+pairzyme preflight --mode af3 --run-config af3.yaml    # AF3 の実行環境・モデル・DB を確認
+```
+
+### 2. 原子対応付けの動作確認
+
+外部バイナリを使わずに数秒で動作を確認できます。
+
+```bash
+pairzyme map -r 'CCO>>CC=O' --mapper mcs
+```
+
+### 3. 入力に応じたルートの選択
+
+| 開始条件 | コマンド | ガイド（英語） |
+|---|---|---|
+| 配列＋反応原子が既知（全状態：R・IM・P） | `pairzyme paths` | [Paths of least motion](docs/paths.md) |
+| 配列＋反応原子が既知（反応物 R のみ） | `pairzyme cofold` | [Co-folding](docs/cofold.md) |
+| 既存 PDB/CIF（結晶・AF3・Boltz・ホモログ・生成物） | `curate` → `run` | [Receptor source modes](docs/receptor_modes.md)、[Docking](docs/docking.md) |
+| 配列から AF3 / Boltz で構造予測したのちドッキング | `predict` → `run` | [Structure prediction](docs/structure_prediction.md)、[Workflow](docs/workflow.md) |
+| 既存複合体の化学検証と mdflow 入力の作成 | `validate` → `handoff` → `mdflow-input` | [Validation and handoff](docs/validation_and_handoff.md) |
+
+受容体と build YAML を用意済みなら、`run` で原子対応付け・R ドッキング・R からの P 配置・化学検証を 1 コマンドで実行できます。
 
 ```bash
 pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ```
 
-反応 SMILES と、受容体・ポケット・各状態のリガンド SDF を指定した build YAML から、このコマンドは次を実行します。
+## 主な機能
 
-**原子の対応付け → ポケットへの R のドッキング → R からの P の配置 → 検証**
+- 拘束付き Boltz-2 構造と gnina ポーズから反応の全状態（R・中間体・P）を構築し、基質の動きが最小の経路と次点候補を選ぶ（[Paths of least motion](docs/paths.md)）。
+- 配列から Boltz-2 で反応物複合体を予測し、反応の距離・角度条件を満たし、拘束なし予測群との基質 RMSD 中央値が 1.0 Å 以内の構造だけを採用する（[Co-folding](docs/cofold.md)）。
+- RXNMapper（既定）、SLAP、最大共通部分構造（`mcs`）、または複数手法の投票（`auto`）で反応原子の対応と結合変化を求める（[Atom mapping](docs/atom_mapping.md)）。
+- AF3 / Boltz で予測した構造（[Structure prediction](docs/structure_prediction.md)）や既存の PDB/CIF を入力とし、構造の出所に応じた `curate` の 5 つのモードで受容体とポケットを用意する（[Receptor source modes](docs/receptor_modes.md)）。
+- gnina で R をドッキングし、P は再ドッキングせず共通原子の位置から配置する（`tether` モードは各状態を独立にドッキング）。基質が 2 つ以上の反応、補因子、水、反応するタンパク質残基にも対応する（[Docking](docs/docking.md)）。
+- 結合長と原子の重なりを検証し、原子価と 3D 立体化学を明示的な SMILES と照合する。確認用の候補パッケージ（`handoff`）と `mdflow` 用の入力・拘束ファイルも出力する（[Validation and handoff](docs/validation_and_handoff.md)）。
+- 独立にドッキングした R/P ポーズの比較、R の構造から反応座標に沿って P 候補を作る射影、候補 R/P の組と QM/MM 参照構造の比較を診断として行う（[Pair diagnostics](docs/pair_diagnostics.md)）。
+- 同梱の Agent Skills を使って AI コーディングエージェントから一連のワークフローを実行できる（[Agent skills](docs/agent_skills.md)）。
 
-結果は `out_dir/`（`map/mapping.json`、`build/`、`validate/`、`REPORT.md`）に出力されます。続いて `pairzyme handoff` が、検証を通過した複合体を確認用にまとめます。MD は mdflow で実行します。
-
-## 機能
-
-- RXNMapper（既定）、SLAP、共通部分構造の探索、またはこれらの投票で反応の原子を対応付け、切れる結合とできる結合を列挙する（[Atom mapping](docs/atom_mapping.md)）。
-- 受容体とポケットを、AF3 または Boltz の予測（[Structure prediction](docs/structure_prediction.md)）か、既存の構造から 5 つの入力モードで用意する（[Receptor source modes](docs/receptor_modes.md)）。
-- Boltz-2 で配列から R を予測し、反応する原子が正しい配置にある場合だけ採用する（[Co-folding](docs/cofold.md)）。
-- 状態（R・中間体・P）ごとに複合体を別々に作り、基質の動きが最も小さい組み合わせと次点を選ぶ（[Paths of Least Motion](docs/paths.md)）。
-- gnina で R をドッキングし、P は再びドッキングせず、R での同じ原子の位置から配置する（[Docking](docs/docking.md)）。
-- 複数の分子が関わる反応を扱う。基質が 2 つ以上の反応、補因子、水、脱離基、反応するタンパク質の残基に対応する（[States with several molecules](docs/docking.md#states-with-several-molecules)）。
-- 各複合体を SMILES と照合し、原子の対応表と入力ファイルとともに確認用にまとめる（[Validation and handoff](docs/validation_and_handoff.md)）。
-- 別々にドッキングした R と P の姿勢の比較や、反応座標に沿った R の射影を、診断として行う（[Pair diagnostics](docs/pair_diagnostics.md)）。
-- 同梱の skill で、AI エージェントにワークフローを実行させる（[Agent skills](#agent-skills)）。
-
-## インストール
-
-要件：Python 3.11 以降と RDKit。ドッキングには Open Babel も必要です（RDKit と Open Babel は conda-forge から導入）。gnina、AF3 または Boltz、モデルのパラメータ、データベースは別途インストールします。
-
-```bash
-conda create -n <env_name> -c conda-forge python=3.11 pip rdkit openbabel
-conda activate <env_name>
-pip install -e .                       # validation and common-substructure mapping
-pip install -e '.[docking,mapping]'    # Meeko for docking, RXNMapper for mapping
-pairzyme preflight --mode docking    # checks Meeko, gnina and Open Babel
-```
-
-extra、preflight のモード、AF3 の設定は [docs/installation.md](docs/installation.md) にあります。
+ドキュメント全ページの一覧は [docs/index.ja.md](docs/index.ja.md) にあります。
 
 ## CLI サブコマンド
 
-| サブコマンド | 役割 | ドキュメント |
+| サブコマンド | 役割 | ガイド（英語） |
 |---|---|---|
-| `run` | map → build → validate を 1 つのコマンドで実行 | [workflow](docs/workflow.md) |
-| `map` | 反応 SMILES からの原子の対応付けと結合の変化 | [atom mapping](docs/atom_mapping.md) |
-| `predict` | AF3 / Boltz による構造予測：prepare → run → collect | [structure prediction](docs/structure_prediction.md) |
-| `cofold` | 配列と反応する原子からの、Boltz-2 による反応物の複合体の予測。条件に合う構造が無いときだけ拘束をかける | [co-folding](docs/cofold.md) |
-| `paths` | 配列と反応する原子からの、全状態の複合体の作成。Boltz-2 の構造とドッキングの候補から、基質の動きが最小の経路を選ぶ | [paths](docs/paths.md) |
-| `curate` | 既存の構造からの受容体とポケット（`af3 / apo / analogue / homologue / product`） | [receptor modes](docs/receptor_modes.md) |
-| `build` | build YAML からの R のドッキングと P の配置 | [docking](docs/docking.md) |
-| `validate` | 複合体 1 つの化学構造と配置の検査。残基は `CHAIN:RESSEQ` で指定 | [validation and handoff](docs/validation_and_handoff.md) |
-| `handoff` | mdflow の前に確認する、複合体 1 つの受け渡し用ファイル一式 | [validation and handoff](docs/validation_and_handoff.md) |
-| `add-ligand-conect` | PDB へのリガンドの CONECT レコードの書き込み | [validation and handoff](docs/validation_and_handoff.md) |
-| `preflight` | 依存関係の確認。AF3 については、設定した実行環境の中で確認 | [installation](docs/installation.md) |
-| `pair-prepare` / `pair-search` | 姿勢の集合と、診断用の R/P の組み合わせ | [pair diagnostics](docs/pair_diagnostics.md) |
-| `build-rp` / `project-curated` | 反応座標に沿った R → P の射影 | [pair diagnostics](docs/pair_diagnostics.md) |
-| `validate-oracle` | 反応中心（反応に関わる水も含む）を QM/MM の参照構造と比較 | [pair diagnostics](docs/pair_diagnostics.md) |
+| `paths` | 全状態（R・IM・P）を Boltz-2 と gnina で構築し、状態間で基質の移動が最小の経路を選択 | [paths](docs/paths.md) |
+| `cofold` | 配列から Boltz-2 で反応物複合体を予測し、反応の距離・角度条件と拘束なし予測群との一致度を確認 | [co-folding](docs/cofold.md) |
+| `run` | `map` → `build` → `validate` を 1 コマンドで実行 | [workflow](docs/workflow.md) |
+| `map` | 反応 SMILES から原子対応表と結合変化を出力 | [atom mapping](docs/atom_mapping.md) |
+| `predict` | AF3 / Boltz 構造予測（`prepare` → `run` → `collect`） | [structure prediction](docs/structure_prediction.md) |
+| `curate` | 5 モード（`af3 / apo / analogue / homologue / product`）から `receptor.pdb`・`stripped.pdb`・`pocket.json` を作成 | [receptor modes](docs/receptor_modes.md) |
+| `build` | build YAML から R をドッキングし P を配置（1 分子・多分子対応） | [docking](docs/docking.md) |
+| `select-pose` | 複数シードポーズを反応距離と攻撃角で選別して複合体を出力 | [docking](docs/docking.md) |
+| `validate` | 結合長・原子価・3D 立体化学・重なりを検査（`CHAIN:RESSEQ` 指定対応） | [validation and handoff](docs/validation_and_handoff.md) |
+| `handoff` | 検証済み複合体・原子対応表・ハッシュ・入力原本を確認用にまとめる | [validation and handoff](docs/validation_and_handoff.md) |
+| `mdflow-input` | `complex_md.pdb`・`system.yaml` を出力し、`--parameterize` 指定時は成分パラメータも作成 | [validation and handoff](docs/validation_and_handoff.md) |
+| `mdflow-restraints` | 拘束対象の原子をトポロジーの残基番号に対応付け、`system.yaml` の距離拘束を更新 | [validation and handoff](docs/validation_and_handoff.md) |
+| `add-ligand-conect` | SMILES に基づきリガンドの CONECT 結合次数と形式電荷を PDB へ記録 | [validation and handoff](docs/validation_and_handoff.md) |
+| `cofactor-state` / `check-stereo` | 補因子残基を指定 SMILES の化学状態へ変換、または 3D 立体化学を検査 | [validation and handoff](docs/validation_and_handoff.md) |
+| `preflight` | Python 依存関係・外部ツール・AF3 設定を確認 | [installation](docs/installation.md) |
+| `pair-prepare` / `pair-search` | ポーズ集合の作成と診断用 R/P ペアの順位付け | [pair diagnostics](docs/pair_diagnostics.md) |
+| `build-rp` / `project-curated` | R の構造から反応座標に沿って診断用の P 候補を生成 | [pair diagnostics](docs/pair_diagnostics.md) |
+| `validate-oracle` | 候補 R/P 構造を QM/MM 参照構造と比較 | [pair diagnostics](docs/pair_diagnostics.md) |
 
-すべてのオプションは `pairzyme <subcommand> --help` で表示されます。
+各サブコマンドの全オプションは `pairzyme <subcommand> --help` で確認できます。
 
-## ドキュメント
+## Agent skills
 
-[ドキュメントの目次](docs/index.ja.md) · [Workflow](docs/workflow.md) · [Installation](docs/installation.md) · [Limitations](docs/limitations.md) · [Tests](docs/testing.md)
-
-## Agent Skills
-
-`skills/` には、AI のコーディングエージェントが `pairzyme` のワークフローを実行するための Agent Skills があり、入口は `skills/pairzyme/SKILL.md` です。skill のフォルダを、Claude Code では `~/.claude/skills/` に、Codex では `~/.agents/skills/` にコピーします。`claude --plugin-dir .` で、リポジトリをローカルの Claude Code plugin として読み込むこともできます。詳細は [docs/agent_skills.md](docs/agent_skills.md) にあります。
-
-## 次の段階：MD
-
-`candidate_for_review` と判定された複合体が mdflow の入力になり、mdflow が MD の実行とトラジェクトリの解析を行います。
+`skills/` に Claude Code や Codex から `pairzyme` を実行するための Agent Skills を同梱しています（入口：[`skills/pairzyme/SKILL.md`](skills/pairzyme/SKILL.md)）。各スキルフォルダを `~/.claude/skills/` または `~/.agents/skills/` へコピーするか、`claude --plugin-dir .` で直接読み込みます。詳細は [docs/agent_skills.md](docs/agent_skills.md) を参照してください。
 
 ## ライセンス
 
-MIT.
+MIT ライセンスの下で配布しています。

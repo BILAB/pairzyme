@@ -16,9 +16,11 @@ from ..cofold.reaction import Reaction, load_definition, read_model
 from ..cofold.run import NOTE, _confidence, boltz_python, predict, write_model
 from ..defaults import (
     COFOLD_CLASH_A,
+    COFOLD_RECEPTOR_CLASH_A,
     PATHS_APART_A,
     PATHS_BOLTZ_SEEDS,
     PATHS_DOCK_MODES,
+    PATHS_DOCK_SCORE_WEIGHT,
     PATHS_DOCK_SEEDS,
     PATHS_DOCKED_COST_A,
     PATHS_KEEP,
@@ -26,18 +28,20 @@ from ..defaults import (
 )
 from .definition import ReactionPath
 from .rebuild import rebuild
-from .select import Layer, least_motion, pair_shift
+from .select import Layer, factored_pair_shift, least_motion
 
 log = logging.getLogger(__name__)
 
 _POCKET_A = 10.0
 _BOND_STRETCH = 1.25         # longest bond to the protein, as a multiple of the sum of the covalent radii
-_COLUMNS = ("id", "source", "seed", "score", "ok", "missed", "clashes", "wrong_stereo", "bond_ok", "geometry")
+_COLUMNS = ("id", "source", "seed", "score", "ok", "missed", "clashes", "wrong_stereo", "bond_ok", "geometry",
+            "receptor_clashes")
 
 
 def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache: Path = Path("~/.boltz"),
                seeds: tuple[int, ...] = PATHS_BOLTZ_SEEDS, dock_seeds: int = PATHS_DOCK_SEEDS,
                dock_modes: int = PATHS_DOCK_MODES, docked_cost: float = PATHS_DOCKED_COST_A,
+               dock_score_weight: float = PATHS_DOCK_SCORE_WEIGHT,
                step_limit: float = PATHS_STEP_LIMIT_A, apart: float = PATHS_APART_A, keep: int = PATHS_KEEP,
                threads: int = 8, msa_server: bool = False, stop_after: str | None = None,
                extra: tuple[str, ...] = (), predict_fn=predict, dock_fn=None, rebuild_fn=rebuild) -> dict:
@@ -70,7 +74,8 @@ def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache
     _remove_results(out_dir)
     result = {"case": path.case, "status": "prepared", "states": {}, "paths": [], "warnings": list(path.warnings),
               "settings": {"seeds": list(seeds), "dock_seeds": dock_seeds, "dock_modes": dock_modes,
-                           "docked_cost_A": docked_cost, "step_limit_A": step_limit, "apart_A": apart, "keep": keep},
+                           "docked_cost_A": docked_cost, "dock_score_weight": dock_score_weight,
+                           "step_limit_A": step_limit, "apart_A": apart, "keep": keep},
               "note": NOTE}
     for name, rx in path.states.items():
         if rx.face_undecided:
@@ -99,11 +104,11 @@ def find_paths(config: Path, out_dir: Path, *, python: Path | None = None, cache
             result["warnings"] += s.notes
             s.write_table()
         return _save(result, out_dir)
-    chosen = _choose(path, states, out_dir, docked_cost, step_limit, apart, keep)
+    chosen = _choose(path, states, out_dir, docked_cost, dock_score_weight, step_limit, apart, keep)
     if not chosen and any(s.ready() for s in states.values()):
         reason, added = _reason(path, states, step_limit), rebuild_fn(path, states, frame, step_limit, threads)
         if added:
-            chosen = _choose(path, states, out_dir, docked_cost, step_limit, apart, keep)
+            chosen = _choose(path, states, out_dir, docked_cost, dock_score_weight, step_limit, apart, keep)
         if chosen:
             result["warnings"].append(f"{reason}. The candidates of {', '.join(added)} were built again like those of the "
                                       "neighbouring state (source: rebuilt), so a small shift is no evidence for them")
@@ -153,6 +158,12 @@ class _State:
         self.own, self.lig = rx.ligand_chain[rx.substrate], rx.ligands[rx.substrate]
         for k, m in enumerate(self.models):
             self._add(k, m[self.own][0][1], "boltz", seeds[k], self.confidence[k])
+            row = self.rows[-1]
+            if self.whole[k] and row["receptor_clashes"] and not row["receptor_severe_clashes"]:
+                self.notes.append(
+                    f"{name}: non-substrate ligand in seed {seeds[k]} is {row['receptor_closest_A']:.2f} A from the "
+                    f"receptor (< {COFOLD_CLASH_A} A, >= {COFOLD_RECEPTOR_CLASH_A} A); kept with warning"
+                )
         self.docked = []
         run = dock_fn or pull.dock
         for k, m in self.receptors():
@@ -226,6 +237,17 @@ class _State:
     def atoms(self, xyz: dict) -> np.ndarray:
         return np.array([xyz[self.lig.numbers[n]] for n in self.numbers()])
 
+    def symmetry(self) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]]]:
+        """(backbone exchanges, disjoint local equivalent-atom groups), both as positions in `numbers`."""
+        full, groups = self.rx._substrate_symmetry()
+        full = [m for m in full if _same_hand(self.lig.mol, m)]
+        at = {self.lig.names.index(self.lig.numbers[n]): k for k, n in enumerate(self.numbers())}
+        order = sorted(at, key=at.get)
+        full_pos = list(dict.fromkeys(tuple(at[m[i]] for i in order) for m in full))
+        groups_pos = [tuple(at[i] for i in g if i in at) for g in groups]
+        groups_pos = [g for g in groups_pos if len(g) > 1]
+        return full_pos, groups_pos
+
     def exchanges(self) -> list[tuple[int, ...]]:
         """The exchanges of equal atoms, as positions in `numbers`."""
         full, groups = self.rx._substrate_symmetry()
@@ -256,10 +278,20 @@ class _State:
             r["chains"], r["turn"], r["shift"] = frame.fit(self.rx, model, self.atoms(r["xyz"]))
             r["place"] = self.atoms(r["xyz"]) @ r["turn"].T + r["shift"]
 
-    def layer(self, rows: list[dict], docked_cost: float) -> Layer:
+    def layer(self, rows: list[dict], docked_cost: float, dock_score_weight: float = 0.0) -> Layer:
         n = len(self.numbers())
-        return Layer(self.numbers(), np.array([r["place"] for r in rows]).reshape(-1, n, 3), self.exchanges(),
-                     np.array([0.0 if r["source"] == "boltz" else docked_cost for r in rows]))
+        costs = np.zeros(len(rows), float)
+        dock_idx = [k for k, r in enumerate(rows) if r["source"] in ("docked", "pulled")]
+        if dock_idx:
+            scores = np.array([float(rows[k]["score"]) for k in dock_idx], float)
+            best = float(scores.min())
+            for k, s in zip(dock_idx, scores):
+                costs[k] = docked_cost + dock_score_weight * max(0.0, s - best)
+        for k, r in enumerate(rows):
+            if r["source"] not in ("boltz", "docked", "pulled"):
+                costs[k] = docked_cost
+        same, groups = self.symmetry()
+        return Layer(self.numbers(), np.array([r["place"] for r in rows]).reshape(-1, n, 3), same, costs, groups)
 
     def write(self, r: dict, pdb: Path) -> dict:
         """The complex of a candidate in the common frame."""
@@ -272,10 +304,14 @@ class _State:
         """The best candidate of each place: models of Boltz-2 by confidence, then docked poses by score."""
         folder.mkdir(exist_ok=True)
         rows = sorted(self.ready(), key=lambda r: (r["source"] != "boltz", -r["score"] if r["source"] == "boltz" else r["score"]))
-        same, identity, out = self.exchanges(), tuple(range(len(self.numbers()))), []
-        ways = [tuple((i, q[i]) for i in identity) for q in same]
+        same, groups = self.symmetry()
+        nums = self.numbers()
+        identity, out = [tuple(range(len(nums)))], []
         for r in rows:
-            if len(out) < keep and all(pair_shift(r["place"][None], o["place"][None], ways)[0, 0] >= apart for o in out):
+            if len(out) < keep and all(
+                factored_pair_shift(r["place"][None], o["place"][None], nums, nums, identity, [], same, groups)[0, 0] >= apart
+                for o in out
+            ):
                 pdb = folder / f"complex_{self.name}_{len(out) + 1}.pdb"
                 if self.holds_its_molecules(r, self.write(r, pdb)):
                     out.append(r)
@@ -348,11 +384,32 @@ class _Frame:
     def __init__(self, states: list[_State]):
         first = states[0]
         self.model = first.most_confident()
-        self.chains = min(first.rx.chain_orders(self.model), key=lambda r: r[:2])[2]
         self.keys = list(first.rx.proteins)
         substrate = first.atoms(self.model[first.own][0][1])
         self.centre = substrate.mean(0)
-        self.near: dict[str, set[int]] = {key: set() for key in self.keys}
+        scored = first.rx._chain_orders_scored(self.model)
+        least = min(r[0] for r in scored)
+        tied = [(r[1], r[3]) for r in scored if r[0] == least]
+        if len(tied) == 1 or len(states) == 1:
+            self.chains = tied[0][1]
+        else:
+            # Among equal-chain assignments tied on missed conditions, pick the one whose site agrees across states
+            best_choice = None
+            for idx, (dist_sum, cand_chains) in enumerate(tied):
+                self.chains = cand_chains
+                self.near = {key: set() for key in self.keys}
+                self._add(self.model, self.chains, substrate)
+                away_sum = 0.0
+                for s in states[1:]:
+                    m = s.most_confident()
+                    x = s.atoms(m[s.own][0][1])
+                    _, turn, shift = self.fit(s.rx, m, x)
+                    away_sum += float(np.linalg.norm(x.mean(0) @ turn.T + shift - self.centre))
+                key_val = (round(away_sum, 3), dist_sum, idx)
+                if best_choice is None or key_val < best_choice[0]:
+                    best_choice = (key_val, cand_chains)
+            self.chains = best_choice[1]
+        self.near = {key: set() for key in self.keys}
         self._add(self.model, self.chains, substrate)
         for s in states[1:]:                       # residues around the substrate in any state
             m = s.most_confident()
@@ -405,11 +462,13 @@ def _superpose(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return r, b - r @ a
 
 
-def _choose(path: ReactionPath, states: dict[str, _State], out_dir: Path, docked_cost, step_limit, apart, keep) -> list[dict]:
+def _choose(path: ReactionPath, states: dict[str, _State], out_dir: Path, docked_cost, dock_score_weight,
+            step_limit, apart, keep) -> list[dict]:
     """Choose the paths and write them. A candidate whose complex does not hold the right molecules is left out."""
     while True:
         rows = {n: s.ready() for n, s in states.items()}
-        found = least_motion([states[n].layer(rows[n], docked_cost) for n in states], limit=step_limit, apart=apart, keep=keep)
+        found = least_motion([states[n].layer(rows[n], docked_cost, dock_score_weight) for n in states],
+                             limit=step_limit, apart=apart, keep=keep)
         _remove_results(out_dir)                   # of a choice with a candidate that was left out
         out, bad = [], False
         for k, p in enumerate(found, 1):

@@ -43,6 +43,19 @@ def restraints(rx: Reaction) -> dict:
         length = rx.bond_length(a, b)
         distances.append({"atom_selection1": _select(rx, a), "atom_selection2": _select(rx, b),
                           "flat-bottomed": {"target_distance1": round(0.96 * length, 3), "target_distance2": round(1.04 * length, 3)}})
+    diatomic = [(key, lig) for key, lig in rx.ligands.items()
+                if lig.mol.GetNumAtoms() == 2 and lig.mol.GetNumBonds() == 1]
+    if diatomic:                         # 2-heavy-atom ligands skip conformer_restraints, so hold their single bond
+        from rdkit.Chem import rdDistGeom
+        for key, lig in diatomic:
+            bm = rdDistGeom.GetMoleculeBoundsMatrix(lig.mol)
+            mid = 0.5 * (float(bm[1, 0]) + float(bm[0, 1]))
+            ch = rx.ligand_chain[key]
+            distances.append({
+                "atom_selection1": f"chain {ch} and name {lig.names[0]}",
+                "atom_selection2": f"chain {ch} and name {lig.names[1]}",
+                "flat-bottomed": {"target_distance1": round(0.96 * mid, 3), "target_distance2": round(1.04 * mid, 3)},
+            })
     for n, (centre, source, x, y, sign) in enumerate(rx.faces()):
         custom.append({
             "name": f"face{n}",

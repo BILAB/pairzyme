@@ -7,7 +7,7 @@ pairzyme cofold --config reaction.yaml --out cofold/ --boltz-python /<path>/envs
 ```
 
 1. **Free prediction.** Boltz-2 runs without restraints: 5 seeds with 5 models each.
-2. **Check.** A model fits if every contact and angle of the definition is within its [limit](#limits), the molecules have the stereochemistry of their SMILES, and no heavy atom of a ligand is closer than 2.3 Å to another molecule (metal ions excepted).
+2. **Check.** A model fits if every contact and angle of the definition is within its [limit](#limits), the molecules have the stereochemistry of their SMILES, and no heavy atom of the substrate is closer than 2.3 Å to another molecule (non-substrate ligands reject below 1.5 Å; metal ions excepted).
 3. **Restrained prediction, only if no free model fits.** Boltz-2 runs again with restraints on the reacting atoms, on the shape of the ligands and against overlaps. The models are checked in the same way.
 4. **Choice.** The model that fits and has the highest Boltz-2 confidence is chosen. If none fits, the command stops with exit code 1 and reports the closest model.
 5. **Agreement.** The substrate of the chosen model is compared with that of every other free model, after a fit of the Cα atoms within 10 Å of the substrate. The chosen model is accepted if the median RMSD is at most 1.0 Å. Otherwise the place of the substrate is uncertain: the model goes to `uncertain/`, and the exit code is 1.
@@ -57,7 +57,7 @@ Take the map numbers from the mapped reaction SMILES ([Atom mapping](atom_mappin
 | `metal`: ligand atom to metal | ≤ 2.6 Å | 1.9–2.4 Å |
 | `hat`: atom that loses a hydrogen, to a metal centre, or to the lysine N that passes on HOCl or HOBr | ≤ 5.0 Å | 3.6–4.8 Å |
 | `hat`: atom that loses a hydrogen, to a radical (C of a ligand; C, O or S of a residue) | ≤ 4.0 Å | 3.2–3.8 Å |
-| `inline` | ≥ 150° | ≥ 160° |
+| `inline` | ≥ 135° | ≥ 160° |
 | `carbonyl` | 75–120° | 85–115° |
 
 ## Output

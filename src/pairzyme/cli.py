@@ -39,6 +39,7 @@ from .defaults import (
     DEFAULT_RXN_CENTER_RMSD_THRESH_A,
     PATHS_BOLTZ_SEEDS,
     PATHS_DOCK_MODES,
+    PATHS_DOCK_SCORE_WEIGHT,
     PATHS_DOCK_SEEDS,
     PATHS_DOCKED_COST_A,
     PATHS_KEEP,
@@ -596,6 +597,8 @@ def cofold_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz
               help="poses per gnina run, at most; twice as many if the substrate is bonded to the protein")
 @click.option("--docked-cost", type=click.FloatRange(min=0), default=PATHS_DOCKED_COST_A, show_default=True,
               help="Å added to the total shift for every docked pose in a path")
+@click.option("--dock-score-weight", type=click.FloatRange(min=0), default=PATHS_DOCK_SCORE_WEIGHT, show_default=True,
+              help="Å per kcal/mol above the best docked score in each state, added to docked poses")
 @click.option("--step-limit", type=click.FloatRange(min=0, min_open=True), default=PATHS_STEP_LIMIT_A, show_default=True,
               help="largest shift of the substrate in one step, Å")
 @click.option("--keep", type=click.IntRange(min=1), default=PATHS_KEEP, show_default=True,
@@ -611,8 +614,8 @@ def cofold_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz
 @click.option("--stop-after", type=click.Choice(["prepare", "predict"]), default=None,
               help="prepare: check the definition and write the Boltz-2 inputs; predict: also run Boltz-2 (GPU)")
 def paths_cli(config_path: Path, out_dir: Path, seeds: str, dock_seeds: int, dock_modes: int, docked_cost: float,
-              step_limit: float, keep: int, threads: int, boltz_python: Path | None, cache: Path, use_msa_server: bool,
-              extra: tuple[str, ...], stop_after: str | None) -> None:
+              dock_score_weight: float, step_limit: float, keep: int, threads: int, boltz_python: Path | None,
+              cache: Path, use_msa_server: bool, extra: tuple[str, ...], stop_after: str | None) -> None:
     """Build the complex of every state and choose the path with the least motion of the substrate.
 
     Every state (for example R, IM and P) is built on its own: models of
@@ -633,8 +636,9 @@ def paths_cli(config_path: Path, out_dir: Path, seeds: str, dock_seeds: int, doc
         raise click.BadParameter("whole numbers separated by commas, e.g. 0,1,2", param_hint="--seeds") from None
     try:
         result = find_paths(config_path, out_dir, python=boltz_python, cache=cache, seeds=numbers, dock_seeds=dock_seeds,
-                            dock_modes=dock_modes, docked_cost=docked_cost, step_limit=step_limit, keep=keep,
-                            threads=threads, msa_server=use_msa_server, stop_after=stop_after, extra=extra)
+                            dock_modes=dock_modes, docked_cost=docked_cost, dock_score_weight=dock_score_weight,
+                            step_limit=step_limit, keep=keep, threads=threads, msa_server=use_msa_server,
+                            stop_after=stop_after, extra=extra)
     except (ValueError, RuntimeError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(summary(result))

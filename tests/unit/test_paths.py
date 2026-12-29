@@ -89,7 +89,7 @@ def write(rx, path, atoms, turn=np.eye(3), shift=0.0, confidence=0.5):
 TILT = np.array([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]])
 
 
-def runs(cache, tmp_path, boltz, docked, data=None, **kwargs):
+def runs(cache, tmp_path, boltz, docked, data=None, **kwargs):  # noqa: F811
     """`find_paths` with given places of the nitrogen instead of Boltz-2 and gnina. States differ in their frames.
 
     A pair of places is that of the substrate and that of the other molecule."""
@@ -236,12 +236,12 @@ def test_the_pair_that_fits_wins_over_the_most_confident_models(cache, tmp_path)
     assert result["status"] == "found" and calls == [("R", "dock0", (42, 43)), ("P", "dock0", (42, 43))]
     best = result["paths"][0]
     assert best["states"]["R"]["source"] == "boltz" and best["states"]["P"]["source"] == "docked"
-    assert best["shifts_A"]["R-P"] == pytest.approx(0.1, abs=0.01) and best["total_A"] == pytest.approx(0.35, abs=0.01)
+    assert best["shifts_A"]["R-P"] == pytest.approx(0.1, abs=0.01) and best["total_A"] == pytest.approx(0.85, abs=0.01)
     r, p = (gemmi.read_structure(best["states"][n]["pdb"])[0] for n in "RP")          # both in the frame of R
     assert max(a.pos.dist(b.pos) for a, b in zip((x["CA"][0] for x in r["A"]), (x["CA"][0] for x in p["A"]))) < 0.02
     assert [x.seqid.num for x in r["A"]] == [101, 102, 103, 104]
     table = json.loads((tmp_path / "out/path1/components.json").read_text())
-    assert set(table) == {"R", "P"} and "path 1: total 0.35 A" in summary(result)
+    assert set(table) == {"R", "P"} and "path 1: total 0.85 A" in summary(result)
 
 
 def test_a_model_of_boltz_is_preferred_to_a_pose_that_is_hardly_closer(cache, tmp_path):  # noqa: F811
@@ -500,3 +500,177 @@ def test_cli_checks_the_definition_without_a_gpu(cache, tmp_path):  # noqa: F811
 def test_models_of_the_fixture_can_react(cache, tmp_path):  # noqa: F811
     for name, rx in ReactionPath(definition(), cache / "mols").states.items():
         assert rx.check(read_model(write(rx, tmp_path / f"{name}_model_0.cif", places(name))))["ok"]
+
+
+def test_docking_score_breaks_near_ties_in_favor_of_better_score(cache, tmp_path):  # noqa: F811
+    """Among two docked poses of P, a slightly larger shift with a much better docking score wins when weighted."""
+    (tmp_path / "definition.yaml").write_text(yaml.safe_dump(definition(), sort_keys=False))
+
+    def predict(document, folder, seed, samples, *, restrained, **_):
+        name = document.parent.name
+        rx = ReactionPath(definition(), cache / "mols").states[name]
+        turn, shift = (TILT, 7.0) if name == "P" else (np.eye(3), 0.0)
+        at = (0, 0, 0) if name == "R" else ((0, -6, 0), (0, 0, 0))
+        one, other = at if isinstance(at[0], tuple) else (at, at)
+        atoms = {n: places(name, one if n in rx.ligands["S"].numbers else other)[n] for n in places(name)}
+        return [write(rx, folder / "m_model_0.cif", atoms, turn, shift, 0.9)]
+
+    def dock(rx, model, folder, *, seeds, **_):
+        name, lig = rx.case.rsplit("-", 1)[1], rx.ligands["S"]
+        if name != "P":
+            return []
+        turn, shift = TILT, 7.0
+        # Pose 1: shift 0.1 A, poor score -4.0; Pose 2: shift 0.4 A, good score -8.0
+        cands = [((0.1, 0, 0), -4.0), ((0.4, 0, 0), -8.0)]
+        return [{"xyz": {lig.numbers[n]: turn @ x + shift for n, x in places(name, at).items() if n in lig.numbers},
+                 "score": sc, "pull": False, "seed": seeds[0]} for at, sc in cands]
+
+    weighted = find_paths(tmp_path / "definition.yaml", tmp_path / "out_w", python="python", cache=cache,
+                          seeds=(0,), dock_score_weight=0.5, predict_fn=predict, dock_fn=dock)
+    assert weighted["paths"][0]["states"]["P"]["score"] == pytest.approx(-8.0)
+
+    unweighted = find_paths(tmp_path / "definition.yaml", tmp_path / "out_u", python="python", cache=cache,
+                            seeds=(0,), dock_score_weight=0.0, predict_fn=predict, dock_fn=dock)
+    assert unweighted["paths"][0]["states"]["P"]["score"] == pytest.approx(-4.0)
+
+
+def test_rebuilt_score_does_not_skew_docked_score_baseline(cache):  # noqa: F811
+    rx = ReactionPath(definition(), cache / "mols").states["R"]
+    state = _State.__new__(_State)
+    state.rx, state.own, state.lig = rx, rx.ligand_chain["S"], rx.ligands["S"]
+    state.notes = []
+    p0 = np.zeros((len(state.numbers()), 3))
+    rows = [
+        {"source": "boltz", "score": 0.9, "place": p0},
+        {"source": "docked", "score": -8.0, "place": p0},
+        {"source": "pulled", "score": -6.0, "place": p0},
+        {"source": "rebuilt", "score": -14.0, "place": p0},
+    ]
+    lay = state.layer(rows, docked_cost=0.75, dock_score_weight=0.5)
+    assert lay.cost.tolist() == pytest.approx([0.0, 0.75, 1.75, 0.75])
+
+
+def test_non_substrate_near_contact_warns_without_dropping_path(cache, tmp_path):  # noqa: F811
+    """A receptor model whose cofactor sits 2.0 A from the protein stays valid and emits a warning."""
+    data = definition(states={
+        "R": {**R, "ligands": [*R["ligands"], {"key": "W", "smiles": "O"}]},
+        "P": {**P, "ligands": [*P["ligands"], {"key": "W", "smiles": "O"}]},
+    })
+    (tmp_path / "definition.yaml").write_text(yaml.safe_dump(data, sort_keys=False))
+
+    def predict(document, folder, seed, samples, *, restrained, **_):
+        name = document.parent.name
+        rx = ReactionPath(data, cache / "mols").states[name]
+        turn, shift = (TILT, 7.0) if name == "P" else (np.eye(3), 0.0)
+        atoms = places(name, (0, 0, 0))
+        # Build with W placed 2.0 A from protein residue 1 N (which is at [-5, 12, 0.7])
+        st = gemmi.Structure()
+        st.add_model(gemmi.Model("1"))
+
+        def add(chain, resname, number, rows_at):
+            if chain not in [c.name for c in st[0]]:
+                st[0].add_chain(gemmi.Chain(chain))
+            r = gemmi.Residue()
+            r.name, r.seqid = resname, gemmi.SeqId(number, " ")
+            for aname, el, x in rows_at:
+                a = gemmi.Atom()
+                a.name, a.element, a.pos = aname, gemmi.Element(el), gemmi.Position(*(turn @ np.asarray(x, float) + shift))
+                r.add_atom(a)
+            st[0][chain].add_residue(r)
+        for i, one in enumerate(data["proteins"][0]["sequence"], 1):
+            o = np.array([4.0 * i - 9.0, 12.0, 2.0 * ((i - 1) % 2) + 0.7 * i])
+            add(rx.protein_chain["A"], gemmi.expand_one_letter(one, gemmi.ResidueKind.AA), i,
+                [("N", "N", o), ("CA", "C", o + [1.45, 0, 0]), ("C", "C", o + [2.0, 1.4, 0]), ("O", "O", o + [1.3, 2.4, 0])])
+        for key in ("S", "D"):
+            lig = rx.ligands[key]
+            add(rx.ligand_chain[key], f"LIG{key}", 1,
+                [(an, lig.mol.GetAtomWithIdx(lig.names.index(an)).GetSymbol(), atoms[n]) for n, an in lig.numbers.items()])
+        w_lig = rx.ligands["W"]
+        # 2.0 A from residue 1 N ([-5, 12, 0.7]) in the -y direction, away from C/O at +y
+        add(rx.ligand_chain["W"], "HOH", 1, [(w_lig.names[0], "O", np.array([-5.0, 10.0, 0.7]))])
+        out_cif = folder / "m_model_0.cif"
+        out_cif.parent.mkdir(parents=True, exist_ok=True)
+        st.make_mmcif_document().write_file(str(out_cif))
+        out_cif.with_name("confidence_m_model_0.json").write_text(json.dumps({"confidence_score": 0.9}))
+        return [out_cif]
+
+    result = find_paths(tmp_path / "definition.yaml", tmp_path / "out", python="python", cache=cache,
+                        seeds=(0,), predict_fn=predict, dock_fn=lambda *a, **kw: [])
+    assert result["status"] == "found"
+    assert any("non-substrate ligand in seed 0" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("states, broken_middle", [(2, False), (3, False), (3, True)])
+def test_factored_local_groups_match_brute_force(states, broken_middle):
+    """Disjoint local equivalent groups in Layer match exhaustive expansion exactly for 2- and 3-state paths."""
+    rng = np.random.default_rng(17 + states + int(broken_middle))
+    # 6 atoms: backbone (0,1), group1 (2,3), group2 (4,5)
+    nums = [str(i) for i in range(6)]
+    full_same = [(0, 1, 2, 3, 4, 5), (1, 0, 4, 5, 2, 3)]
+    layers_factored, layers_expanded = [], []
+    for k in range(states):
+        base = rng.normal(0, 1.0, (2, 6, 3))
+        xyz = np.array([base[rng.integers(2)] + rng.normal(0, 0.5, (6, 3)) for _ in range(5)])
+        cost = rng.choice([0.0, 0.5], 5)
+        if broken_middle and k == 2:
+            # Break group2 symmetry in the last state so middle state must stay consistent across steps
+            groups = [(2, 3)]
+            same = [(0, 1, 2, 3, 4, 5)]
+        else:
+            groups = [(2, 3), (4, 5)]
+            same = full_same
+        layers_factored.append(Layer(nums, xyz, same, cost, groups))
+        expanded = []
+        for m in same:
+            for perm in itertools.product(*(itertools.permutations(g) for g in groups)):
+                q = list(m)
+                for g, t in zip(groups, perm):
+                    for i, j in zip(g, t):
+                        q[i] = m[j]
+                expanded.append(tuple(q))
+        layers_expanded.append(Layer(nums, xyz, list(dict.fromkeys(expanded)), cost))
+    got = [(round(p.total, 6), tuple(p.members)) for p in least_motion(layers_factored, limit=4.0, apart=1.2, keep=8)]
+    ref = [(round(t, 6), c) for t, c in _brute(layers_expanded, 4.0, 1.2, 8)]
+    assert got == ref and got
+
+
+def test_polyphosphate_symmetry_is_exact_without_5000_cap(cache):  # noqa: F811
+    """IP6 (559,872 symmetries) produces exact factored layers with no 5000-exchange warning."""
+    six = Chem.MolFromSmiles("OC1C(O)C(O)C(O)C(O)C1O")
+    six = Chem.ReplaceSubstructs(six, Chem.MolFromSmarts("[OX2H]"), Chem.MolFromSmiles("OP(=O)([O-])[O-]"), replaceAll=True)[0]
+    for k, a in enumerate(six.GetAtoms(), 1):
+        a.SetAtomMapNum(k)
+    ip6 = Chem.MolToSmiles(six)
+    data = definition(states={
+        "R": {"substrate": "S", "ligands": [{"key": "S", "smiles": ip6}, {"key": "D", "smiles": MECL}],
+              "contacts": [{"type": "form", "a": "S@1", "b": "D@11"}], "angles": []},
+        "P": {"substrate": "S", "ligands": [{"key": "S", "smiles": ip6}, {"key": "D", "smiles": "[Cl-:12]"}],
+              "contacts": [{"type": "form", "a": "S@1", "b": "D@12"}], "angles": []},
+    })
+    rx = ReactionPath(data, cache / "mols").states["R"]
+    state = _State.__new__(_State)
+    state.name, state.rx, state.own, state.lig, state.notes = "R", rx, rx.ligand_chain["S"], rx.ligands["S"], []
+    rng = np.random.default_rng(0)
+    n = len(state.numbers())
+    xyz0 = rng.normal(0, 2.0, (n, 3))
+    rows = [{"source": "boltz", "score": 0.9, "place": xyz0}, {"source": "boltz", "score": 0.8, "place": xyz0 + 0.2}]
+    lay = state.layer(rows, docked_cost=0.75)
+    assert len(lay.same) <= 12 and [len(g) for g in lay.groups] == [3] * 6
+    assert state.notes == []
+    out = least_motion([lay, lay], limit=3.0, apart=2.0, keep=4)
+    assert out and out[0].total == pytest.approx(0.0, abs=1e-6)
+
+
+def test_frame_picks_chain_order_consistent_across_states(cache, tmp_path):  # noqa: F811
+    """When R's most confident model ties on both equal-chain orders, _Frame chooses the order matching P."""
+    proteins = [{"key": k, "sequence": "GASH", "first_residue": 101, "msa": "empty"} for k in "AB"]
+    r_state = {**R, "contacts": [{"type": "form", "a": "S@1", "b": "D@11"}], "angles": []}
+    p_state = {**P, "contacts": [{"type": "form", "a": "D@12", "b": "S@11"}, {"type": "proton", "a": "S@1", "b": "A:G101@N"}],
+               "angles": []}
+    data = definition(proteins=proteins, states={"R": r_state, "P": p_state})
+    # Chain A residue 1 N is at [-5, 12, 0.7], chain B residue 1 N is at [-5, 42, 0.7].
+    # Place both R and P substrates at the chain-B site [-5, 39, 0.7]. R ties both chain orders ({A:A,B:B} first),
+    # while P only satisfies A:G101@N under {A:B,B:A}. Without cross-state frame selection, R and P split by 30 A.
+    pos = (-5.0, 39.0, 0.7)
+    result, _ = runs(cache, tmp_path, {"R": [pos], "P": [pos]}, {"R": [], "P": []}, data, rebuild_fn=lambda *_: {})
+    assert result["status"] == "found" and result["paths"][0]["shifts_A"]["R-P"] < 0.05

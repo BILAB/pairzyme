@@ -17,8 +17,9 @@ from ..defaults import (
     COFOLD_CARBONYL_DEG,
     COFOLD_CLASH_A,
     COFOLD_HYDRIDE_MIN_DEG,
+    COFOLD_IN_LINE_MIN_DEG,
     COFOLD_LIMIT_A,
-    DEFAULT_IN_LINE_ANGLE_MIN_DEG,
+    COFOLD_RECEPTOR_CLASH_A,
     IONIC_RADII_A,
 )
 
@@ -444,25 +445,39 @@ class Reaction:
 
     def check(self, model: dict) -> dict:
         """Conditions that ``model`` (see `read_model`) misses, the measured values, clashes and the chain order."""
-        clashes, nearest = self.clashes(model)
-        missed, text, chains = min(self.chain_orders(model), key=lambda r: r[:2])
+        cl = self.split_clashes(model)
+        clashes = cl["substrate_clashes"] + cl["receptor_severe_clashes"]
+        missed, _, text, chains = min(self._chain_orders_scored(model), key=lambda r: r[:2])
         stereo = self.wrong_stereo(model)
-        return {"missed": missed, "geometry": text, "clashes": clashes, "closest_contact_A": round(nearest, 2),
+        return {"missed": missed, "geometry": text, "clashes": clashes,
+                "substrate_clashes": cl["substrate_clashes"],
+                "receptor_clashes": cl["receptor_clashes"],
+                "receptor_severe_clashes": cl["receptor_severe_clashes"],
+                "closest_contact_A": round(cl["substrate_closest_A"], 2),
+                "receptor_closest_A": round(cl["receptor_closest_A"], 2) if cl["receptor_closest_A"] is not None else None,
                 "wrong_stereo": stereo, "chains": chains, "ok": missed == 0 and clashes == 0 and not stereo}
 
-    def chain_orders(self, model: dict) -> list[tuple[int, str, dict[str, str]]]:
-        """(conditions missed, measured values, chain of every protein) for each order of the equal chains."""
+    def _chain_orders_scored(self, model: dict) -> list[tuple[int, float, str, dict[str, str]]]:
+        """(conditions missed, total contact distance, measured values, chain map) per order of equal chains."""
         first, rows = self.protein_chain, []
         try:
             for chains in self._same_chains():
                 self.protein_chain = chains
-                missed, text = self._geometry(model)
-                rows.append((missed, text, chains))
+                missed, total, text = self._geometry_scored(model)
+                rows.append((missed, total, text, chains))
         finally:
             self.protein_chain = first
         return rows
 
+    def chain_orders(self, model: dict) -> list[tuple[int, str, dict[str, str]]]:
+        """(conditions missed, measured values, chain of every protein) for each order of the equal chains."""
+        return [(missed, text, chains) for missed, _, text, chains in self._chain_orders_scored(model)]
+
     def _geometry(self, model: dict) -> tuple[int, str]:
+        missed, _, text = self._geometry_scored(model)
+        return missed, text
+
+    def _geometry_scored(self, model: dict) -> tuple[int, float, str]:
         def xyz(t):
             chain, i, name = self.atom(t)
             return model[chain][i - 1][1][name]
@@ -482,7 +497,7 @@ class Reaction:
                 v = angle(q(a["a"]), q(a["b"]), q(a["c"]))
                 text.append(f"{a['type']} {v:.0f}")
                 if a["type"] == "inline":
-                    missed += v < DEFAULT_IN_LINE_ANGLE_MIN_DEG
+                    missed += v < COFOLD_IN_LINE_MIN_DEG
                 else:
                     missed += not COFOLD_CARBONYL_DEG[0] <= v <= COFOLD_CARBONYL_DEG[1]
             for centre, source, x, y, sign in self._faces:
@@ -497,7 +512,7 @@ class Reaction:
                         missed += v < COFOLD_HYDRIDE_MIN_DEG
             if best is None or (missed, total) < best[:2]:
                 best = (missed, total, "; ".join(text))
-        return best[0], best[2]
+        return best[0], best[1], best[2]
 
     def _hydride_angle(self, model: dict, donor: str, acceptor) -> float | None:
         """C-H...C with the hydrogen at its ideal place on the donor; the best one of a CH2 or a CH3."""
@@ -523,21 +538,46 @@ class Reaction:
             return None
         return max(angle(o, o + 1.09 * h / np.linalg.norm(h), acceptor) for h in hydrogens)
 
-    def clashes(self, model: dict) -> tuple[int, float]:
-        """Close contacts of the ligands with any other molecule, and the closest one."""
+    def split_clashes(self, model: dict) -> dict:
+        """Close contacts of the substrate (< `COFOLD_CLASH_A`) and of non-substrate ligands separately.
+
+        Non-substrate ligands (cofactors, water) reject a model only when they severely interpenetrate another
+        receptor molecule (< `COFOLD_RECEPTOR_CLASH_A`); contacts up to `COFOLD_CLASH_A` are counted for warning."""
+        sub_chain = self.ligand_chain[self.substrate]
         ligand_chains = set(self.ligand_chain.values())
         joined = {self.atom(a)[0]: self.atom(b)[0] for a, b in self.bonds}     # one molecule with the protein
         atoms = [(chain, x) for chain, residues in model.items() for _, xyz, elements in residues
                  for name, x in xyz.items() if elements[name] not in _NO_CLASH]
         xyz = np.array([x for _, x in atoms])
         molecule = np.array([joined.get(c, c) for c, _ in atoms])
-        n, nearest = 0, 99.0
+        sub_mol = joined.get(sub_chain, sub_chain)
+        n_sub, sub_near = 0, 99.0
+        n_rec, n_rec_sev, rec_near, has_rec_lig = 0, 0, 99.0, False
         for chain, x in atoms:
-            if chain in ligand_chains:
-                d = np.linalg.norm(xyz - x, axis=1)[molecule != joined.get(chain, chain)]
-                nearest = min(nearest, float(d.min(initial=99.0)))
-                n += int((d < COFOLD_CLASH_A).sum())
-        return n, nearest
+            if chain == sub_chain:
+                d = np.linalg.norm(xyz - x, axis=1)[molecule != sub_mol]
+                sub_near = min(sub_near, float(d.min(initial=99.0)))
+                n_sub += int((d < COFOLD_CLASH_A).sum())
+            elif chain in ligand_chains:
+                has_rec_lig = True
+                m_this = joined.get(chain, chain)
+                d = np.linalg.norm(xyz - x, axis=1)[(molecule != m_this) & (molecule != sub_mol)]
+                rec_near = min(rec_near, float(d.min(initial=99.0)))
+                n_rec += int((d < COFOLD_CLASH_A).sum())
+                n_rec_sev += int((d < COFOLD_RECEPTOR_CLASH_A).sum())
+        return {
+            "substrate_clashes": n_sub,
+            "substrate_closest_A": sub_near,
+            "receptor_clashes": n_rec,
+            "receptor_severe_clashes": n_rec_sev,
+            "receptor_closest_A": rec_near if has_rec_lig else None,
+        }
+
+    def clashes(self, model: dict) -> tuple[int, float]:
+        """Rejecting close contacts (substrate < `COFOLD_CLASH_A` plus severe receptor ligand < `COFOLD_RECEPTOR_CLASH_A`)
+        and the closest substrate contact."""
+        cl = self.split_clashes(model)
+        return cl["substrate_clashes"] + cl["receptor_severe_clashes"], cl["substrate_closest_A"]
 
     def _substrate_symmetry(self) -> tuple[list[list[int]], list[list[int]]]:
         """(exchanges of equal atoms, groups of end atoms that may change places in each of them).
@@ -627,11 +667,18 @@ class Reaction:
         for key, lig in self.ligands.items():
             residue = model.get(self.ligand_chain[key], [(None, {}, {})])[0]
             missing = [n for n in lig.names if n not in residue[1]]
-            wrong = [f"{lig.names[b.GetBeginAtomIdx()]}-{lig.names[b.GetEndAtomIdx()]}" for b in lig.mol.GetBonds()
-                     if not missing and np.linalg.norm(residue[1][lig.names[b.GetBeginAtomIdx()]]
-                                                       - residue[1][lig.names[b.GetEndAtomIdx()]]) > 2.8]
-            if (missing and len(missing) == len(lig.names)) or len(wrong) > max(1, lig.mol.GetNumBonds() // 10):
-                return f"ligand {key}: the atom names in the model do not fit its bonds ({', '.join((missing or wrong)[:5])})"
+            stretched, collapsed = [], []
+            if not missing:
+                for b in lig.mol.GetBonds():
+                    n1, n2 = lig.names[b.GetBeginAtomIdx()], lig.names[b.GetEndAtomIdx()]
+                    d = float(np.linalg.norm(residue[1][n1] - residue[1][n2]))
+                    if d > 2.8:
+                        stretched.append(f"{n1}-{n2}")
+                    elif d < 0.7:
+                        collapsed.append(f"{n1}-{n2}")
+            bad = collapsed + stretched
+            if (missing and len(missing) == len(lig.names)) or collapsed or len(stretched) > max(1, lig.mol.GetNumBonds() // 10):
+                return f"ligand {key}: the atom names in the model do not fit its bonds ({', '.join((missing or bad)[:5])})"
         return ""
 
 

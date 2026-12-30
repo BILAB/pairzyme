@@ -118,9 +118,9 @@ not establish that the reference mechanism is correct. The papers' pose
 recovery metric RMSD < 2 Å does not justify these package tolerances or
 their reactive-distance and metal-proximity targets.
 
-## Co-folding and paths of least motion defaults
+## Single-state co-folding (`solo`) and paths of least motion defaults
 
-Constants are defined in `src/pairzyme/defaults.py` and consumed in `src/pairzyme/cofold/` and `src/pairzyme/paths/`.
+Constants are defined in `src/pairzyme/defaults.py` and consumed in `src/pairzyme/cofold/` (backing `pairzyme solo`) and `src/pairzyme/paths/`.
 
 | Setting | Value and actual consumer | Rationale and limits |
 |---|---|---|

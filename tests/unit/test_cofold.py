@@ -166,7 +166,7 @@ def test_a_partial_atom_map_decides_between_equal_atoms(cache):
 
 def test_the_example_of_the_docs_is_valid(cache):
     """Also the keys that the table explains by example."""
-    text = (Path(__file__).parents[2] / "docs" / "cofold.md").read_text()
+    text = (Path(__file__).parents[2] / "docs" / "solo.md").read_text()
     data = yaml.safe_load(text.split("```yaml")[1].split("```")[0])
     data["proteins"][0]["sequence"] = SEQUENCE
     (cache / "mols" / "SAM.pkl").write_bytes(named("C[S+](C)C", ["CE", "SD", "CG", "C5'"]))
@@ -602,7 +602,7 @@ def test_missing_models_stop_the_run_and_finished_seeds_stay(tmp_path):
 def test_cli_reports_and_sets_the_exit_code(cache, tmp_path, monkeypatch):
     config = tmp_path / "reaction.yaml"
     config.write_text(yaml.safe_dump(definition()))
-    base = ["cofold", "--config", str(config), "--out", str(tmp_path / "out"), "--cache", str(cache)]
+    base = ["solo", "--config", str(config), "--out", str(tmp_path / "out"), "--cache", str(cache)]
     done = CliRunner().invoke(cli, [*base, "--prepare-only"])
     assert done.exit_code == 0 and "inputs written" in done.output
     bad = CliRunner().invoke(cli, [*base, "--seeds", "a"])

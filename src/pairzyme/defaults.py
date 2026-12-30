@@ -159,7 +159,7 @@ COFOLD_IN_LINE_TARGET_DEG = 160.0
 """The in-line restraint pushes angles below this up; `COFOLD_IN_LINE_MIN_DEG` decides on acceptance."""
 
 COFOLD_IN_LINE_MIN_DEG = 135.0
-"""Smallest accepted attacking-centre-leaving angle (deg) for ground-state complexes in `cofold` and `paths`.
+"""Smallest accepted attacking-centre-leaving angle (deg) for ground-state complexes in `solo` and `paths`.
 Crystal Michaelis/product complexes of transferases show 138-141 deg (e.g. 3MUF, 5YF2, 8HDF, 4KQI, 1ESQ)."""
 
 COFOLD_CLASH_A = 2.3

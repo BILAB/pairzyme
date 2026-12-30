@@ -9,7 +9,7 @@ pairzyme paths --config reaction.yaml --out paths/ --boltz-python /<path>/envs/<
 ```
 
 1. **Candidates.** Every state is built on its own. Boltz-2 predicts 5 models with restraints on the reacting atoms. gnina then docks the substrate into each of these models, from which the predicted substrate has been removed. It runs without and with an attraction between the reacting atoms. This gives up to 1,000 poses per state.
-2. **Filter.** A candidate stays if its contacts and angles are within the [limits](cofold.md#limits), the stereocentres and double bonds match the SMILES, no heavy atom of the substrate is closer than 2.3 Å to another molecule (non-substrate ligands reject below 1.5 Å and warn below 2.3 Å), and the bonds to the protein are formed.
+2. **Filter.** A candidate stays if its contacts and angles are within the [limits](solo.md#limits), the stereocentres and double bonds match the SMILES, no heavy atom of the substrate is closer than 2.3 Å to another molecule (non-substrate ligands reject below 1.5 Å and warn below 2.3 Å), and the bonds to the protein are formed.
 3. **Choice.** All candidates are fitted onto one pocket. The shift of a step is the RMSD of the substrate atoms that both states have. The total of a path is the sum of its shifts plus 0.75 Å and 0.5 Å per kcal/mol above the best docked score in that state for every docked pose, so that Boltz-2 models and better-scoring poses are preferred. The path with the smallest total is chosen from all combinations.
 4. **Runners-up.** Up to seven more paths are written. Each passes through a place 2 Å or more away from every better path in at least one state.
 
@@ -17,7 +17,7 @@ A small motion does not show that the substrate is in the right place. Two wrong
 
 ## Definition of the reaction
 
-The states share the proteins. Each state has its own ligands, contacts, angles and bonds, with the keys of [Co-folding](cofold.md#definition-of-the-reaction).
+The states share the proteins. Each state has its own ligands, contacts, angles and bonds, with the keys of [Single-state co-folding](solo.md#definition-of-the-reaction).
 
 ```yaml
 case: feruloyl_esterase
@@ -85,7 +85,7 @@ The PDB files do not record bonds between a ligand and the protein.
 
 ## Installation and run time
 
-`paths` needs the [environment of `cofold`](cofold.md#installation) with RGI-toolkit, plus gnina, Open Babel and Meeko for docking ([Installation](installation.md)). One state took about 4 minutes on a node with an RTX 4090 and 32 CPU threads, most of it for Boltz-2 (two enzymes of 242 and 320 residues).
+`paths` needs the [Boltz-2 environment](solo.md#installation) with RGI-toolkit, plus gnina, Open Babel and Meeko for docking ([Installation](installation.md)). One state took about 4 minutes on a node with an RTX 4090 and 32 CPU threads, most of it for Boltz-2 (two enzymes of 242 and 320 residues).
 
 - Finished models and docking runs are kept, so the same command continues a run that was stopped. Earlier paths are replaced.
 - Another definition, or other arguments for Boltz-2 or gnina, needs a separate output directory.

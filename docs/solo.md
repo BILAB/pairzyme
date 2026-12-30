@@ -1,11 +1,11 @@
-# Co-folding the Reactant Complex
+# Single-State Co-folding (`solo`)
 
-<img src="figures/cofold.svg" alt="pairzyme cofold starts from reaction.yaml and runs free Boltz-2 (5 seeds × 5 models) filtered by reactive contacts, configured inline angles ≥ 135°, stereochemistry, substrate ≥ 2.3 Å, and non-substrate ≥ 1.5 Å. If none fits, restrained Boltz-2 runs with RGI-toolkit restraints, ±4% two-atom bond restraints, and ionic metal radii. The chosen model enters the agreement gate (median pocket-aligned substrate RMSD spread_A to other free models): ≤ 1.0 Å writes accepted complex_R.pdb, components.json, and pocket.json; > 1.0 Å or no comparison model writes them to uncertain/ with exit code 1 (result.json is always written at the output root)." width="840">
+<img src="figures/solo.svg" alt="pairzyme solo starts from reaction.yaml and runs free Boltz-2 (5 seeds × 5 models) filtered by reactive contacts, configured inline angles ≥ 135°, stereochemistry, substrate ≥ 2.3 Å, and non-substrate ≥ 1.5 Å. If none fits, restrained Boltz-2 runs with RGI-toolkit restraints, ±4% bond-length restraints for two-heavy-atom ligands, and ionic metal radii. The chosen model enters the agreement gate (median pocket-aligned substrate RMSD spread_A to other free models): ≤ 1.0 Å writes accepted complex_R.pdb, components.json, and pocket.json; > 1.0 Å or no comparison model writes them to uncertain/ with exit code 1 (result.json is written at the output root)." width="840">
 
-`pairzyme cofold` predicts the protein with its substrate, cofactors and metals by Boltz-2. It accepts a model only if the reacting atoms are in place and the predictions agree on where the substrate binds. Use it if you have the sequence and know which atoms react.
+`pairzyme solo` predicts a single-state reactant complex (protein with its substrate, cofactors and metals) by Boltz-2. It accepts a model only if the reacting atoms are in place and the predictions agree on where the substrate binds. For consistent multi-state complexes across R, intermediates, and P, use [`pairzyme paths`](paths.md) instead.
 
 ```bash
-pairzyme cofold --config reaction.yaml --out cofold/ --boltz-python /<path>/envs/<boltz_env>/bin/python
+pairzyme solo --config reaction.yaml --out solo/ --boltz-python /<path>/envs/<boltz_env>/bin/python
 ```
 
 1. **Free prediction.** Boltz-2 runs without restraints: 5 seeds with 5 models each.

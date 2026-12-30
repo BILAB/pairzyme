@@ -294,7 +294,7 @@ def summary(result: dict) -> str:
                    key=lambda r: (r["missed"], r["clashes"], len(r["wrong_stereo"]), -r["confidence"]))
         out.append(f"no model fits; the closest misses {best['missed']} condition(s) and has {best['clashes']} "
                    f"clash(es) and {len(best['wrong_stereo'])} wrong stereocentre(s): {best['geometry']} "
-                   f"({best['model']}). The limits are in docs/cofold.md")
+                   f"({best['model']}). The limits are in docs/solo.md")
     return "\n".join(out + [f"warning: {w}" for w in result["warnings"]])
 
 

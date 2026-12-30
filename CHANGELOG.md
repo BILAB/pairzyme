@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `cofold` predicts the reactant complex from the sequence and the reacting atoms with Boltz-2. A model fits if it has
+- `solo` predicts a single-state reactant complex from the sequence and the reacting atoms with Boltz-2. A model fits if it has
   the reactive geometry, the stereochemistry of the SMILES and no clash. If no free model fits, Boltz-2 runs again with
   restraints from RGI-toolkit. The model is accepted if the free models agree with it on the place of the substrate.
 - `paths` builds the complex of every state of a reaction from restrained Boltz-2 models and gnina poses, and chooses the
@@ -39,9 +39,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- The restrained stage of `cofold` holds the `bonds` between a ligand and the protein at their length. The overlap term kept
+- The restrained stage of `solo` holds the `bonds` between a ligand and the protein at their length. The overlap term kept
   the two atoms 2.5 Å apart.
-- The restrained stage of `cofold` and `paths` holds the bond length of two-heavy-atom ligands and rejects models with bonds
+- The restrained stage of `solo` and `paths` holds the bond length of two-heavy-atom ligands and rejects models with bonds
   shorter than 0.7 Å. Two-heavy-atom ligands were skipped by conformer restraints and could collapse under distance restraints.
 - `paths` resolves tied chain orders in homomultimers by numerical contact distances and the pocket shared across states,
   keeping all states aligned to the same subunit.

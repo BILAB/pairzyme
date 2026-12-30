@@ -27,17 +27,17 @@ Before choosing settings or interpreting scores, read
    expensive execution. Collect only successful prediction outputs. AF3
    prediction, docking, and reaction calculations require their own resources
    and authorization; preparing files does not authorize execution.
-   If the reacting atoms are known, `pairzyme cofold` predicts the reactant
-   complex with its cofactors and checks the reactive geometry (`docs/cofold.md`
-   in the repository). Take the reacting atoms from cited mechanism evidence and
-   report whether the restrained stage was used. Do not continue with a model
-   from `uncertain/` unless the user decides so. An accepted model is no
-   evidence for the mechanism.
-   For a set of states (R, intermediates, P), `pairzyme paths` builds each
-   state and chooses the combination with the smallest motion of the substrate
-   (`docs/paths.md`). Show the runners-up together with path 1: a small motion
-   does not prove the place. Report candidates marked `rebuilt`, and set
-   `large_motion` if the mechanism turns the substrate around.
+   If the reacting atoms are known, `pairzyme paths` builds each state
+   (R, intermediates, P) and chooses the combination with the smallest motion
+   of the substrate (`docs/paths.md` in the repository). Show the runners-up
+   together with path 1: a small motion does not prove the place. Report
+   candidates marked `rebuilt`, and set `large_motion` if the mechanism turns
+   the substrate around. When only a single-state reactant complex (R alone)
+   is needed, `pairzyme solo` predicts it with its cofactors and checks the
+   reactive geometry (`docs/solo.md`). Take the reacting atoms from cited
+   mechanism evidence and report whether the restrained stage was used. Do not
+   continue with a model from `uncertain/` unless the user decides so. An
+   accepted model is no evidence for the mechanism.
 4. Map the reaction with `pairzyme map`. Prefer a supplied curated
    mapping when supported by the mechanism; inspect forming/breaking bonds
    and symmetric atom identities. Existing specialist skills provide CLI,

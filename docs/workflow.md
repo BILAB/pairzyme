@@ -4,14 +4,11 @@
 
 PairZyme builds initial reactant (R), intermediate (IM), and product (P) enzyme complexes for MD in mdflow and downstream QM/MM or ML/MM reaction-path calculations. QM/MM or ML/MM reaction-path searches, ΔG‡ estimation, and final protonation decisions remain downstream.
 
-## Route A: From sequence and reacting atoms
+## Route A: From sequence and reacting atoms (`paths`)
 
-Use this route when you have the enzyme sequence and know which atoms react in each state. Both commands take one `reaction.yaml` definition.
+Use `pairzyme paths` when you have the enzyme sequence and know which atoms react in each state (R, intermediates, P). From one `reaction.yaml` definition, `paths` builds candidates for every state independently with restrained Boltz-2 and gnina, chooses the combination along which the substrate moves least, and writes `path1/` … `path8/` (`complex_<state>.pdb`, `components.json`), `paths.tsv`, and `result.json` ([Paths of least motion](paths.md)).
 
-| Command | Scope | Output | Guide |
-|---|---|---|---|
-| `paths` | All states (R, IM, P) built independently with restrained Boltz-2 and gnina; chooses the path of least substrate motion | `path1/` … `path8/` (`complex_<state>.pdb`, `components.json`), `paths.tsv`, `result.json` | [Paths of least motion](paths.md) |
-| `cofold` | Reactant (R) only; free Boltz-2 first, restrained fallback if none fits; accepted when the chosen model's median pocket-aligned substrate RMSD to the other free models is ≤ 1.0 Å | `result.json` at output root plus `complex_R.pdb`, `components.json`, `pocket.json` (at root if accepted, in `uncertain/` if agreement fails) | [Co-folding](cofold.md) |
+To predict only the reactant complex (R) from sequence and reacting atoms, use `pairzyme solo` ([Single-state co-folding](solo.md)).
 
 ## Route B: From structure and reaction SMILES
 

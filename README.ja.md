@@ -4,9 +4,9 @@
 
 [English](README.md) | 日本語
 
-**PairZyme**（`pairzyme`）は、タンパク質配列と状態ごとの反応原子定義（`paths`・`cofold`）、または立体構造と反応 SMILES（`run`）から、反応物（R）・中間体（IM）・生成物（P）の酵素複合体候補を構築し、リガンド化学構造の検証と [mdflow](https://github.com/BILAB/mdflow) 用 MD 入力の作成を行う Python CLI パッケージです。
+**PairZyme**（`pairzyme`）は、タンパク質配列と状態ごとの反応原子定義（`paths`）、または立体構造と反応 SMILES（`run`）から、反応物（R）・中間体（IM）・生成物（P）の各状態で整合した酵素複合体候補を構築し、リガンド化学構造の検証と [mdflow](https://github.com/BILAB/mdflow) 用 MD 入力の作成を行う Python CLI パッケージです。
 
-<img src="docs/figures/overview.ja.svg" alt="PairZyme のワークフロー。A（配列と反応原子から構築）：reaction.yaml から pairzyme paths（全状態の複合体候補を Boltz-2 と gnina で作り、状態間で基質の移動が最小の経路を選んで path1/〜path8/ に出力）または pairzyme cofold（まず拘束なしで Boltz-2 予測を行い、反応条件を満たす候補がない場合だけ拘束付きで再予測。選んだ候補と他の拘束なし予測群との基質 RMSD 中央値が 1.0 Å 以下なら complex_R.pdb を出力）を実行する。B（構造と反応 SMILES から構築）：必要に応じて predict で構造予測し curate の 5 モードで受容体とポケットを用意したのち、pairzyme run が map・build（R ドッキングと R からの P 配置）・validate を連結実行する。C（検証と mdflow への受け渡し）：validate で結合長・原子価・立体化学・原子の重なり（通常 2.0 Å 以下、金属–配位原子 1.7 Å 以下を重なりと判定。いずれかの検査に不合格なら終了コード 1）を検査し、handoff で合格構造に candidate_for_review を付けてまとめ、mdflow-input で system.yaml を出力して mdflow へ渡す。" width="840">
+<img src="docs/figures/overview.ja.svg" alt="PairZyme のワークフロー。A（配列と反応原子から構築、pairzyme paths）：reaction.yaml から全状態の複合体候補を Boltz-2 と gnina で作り、状態間で基質の移動が最小の経路を選んで path1/〜path8/ に出力する。B（構造と反応 SMILES から構築）：必要に応じて predict で構造予測し curate の 5 モードで受容体とポケットを用意したのち、pairzyme run が map・build（R ドッキングと R からの P 配置）・validate を連結実行する。C（検証と mdflow への受け渡し）：validate で結合長・原子価・立体化学・原子の重なり（通常 2.0 Å 以下、金属–配位原子 1.7 Å 以下を重なりと判定。いずれかの検査に不合格なら終了コード 1）を検査し、handoff で合格構造に candidate_for_review を付けてまとめ、mdflow-input で system.yaml を出力して mdflow へ渡す。" width="840">
 
 ## クイックスタート
 
@@ -35,8 +35,7 @@ pairzyme map -r 'CCO>>CC=O' --mapper mcs
 
 | 開始条件 | コマンド | ガイド（英語） |
 |---|---|---|
-| 配列＋反応原子が既知（全状態：R・IM・P） | `pairzyme paths` | [Paths of least motion](docs/paths.md) |
-| 配列＋反応原子が既知（反応物 R のみ） | `pairzyme cofold` | [Co-folding](docs/cofold.md) |
+| 配列＋状態ごとの反応原子が既知（R・IM・P の全状態） | `pairzyme paths` | [Paths of least motion](docs/paths.md) |
 | 既存 PDB/CIF（結晶・AF3・Boltz・ホモログ・生成物） | `curate` → `run` | [Receptor source modes](docs/receptor_modes.md)、[Docking](docs/docking.md) |
 | 配列から AF3 / Boltz で構造予測したのちドッキング | `predict` → `run` | [Structure prediction](docs/structure_prediction.md)、[Workflow](docs/workflow.md) |
 | 既存複合体の化学検証と mdflow 入力の作成 | `validate` → `handoff` → `mdflow-input` | [Validation and handoff](docs/validation_and_handoff.md) |
@@ -50,7 +49,6 @@ pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 ## 主な機能
 
 - 拘束付き Boltz-2 構造と gnina ポーズから反応の全状態（R・中間体・P）を構築し、基質の動きが最小の経路と次点候補を選ぶ（[Paths of least motion](docs/paths.md)）。
-- 配列から Boltz-2 で反応物複合体を予測し、反応の距離・角度条件を満たし、拘束なし予測群との基質 RMSD 中央値が 1.0 Å 以内の構造だけを採用する（[Co-folding](docs/cofold.md)）。
 - RXNMapper（既定）、SLAP、最大共通部分構造（`mcs`）、または複数手法の投票（`auto`）で反応原子の対応と結合変化を求める（[Atom mapping](docs/atom_mapping.md)）。
 - AF3 / Boltz で予測した構造（[Structure prediction](docs/structure_prediction.md)）や既存の PDB/CIF を入力とし、構造の出所に応じた `curate` の 5 つのモードで受容体とポケットを用意する（[Receptor source modes](docs/receptor_modes.md)）。
 - gnina で R をドッキングし、P は再ドッキングせず共通原子の位置から配置する（`tether` モードは各状態を独立にドッキング）。基質が 2 つ以上の反応、補因子、水、反応するタンパク質残基にも対応する（[Docking](docs/docking.md)）。
@@ -65,13 +63,13 @@ pairzyme run -r 'CCO>>CC=O' --build-yaml build.yaml --out out_dir/
 | サブコマンド | 役割 | ガイド（英語） |
 |---|---|---|
 | `paths` | 全状態（R・IM・P）を Boltz-2 と gnina で構築し、状態間で基質の移動が最小の経路を選択 | [paths](docs/paths.md) |
-| `cofold` | 配列から Boltz-2 で反応物複合体を予測し、反応の距離・角度条件と拘束なし予測群との一致度を確認 | [co-folding](docs/cofold.md) |
 | `run` | `map` → `build` → `validate` を 1 コマンドで実行 | [workflow](docs/workflow.md) |
 | `map` | 反応 SMILES から原子対応表と結合変化を出力 | [atom mapping](docs/atom_mapping.md) |
 | `predict` | AF3 / Boltz 構造予測（`prepare` → `run` → `collect`） | [structure prediction](docs/structure_prediction.md) |
 | `curate` | 5 モード（`af3 / apo / analogue / homologue / product`）から `receptor.pdb`・`stripped.pdb`・`pocket.json` を作成 | [receptor modes](docs/receptor_modes.md) |
 | `build` | build YAML から R をドッキングし P を配置（1 分子・多分子対応） | [docking](docs/docking.md) |
 | `select-pose` | 複数シードポーズを反応距離と攻撃角で選別して複合体を出力 | [docking](docs/docking.md) |
+| `solo` | 配列から Boltz-2 で反応物（R）単体の複合体を予測し、反応条件を満たすかと他の拘束なし予測との一致度を確認 | [single-state co-folding](docs/solo.md) |
 | `validate` | 結合長・原子価・3D 立体化学・重なりを検査（`CHAIN:RESSEQ` 指定対応） | [validation and handoff](docs/validation_and_handoff.md) |
 | `handoff` | 検証済み複合体・原子対応表・ハッシュ・入力原本を確認用にまとめる | [validation and handoff](docs/validation_and_handoff.md) |
 | `mdflow-input` | `complex_md.pdb`・`system.yaml` を出力し、`--parameterize` 指定時は成分パラメータも作成 | [validation and handoff](docs/validation_and_handoff.md) |

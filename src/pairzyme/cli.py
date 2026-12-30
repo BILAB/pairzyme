@@ -10,8 +10,8 @@ Main commands (flat, no sub-commands):
                  (AF3 / Boltz backend; backend-agnostic collect)
     build      — end-to-end coupled-multistate dock (yaml `backend:` field
                  dispatches to AF3 / Boltz)
-    cofold     — reactant complex from Boltz-2, with reaction restraints only
-                 if no free model has the reactive geometry
+    solo       — single-state reactant complex from Boltz-2, with reaction
+                 restraints only if no free model has the reactive geometry
     paths      — complexes of all states (R, IM, P ...), chosen as the path
                  along which the substrate moves least
     curate     — receptor curation (AF3-skip mode for apo / analogue /
@@ -538,7 +538,7 @@ def predict(
         raise SystemExit(1)
 
 
-@cli.command("cofold")
+@cli.command("solo")
 @click.option("--config", "config_path", required=True, type=click.Path(path_type=Path, exists=True),
               help="definition of the reaction: proteins, ligands, and the contacts and angles of the reacting atoms")
 @click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path), help="output directory")
@@ -554,9 +554,9 @@ def predict(
               help="make missing alignments on the ColabFold server; the sequences are sent there")
 @click.option("--boltz-arg", "extra", multiple=True, help="one more argument for `boltz predict`; repeatable")
 @click.option("--prepare-only", is_flag=True, help="check the definition and write the Boltz-2 inputs")
-def cofold_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz_python: Path | None, cache: Path,
-               use_msa_server: bool, extra: tuple[str, ...], prepare_only: bool) -> None:
-    """Predict the reactant complex with Boltz-2 and keep it only if it can react.
+def solo_cli(config_path: Path, out_dir: Path, seeds: str, samples: int, boltz_python: Path | None, cache: Path,
+             use_msa_server: bool, extra: tuple[str, ...], prepare_only: bool) -> None:
+    """Predict a single-state reactant complex with Boltz-2 and keep it only if it can react.
 
     The complex is first predicted without restraints. If no model has the
     reactive geometry, the right stereochemistry and no clash, it is predicted

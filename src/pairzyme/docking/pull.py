@@ -200,7 +200,7 @@ def _fitted(p: np.ndarray, q: np.ndarray) -> float:
 
 def near_conformers(mol, pairs: list[tuple[int, int]], count: int) -> list:
     """Shapes of a substrate that reacts with itself: the reacting atoms are 3.0 to 3.4 Å apart. Lowest energy first."""
-    from rdkit import Chem, DistanceGeometry
+    from rdkit import Chem, DistanceGeometry, rdBase
     from rdkit.Chem import rdDistGeom, rdForceFieldHelpers as ffh, rdMolAlign
 
     full = Chem.AddHs(mol)
@@ -213,14 +213,15 @@ def near_conformers(mol, pairs: list[tuple[int, int]], count: int) -> list:
     options.SetBoundsMat(bounds)
     options.randomSeed, options.useRandomCoords = 7, True
     rows = []
-    for i in rdDistGeom.EmbedMultipleConfs(full, 200, options):
-        field = ffh.UFFGetMoleculeForceField(full, confId=i)
-        for a, b in pairs:
-            field.UFFAddDistanceConstraint(a, b, False, 3.0, 3.4, 100.0)
-        field.Minimize(maxIts=2000)
-        x = full.GetConformer(i).GetPositions()
-        if all(np.linalg.norm(x[a] - x[b]) <= 3.6 for a, b in pairs):
-            rows.append((ffh.UFFGetMoleculeForceField(full, confId=i).CalcEnergy(), i))
+    with rdBase.BlockLogs():
+        for i in rdDistGeom.EmbedMultipleConfs(full, 200, options):
+            field = ffh.UFFGetMoleculeForceField(full, confId=i)
+            for a, b in pairs:
+                field.UFFAddDistanceConstraint(a, b, False, 3.0, 3.4, 100.0)
+            field.Minimize(maxIts=2000)
+            x = full.GetConformer(i).GetPositions()
+            if all(np.linalg.norm(x[a] - x[b]) <= 3.6 for a, b in pairs):
+                rows.append((ffh.UFFGetMoleculeForceField(full, confId=i).CalcEnergy(), i))
     heavy, kept = Chem.RemoveHs(full), []
     for _, i in sorted(rows):
         if all(rdMolAlign.GetBestRMS(Chem.Mol(heavy, confId=i), Chem.Mol(heavy, confId=k), i, k) > 0.5 for k in kept):

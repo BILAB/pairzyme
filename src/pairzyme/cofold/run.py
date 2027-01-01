@@ -200,6 +200,150 @@ def _molecule(lig, residue: dict[str, np.ndarray]):
     return Chem.AddHs(mol, addCoords=True), list(names)
 
 
+def _axis_rotation(axis: np.ndarray, angle: float) -> np.ndarray:
+    u = axis / float(np.linalg.norm(axis))
+    c, s = float(np.cos(angle)), float(np.sin(angle))
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    k = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]])
+    return c * np.eye(3) + s * k + (1.0 - c) * np.outer(u, u)
+
+
+def _so3_grid() -> list[np.ndarray]:
+    rots = [np.eye(3)]
+    phi = (1.0 + 5.0 ** 0.5) / 2.0
+    for i in range(20):
+        z = 1.0 - (2.0 * i + 1.0) / 20.0
+        r = max(0.0, 1.0 - z * z) ** 0.5
+        th = 2.0 * np.pi * i / phi
+        axis = np.array([r * np.cos(th), r * np.sin(th), z])
+        for deg in (30.0, 90.0, 150.0, 210.0, 270.0, 330.0):
+            rots.append(_axis_rotation(axis, np.deg2rad(deg)))
+    return rots
+
+
+_SO3_ROTATIONS = _so3_grid()
+_HB_ACCEPTORS = {"O", "N", "S", "F", "CL"}
+
+
+def _orient_hydrogens(mols_and_pos: list[tuple[object, np.ndarray]], protein_env: list[tuple[np.ndarray, str]]) -> None:
+    """Orient rotatable terminal hydrogens (-OH, -SH, sp3 -NH2/-NH3+, -CH3) and single-heavy-atom hydrides (e.g. H2O)
+    away from metal cations and steric clashes, preferring nearby hydrogen-bond acceptors. Heavy atoms never move."""
+    from rdkit import Chem
+    from rdkit.Geometry import Point3D
+
+    pt = Chem.GetPeriodicTable()
+    metals = {pt.GetElementSymbol(z).upper() for z in IONIC_RADII_A}
+
+    def kind_of(sym: str) -> int:
+        s = sym.upper()
+        if s in metals:
+            return 0
+        if s in _HB_ACCEPTORS:
+            return 1
+        if s in ("H", "D"):
+            return 2
+        return 3
+
+    prot_xyz = np.array([x for x, _ in protein_env], float).reshape(-1, 3)
+    prot_kind = np.array([kind_of(el) for _, el in protein_env], int)
+    lig_kinds = [np.array([kind_of(a.GetSymbol()) for a in mol.GetAtoms()], int) for mol, _ in mols_and_pos]
+
+    rotors = []
+    for m_idx, (mol, _) in enumerate(mols_and_pos):
+        heavy = [a for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+        if len(heavy) == 1 and mol.GetNumAtoms() > 1:
+            c_idx = heavy[0].GetIdx()
+            h_idx = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 1]
+            if h_idx:
+                rotors.append(("rigid", m_idx, c_idx, None, h_idx, set(range(mol.GetNumAtoms()))))
+            continue
+        for x in heavy:
+            if x.GetAtomicNum() not in (6, 7, 8, 16):
+                continue
+            h_nb = [n.GetIdx() for n in x.GetNeighbors() if n.GetAtomicNum() == 1]
+            heavy_nb = [n for n in x.GetNeighbors() if n.GetAtomicNum() > 1]
+            if not h_nb or len(heavy_nb) != 1:
+                continue
+            if x.GetAtomicNum() == 6 and len(h_nb) != 3:
+                continue
+            anchor = heavy_nb[0]
+            bond = mol.GetBondBetweenAtoms(anchor.GetIdx(), x.GetIdx())
+            if bond is None or bond.GetBondType() != Chem.BondType.SINGLE:
+                continue
+            if x.GetAtomicNum() == 7 and (anchor.GetHybridization() != Chem.HybridizationType.SP3 or anchor.GetIsAromatic()):
+                continue
+            excl = {x.GetIdx(), anchor.GetIdx(), *h_nb, *(n.GetIdx() for n in anchor.GetNeighbors())}
+            rotors.append(("dihedral", m_idx, x.GetIdx(), anchor.GetIdx(), h_nb, excl))
+
+    if not rotors:
+        return
+
+    for _ in range(2):
+        for mode, m_idx, x_idx, a_idx, h_idx, excl in rotors:
+            _, pos = mols_and_pos[m_idx]
+            origin = pos[x_idx]
+            env_parts_xyz, env_parts_kind = [], []
+            if len(prot_xyz):
+                near = np.linalg.norm(prot_xyz - origin, axis=1) <= 5.5
+                if near.any():
+                    env_parts_xyz.append(prot_xyz[near])
+                    env_parts_kind.append(prot_kind[near])
+            for o_idx, (_, opos) in enumerate(mols_and_pos):
+                okind = lig_kinds[o_idx]
+                if o_idx == m_idx:
+                    keep = [i for i in range(len(opos)) if i not in excl]
+                    if not keep:
+                        continue
+                    sub_xyz, sub_kind = opos[keep], okind[keep]
+                else:
+                    sub_xyz, sub_kind = opos, okind
+                near = np.linalg.norm(sub_xyz - origin, axis=1) <= 5.5
+                if near.any():
+                    env_parts_xyz.append(sub_xyz[near])
+                    env_parts_kind.append(sub_kind[near])
+            if not env_parts_xyz:
+                continue
+            exyz = np.vstack(env_parts_xyz)
+            ekind = np.concatenate(env_parts_kind)
+
+            rel = pos[h_idx] - origin
+            if mode == "rigid":
+                mats = _SO3_ROTATIONS
+            else:
+                axis = origin - pos[a_idx]
+                if float(np.linalg.norm(axis)) < 1e-6:
+                    continue
+                mats = [np.eye(3), *(_axis_rotation(axis, 2.0 * np.pi * k / 24.0) for k in range(1, 24))]
+
+            best_e, best_h = float("inf"), None
+            is_m, is_hb, is_h, is_c = ekind == 0, ekind == 1, ekind == 2, ekind == 3
+            for k, rot in enumerate(mats):
+                cand = origin + rel @ rot.T
+                d = np.linalg.norm(cand[:, None, :] - exyz[None, :, :], axis=2)
+                e = 1e-4 if k > 0 else 0.0
+                if is_m.any():
+                    dm = d[:, is_m]
+                    e += float(np.where(dm < 2.6, 120.0 * (2.6 - dm) ** 2, 0.0).sum() + (18.0 / np.maximum(dm, 0.4) ** 2).sum())
+                if is_hb.any():
+                    da = d[:, is_hb]
+                    e += float(np.where(da < 1.55, 100.0 * (1.55 - da) ** 2, 0.0).sum() - (2.5 * np.exp(-((da - 1.90) / 0.30) ** 2)).sum())
+                if is_h.any():
+                    dh = d[:, is_h]
+                    e += float(np.where(dh < 1.95, 80.0 * (1.95 - dh) ** 2, 0.0).sum())
+                if is_c.any():
+                    dc = d[:, is_c]
+                    e += float(np.where(dc < 2.05, 60.0 * (2.05 - dc) ** 2, 0.0).sum())
+                if e < best_e:
+                    best_e, best_h = e, cand
+            if best_h is not None:
+                pos[h_idx] = best_h
+
+    for mol, pos in mols_and_pos:
+        conf = mol.GetConformer()
+        for i in range(mol.GetNumAtoms()):
+            conf.SetAtomPosition(i, Point3D(*(float(v) for v in pos[i])))
+
+
 def write_model(rx: Reaction, model: dict, chains: dict[str, str], pdb: Path, label: str) -> dict:
     """A model as a PDB file with the author's residue numbers and the hydrogens of the ligands.
 
@@ -210,7 +354,7 @@ def write_model(rx: Reaction, model: dict, chains: dict[str, str], pdb: Path, la
     from ..validation.structure_check import validate_component
 
     chain = _output_chains(rx)
-    lines, serial = [], 0
+    lines, serial, protein_env = [], 0, []
     for key, p in rx.proteins.items():
         modified = {x["index"] for x in p.get("modifications") or []}
         for i, (resname, xyz, elements) in enumerate(model[chains[key]], 1):
@@ -219,6 +363,7 @@ def write_model(rx: Reaction, model: dict, chains: dict[str, str], pdb: Path, la
             record = "HETATM" if i in modified else "ATOM  "
             for name, x in xyz.items():
                 serial += 1
+                protein_env.append((np.asarray(x, float), elements[name]))
                 lines.append(f"{record}{serial:5d} {_pdb_name(name, elements[name])} {resname:>3s} {chain[key]}"
                              f"{rx.author_number(key, i):4d}    {x[0]:8.3f}{x[1]:8.3f}{x[2]:8.3f}  1.00  0.00"
                              f"          {elements[name]:>2s}")
@@ -228,10 +373,13 @@ def write_model(rx: Reaction, model: dict, chains: dict[str, str], pdb: Path, la
     numbers = [int(n) for lig in rx.ligands.values() for n in lig.numbers if n.isdigit()]
     unique = len(set(numbers)) == len(numbers)       # map numbers of one reaction SMILES stay as they are
     fresh = iter(range(max(numbers, default=0) + 1, 100000))
-    parts, taken = [], set(_AMINO_ACIDS)
+    built = []
     for key, lig in rx.ligands.items():
-        residue = model[rx.ligand_chain[key]][0][1]
-        mol, names = _molecule(lig, residue)
+        mol, names = _molecule(lig, model[rx.ligand_chain[key]][0][1])
+        built.append((key, lig, mol, names, np.array(mol.GetConformer().GetPositions(), float)))
+    _orient_hydrogens([(mol, pos) for _, _, mol, _, pos in built], protein_env)
+    parts, taken = [], set(_AMINO_ACIDS)
+    for key, lig, mol, names, pos in built:
         by_name = {v: int(k) for k, v in lig.numbers.items() if k.isdigit()} if unique else {}
         maps = {by_name[n] if n in by_name else next(fresh): i for i, n in enumerate(names)}
         resname = lig.value if lig.kind == "ccd" and len(lig.value) <= 3 else "LIG"
@@ -243,7 +391,7 @@ def write_model(rx: Reaction, model: dict, chains: dict[str, str], pdb: Path, la
         atom_names = _names(mol, {i: n for i, n in enumerate(names)} if lig.kind == "ccd" else None)
         parts.append((Component(mol, Chem.MolToSmiles(Chem.RemoveHs(mol)), maps, resname, chain[key], 1, atom_names,
                                 in_receptor=True, label=f"{key}, {label}"),
-                      mol.GetConformer().GetPositions()))
+                      pos))
     out = write_state("\n".join(lines) + "\n", parts, pdb)
     components = [c for c, _ in parts]
     # not checked: a group of the enzyme written as a ligand, whose bond to the protein would count as a clash, and a

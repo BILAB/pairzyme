@@ -660,3 +660,57 @@ def test_a_bond_to_the_protein_is_held_and_not_repelled(cache, tmp_path, monkeyp
 def test_launcher_needs_nothing_from_pairzyme():
     code = "import sys; sys.path.insert(0, sys.argv[1]); import launch; assert 'pairzyme' not in sys.modules"
     subprocess.run([sys.executable, "-c", code, str(Path(launch.__file__).parent)], check=True)
+
+
+def test_polar_hydrogens_avoid_metal_and_water_clash(cache, tmp_path):
+    """write_model rotates terminal -OH and water hydrogens away from Mg2+ and H-H clashes without moving heavy atoms."""
+    from pairzyme.cofold.run import _orient_hydrogens
+
+    # Methanol O at (0,0,0), C at (-1.42,0,0); Mg2+ placed directly where vacuum AddHs puts the -OH hydrogen!
+    alc_mol = Chem.MolFromSmiles("CO")
+    conf = Chem.Conformer(2)
+    conf.SetAtomPosition(0, (-1.42, 0.0, 0.0))
+    conf.SetAtomPosition(1, (0.0, 0.0, 0.0))
+    alc_mol.AddConformer(conf, assignId=True)
+    alc_h = Chem.AddHs(alc_mol, addCoords=True)
+    pos_alc = np.array(alc_h.GetConformer().GetPositions(), float)
+    oh_h_idx = [n.GetIdx() for n in alc_h.GetAtomWithIdx(1).GetNeighbors() if n.GetAtomicNum() == 1][0]
+    vac_h = pos_alc[oh_h_idx].copy()
+
+    # Place Mg2+ at coordination distance 2.00 A along the vacuum O-H vector (so initial d(H, Mg) ~ 1.01 A, as in COMT P)
+    mg_mol = Chem.MolFromSmiles("[Mg+2]")
+    mg_pos = (vac_h * (2.00 / float(np.linalg.norm(vac_h)))).reshape(1, 3)
+    mg_c = Chem.Conformer(1)
+    mg_c.SetAtomPosition(0, tuple(float(v) for v in mg_pos[0]))
+    mg_mol.AddConformer(mg_c, assignId=True)
+    assert float(np.linalg.norm(vac_h - mg_pos[0])) < 1.10
+
+    wat_mol = Chem.MolFromSmiles("O")
+    wat_c = Chem.Conformer(1)
+    wat_c.SetAtomPosition(0, (0.0, 2.75, 0.0))
+    wat_mol.AddConformer(wat_c, assignId=True)
+    wat_h = Chem.AddHs(wat_mol, addCoords=True)
+    pos_wat = np.array(wat_h.GetConformer().GetPositions(), float)
+    # Force one water H to clash toward the alcohol O/H before orientation
+    heavy_before = (pos_alc[:2].copy(), mg_pos.copy(), pos_wat[:1].copy())
+
+    _orient_hydrogens([(alc_h, pos_alc), (mg_mol, mg_pos), (wat_h, pos_wat)], protein_env=[(np.array([0.8, -2.5, 0.0]), "O")])
+
+    assert np.array_equal(pos_alc[:2], heavy_before[0])
+    assert np.array_equal(mg_pos, heavy_before[1])
+    assert np.array_equal(pos_wat[:1], heavy_before[2])
+    assert float(np.linalg.norm(pos_alc[oh_h_idx] - mg_pos[0])) > 2.3
+    for hi in [a.GetIdx() for a in alc_h.GetAtoms() if a.GetAtomicNum() == 1]:
+        for hj in [a.GetIdx() for a in wat_h.GetAtoms() if a.GetAtomicNum() == 1]:
+            assert float(np.linalg.norm(pos_alc[hi] - pos_wat[hj])) > 1.85
+
+
+def test_near_conformers_suppresses_uff_charge_stderr(capsys):
+    """Sulfonium [S+] triggers RDKit UFFTYPER messages unless BlockLogs is active."""
+    from pairzyme.docking.pull import near_conformers
+
+    mol = Chem.MolFromSmiles("C[S+](C)CCCCN")
+    confs = near_conformers(mol, [(0, 6)], count=2)
+    captured = capsys.readouterr()
+    assert len(confs) >= 1
+    assert "UFFTYPER" not in captured.err
